@@ -245,11 +245,21 @@ export class TopicRepo {
       const hit = this.findTopicByThread(chatId, lookup.threadId)
       if (hit) return hit
     }
+    // A shared session can point at a different thread. Only use it without an anchor.
+    if (lookup.topicAnchor?.trim() || lookup.rootMessageId?.trim() || lookup.threadId?.trim()) return undefined
     if (lookup.sessionId?.trim()) {
       const hit = this.findTopicBySession(lookup.sessionId, chatId)
       if (hit) return hit
     }
     return undefined
+  }
+
+  listWaitingInteractions(): ChatTopicRecord[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM chat_topics WHERE status = 'waiting'
+        AND status_reason IN ('approval', 'ask_user', 'pending_interaction') LIMIT ?`,
+    ).all(this.maxRows) as unknown as ChatTopicRow[]
+    return rows.map(hydrateRow)
   }
 
   listManagedReactions(botId: string) {
@@ -544,7 +554,7 @@ export class TopicRepo {
           ? (existing.closedAtMs ?? nowMs)
           : null
 
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE chat_topics
             SET status = ?,
@@ -554,7 +564,9 @@ export class TopicRepo {
           WHERE chat_id = ? AND topic_anchor = ?`,
       )
       .run(status, nextReason, nowMs, nextClosedAt, chatId, topicAnchor)
-    return this.getTopic(chatId, topicAnchor)
+    if (!result.changes) return undefined
+    const saved = this.getTopic(chatId, topicAnchor)
+    return saved?.status === status ? saved : undefined
   }
 
   updateOwnerBotId(

@@ -648,6 +648,88 @@ describe('group task board Pin commands', () => {
     }
   })
 
+  it.each([true, false])('clears only the same-card refresh error after restart (failed Pin = %s)', async failedPin => {
+    const dir = createTempDir()
+    const first = setup(dir)
+    const { chatId, bot } = first
+    try {
+      if (failedPin) vi.mocked(first.mock.transport.pinMessage).mockRejectedValueOnce({ code: 230046 })
+      await first.command('board')
+      vi.mocked(first.mock.transport.patchMessageCard).mockRejectedValueOnce({ code: 99991672 })
+      expect((await first.board.syncBoardNow(chatId, bot.id)).ok).toBe(false)
+      expect(first.store.topicBoardRepo.getBoard(chatId)?.lastError).toContain('99991672')
+    } finally { first.dispose() }
+
+    const next = setup(dir)
+    try {
+      const repo = next.store.topicBoardRepo
+      repo.updateBoardTab(chatId, { botId: bot.id, chatTabId: 'external', chatTabUrl: 'https://example.com' })
+      expect((await next.board.syncBoardNow(chatId, bot.id))).toMatchObject({
+        ok: true, action: 'patched', messageId: 'om_board_1',
+      })
+      expect(next.mock.calls.sentCards).toHaveLength(0)
+      expect(next.mock.calls.pinned).toHaveLength(0)
+      const error = repo.getBoard(chatId)?.lastError
+      if (failedPin) expect(error).toContain('230046')
+      else expect(error).toBeUndefined()
+      expect(repo.listBoards(bot.id)[0]?.lastError).toBe(error)
+      await next.command('tasks', 'pin')
+      expect(next.mock.calls.pinned).toEqual(['om_board_1'])
+      expect(repo.getBoard(chatId)?.lastError).toBeUndefined()
+    } finally { next.dispose() }
+  })
+
+  it.each(['mark_done', 'reopen'] as const)('never confirms or archives a failed %s callback', async op => {
+    const { store, bot, chatId, topics, mock, dispose } = setup()
+    const unbindTopicSession = vi.fn(async () => {})
+    const board = new TopicBoardService({
+      ctx: makeMockCtx(), store, topics, getTransport: () => mock.transport,
+      getAdvertisedWebOrigin: () => '', sessionWebUrl: () => '', buildPublicBoardUrl: () => undefined,
+      unbindTopicSession,
+    })
+    const topicAnchor = 'om_target'
+    const status = op === 'mark_done' ? 'active' : 'done'
+    store.topicRepo.upsertTopic({ chatId, topicAnchor, ownerBotId: bot.id, status })
+    try {
+      for (const failure of ['IGNORE', "ABORT, 'reject'"]) {
+        store.db.exec(`CREATE TRIGGER reject_status BEFORE UPDATE OF status ON chat_topics
+          BEGIN SELECT RAISE(${failure}); END`)
+        const res = await board.handleCardAction({
+          botId: bot.id, larkAppId: bot.larkAppId, operatorOpenId: bot.adminUsers[0], chatId,
+          actionValue: { kind: 'topic_board', op, chatId, topicAnchor },
+        })
+        expect(res?.toastType).toBe('error')
+        expect(res?.card).toBeUndefined()
+        expect(store.topicRepo.getTopic(chatId, topicAnchor)?.status).toBe(status)
+        expect(unbindTopicSession).not.toHaveBeenCalled()
+        store.db.exec('DROP TRIGGER reject_status')
+      }
+    } finally { board.dispose(); dispose() }
+  })
+
+  it('does not archive a new follow-up while the close reaction is in flight', async () => {
+    const { store, bot, chatId, topics, mock, dispose } = setup()
+    const reaction = Promise.withResolvers<string>()
+    vi.mocked(mock.transport.addReaction).mockImplementationOnce(() => reaction.promise)
+    const topicAnchor = 'om_target'
+    store.topicRepo.upsertTopic({ chatId, topicAnchor, rootMessageId: topicAnchor, ownerBotId: bot.id })
+    try {
+      const closing = topics.markDone({ chatId, topicAnchor, botId: bot.id })
+      await vi.waitFor(() => expect(mock.transport.addReaction).toHaveBeenCalled())
+      const execution = topics.beginExecution({
+        msg: {
+          botId: bot.id, chatId, chatType: 'group', rootId: topicAnchor, messageId: 'om_new',
+          senderType: 'user', createTimeMs: Date.now() + 1,
+        } as InboundLarkMessage,
+        sessionMode: 'thread', startedAtMs: Date.now(),
+      })
+      reaction.resolve('rx_closed')
+      expect(await closing).toBeUndefined()
+      await execution?.finish()
+      expect(store.topicRepo.getTopic(chatId, topicAnchor)?.status).toBe('active')
+    } finally { reaction.resolve('rx_closed'); dispose() }
+  })
+
   it('serializes concurrent creation, keeps transient patch failures on the same card and retries cleanup', async () => {
     const { store, bot, chatId, mock, command, dispose } = setup()
     try {
@@ -1088,6 +1170,91 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
 })
 
 describe('TopicBoardViewer security & Console topic API routes', () => {
+  it('preserves ordinary field names but masks identifiers next to Chinese text on both boards', async () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = store.upsertBot(makeBot({ topicBoardEnabled: true }))
+    const chatId = 'oc_team'
+    store.upsertGroup({ chatId, botId: bot.id, enabled: true })
+    const ctx = makeMockCtx()
+    const mock = createMockBoardTransport()
+    const topics = new TopicService({ ctx, store, getTransport: () => mock.transport })
+    const board = new TopicBoardService({
+      ctx, store, topics, getTransport: () => mock.transport, getAdvertisedWebOrigin: () => '',
+      sessionWebUrl: () => '', buildPublicBoardUrl: () => undefined,
+    })
+    try {
+      const fields = 'action_type from_user version_info session_id'
+      for (const [i, title] of [fields, '检查用户ou_sample和消息om_mock'].entries()) {
+        store.topicRepo.upsertTopic({ chatId, topicAnchor: 'topic-' + i, ownerBotId: bot.id, title })
+      }
+      const viewer = new TopicBoardViewerService(store)
+      const titles = viewer.buildPublicPayload(chatId, '').items.map(item => item.title)
+      expect(titles).toContain(fields)
+      expect(titles).toContain('检查用户[标识已隐藏]和消息[标识已隐藏]')
+      await board.syncBoardNow(chatId, bot.id)
+      const card = JSON.stringify(mock.calls.sentCards[0]!.card)
+      expect(card).not.toMatch(/ou_sample|om_mock/)
+      expect(card).not.toContain('acti[标识')
+    } finally { board.dispose(); topics.dispose(); store.close() }
+  })
+
+  it('only links sessions owned by this group and redacts every public display field', () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = store.upsertBot(makeBot({
+      name: 'Alpha ou_owner', dshSessionLinkInCard: true, sessionLinkGuestReadOnly: true,
+    }))
+    const chatId = 'oc_team'
+    const group = { botId: bot.id, chatId, chatName: '开发 /Users/demo/private', enabled: true, topicBoardEnabled: 'on' as const }
+    store.upsertGroup(group)
+    const privateBot = store.upsertBot(makeBot({
+      id: 'private', larkAppId: 'cli_private', sessionLinkGuestReadOnly: false,
+    }))
+    store.upsertGroup({ ...group, botId: privateBot.id, topicBoardEnabled: 'off' })
+    const sessionViewer = new LarkSessionViewerService(makeMockCtx(), store)
+    const viewer = new TopicBoardViewerService(store, () => sessionViewer)
+    const origin = 'https://workmate.example.com'
+    const read = () => viewer.buildPublicPayload(chatId, origin)
+    try {
+      for (const key of ['ok', 'cross', 'private', 'p2p', 'dream', 'missing', 'ambiguous']) {
+        const sessionId = 'session-' + key
+        store.topicRepo.upsertTopic({
+          chatId, topicAnchor: key, ownerBotId: bot.id, latestSessionId: sessionId,
+          title: key + ' https://example.com/?ticket=hidden', lastActorName: 'Sam cli_actor',
+        })
+        store.topicRepo.updateSummary(chatId, key, '摘要 launchToken=private-value session=another-secret', Date.now())
+        if (key !== 'missing') store.upsertManagedSession({
+          sessionId, botId: key === 'private' ? privateBot.id : bot.id,
+          chatId: key === 'cross' ? 'oc_other' : chatId, trigger: key === 'p2p' ? 'p2p' : 'mention',
+          createdAtMs: 10, lastActivityMs: 20,
+        })
+      }
+      store.upsertBinding({
+        routeKey: 'test:oc_other:om_other', botId: bot.id, larkAppId: bot.larkAppId, chatId: 'oc_other',
+        chatType: 'group', workspaceName: 'ws', sessionId: 'session-ambiguous', agentPreset: 'standard',
+        workingDir: '.', trigger: 'mention', createdAtMs: 10, lastActivityMs: 20,
+      })
+      store.db.prepare('INSERT INTO dream_sessions (bot_id, session_id, status, date_key, last_activity_ms, payload_json) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(bot.id, 'session-dream', 'done', '2026-01-01', 10, '{}')
+      const payload = read()
+      expect(payload.items.filter(t => t.sessionUrl).map(t => t.topicAnchor)).toEqual(['ok'])
+      const url = new URL(payload.items.find(t => t.sessionUrl)!.sessionUrl!)
+      expect(sessionViewer.verifyTicket('session-ok', url.searchParams.get('ticket')!)).toBe(true)
+      expect(JSON.stringify(payload)).not.toMatch(/private-value|another-secret|hidden|ou_owner|cli_actor|demo\/private/)
+      expect(payload.items[0]?.summaryText).toContain('摘要')
+      for (const invalid of ['file:///tmp/board', 'https://user@example.com', origin + '/?ticket=foo']) {
+        expect(viewer.buildBoardUrl(invalid, chatId)).toBeUndefined()
+        expect(viewer.buildPublicPayload(chatId, invalid).items.every(t => !t.sessionUrl)).toBe(true)
+      }
+      store.upsertGroup({ ...group, sessionLinkGuestReadOnly: 'off' })
+      expect(read().items.every(t => !t.sessionUrl)).toBe(true)
+      store.upsertGroup({ ...group, enabled: false })
+      expect(viewer.isChatBoardAccessible(chatId)).toBe(false)
+      store.upsertGroup(group)
+      store.mergeDiscoveredChats(bot.id, [])
+      expect(viewer.isChatBoardAccessible(chatId)).toBe(false)
+    } finally { sessionViewer.dispose(); store.close() }
+  })
+
   it('enforces HMAC domain isolation, zero launchToken leakage, loopback guard, and Fail-Closed 403 on bad/cross-chat tickets', async () => {
     const dir = createTempDir()
     const store = new LarkBridgeStore(dir)

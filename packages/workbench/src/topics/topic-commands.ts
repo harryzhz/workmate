@@ -18,6 +18,7 @@ import { readSessionPreview } from '../session-preview.js'
 import type { SlashCommandHost, SlashCommandInput } from '../slash-commands.js'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkSessionBinding } from '../types.js'
+import { boardSessionIds, boardText } from './topic-board-privacy.js'
 import { isGroupTopicEligible, resolveCanonicalTopicAnchor } from './topic-service.js'
 
 const MAX_TASKS_DISPLAY = 15
@@ -207,10 +208,11 @@ function resolveGroupTopicContext(
   }
 
   const effectiveSessionId = binding?.sessionId
+  // The command itself is never a topic root. A route-only command must
+  // resolve the bound thread even when the session has since served another one.
   const anchorInfo = resolveCanonicalTopicAnchor({
-    ...(input.rootId ? { rootId: input.rootId } : {}),
-    ...(input.threadId ? { threadId: input.threadId } : {}),
-    ...(input.messageId ? { messageId: input.messageId } : {}),
+    rootId: input.rootId,
+    threadId: input.threadId,
     replyMode: effectiveReplyMode,
     routeKey: input.routeKey,
   })
@@ -340,18 +342,7 @@ async function handleDoneCommand(
     return
   }
 
-  if (host.topics) {
-    await host.topics.markDone({
-      chatId: input.chatId,
-      botId: input.bot.id,
-      ...(ctx.topicAnchor ? { topicAnchor: ctx.topicAnchor } : {}),
-      ...(ctx.rootMessageId ? { rootMessageId: ctx.rootMessageId } : {}),
-      ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
-      ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
-      reason: 'command_done',
-      createIfMissing: Boolean(binding || ctx.threadId || ctx.rootMessageId),
-    })
-  }
+  if (!(await saveTopicCompletion(host, input, ctx, 'command_done'))) return
   await host.unbindRoute(input.routeKey, { archive: true })
   await input.reply('已标记当前话题为已完成（后续在此话题继续发言会自动重新开启）。')
 }
@@ -426,19 +417,22 @@ async function handleTasksCommand(
       : host.store.getGroup(input.bot.id, chatId))
   const cardBot = resolveEffectiveCardBot(input.bot, effectiveGroup)
 
+  const allowed = cardBot.dshSessionLinkInCard
+    ? boardSessionIds(host.store, chatId, topics, 'card')
+    : undefined
   const cardItems: TopicListCardItem[] = topics.map((t) => {
     const ownerBot = host.store.getBot(t.ownerBotId)
     const threadUrl = buildFeishuThreadAppLink(chatId, t.threadId)
     const sessionUrl =
-      cardBot.dshSessionLinkInCard && t.latestSessionId
+      t.latestSessionId && allowed?.has(t.latestSessionId)
         ? host.sessionWebUrl(t.latestSessionId)
         : undefined
     return {
-      title: t.title || '未命名话题',
+      title: boardText(t.title || '未命名话题'),
       status: t.status,
-      ...(ownerBot?.name ? { ownerName: ownerBot.name } : {}),
-      ...(t.creatorName ? { creatorName: t.creatorName } : {}),
-      ...(t.lastActorName ? { lastActorName: t.lastActorName } : {}),
+      ...(ownerBot?.name ? { ownerName: boardText(ownerBot.name) } : {}),
+      ...(t.creatorName ? { creatorName: boardText(t.creatorName) } : {}),
+      ...(t.lastActorName ? { lastActorName: boardText(t.lastActorName) } : {}),
       updatedAtMs: t.updatedAtMs,
       turnCount: t.turnCount,
       ...(threadUrl ? { threadUrl } : {}),
@@ -447,7 +441,7 @@ async function handleTasksCommand(
   })
 
   const card = buildTopicListCard({
-    ...(effectiveGroup?.chatName ? { chatName: effectiveGroup.chatName } : {}),
+    ...(effectiveGroup?.chatName ? { chatName: boardText(effectiveGroup.chatName) } : {}),
     ...(filter.filterLabel ? { filterLabel: filter.filterLabel } : {}),
     counts,
     items: cardItems,
@@ -770,25 +764,38 @@ export async function handleTopicSlashCommand(
   }
 }
 
-/**
- * Syncs `/close` in a Feishu group topic with `TopicService.markDone`.
- */
+async function saveTopicCompletion(
+  host: SlashCommandHost,
+  input: SlashCommandInput,
+  ctx: ReturnType<typeof resolveGroupTopicContext>,
+  reason: 'command_done' | 'command_close',
+): Promise<boolean> {
+  try {
+    const saved = await host.topics?.markDone({
+      chatId: input.chatId!,
+      botId: input.bot.id,
+      topicAnchor: ctx.topicAnchor,
+      rootMessageId: ctx.rootMessageId,
+      threadId: ctx.threadId,
+      sessionId: ctx.sessionId,
+      reason,
+      createIfMissing: Boolean(ctx.sessionId || ctx.threadId || ctx.rootMessageId),
+    })
+    if (saved?.status === 'done') return true
+  } catch (err) {
+    host.ctx.logger?.warn?.(`[workmate][topics] ${reason} failed: ${String(err)}`)
+  }
+  await input.reply('保存话题完成状态失败，未归档当前会话，请稍后重试。')
+  return false
+}
+
 export async function syncTopicOnCloseCommand(
   host: SlashCommandHost,
   input: SlashCommandInput,
   binding: LarkSessionBinding | undefined,
-): Promise<void> {
-  if (!host.topics || input.chatType !== 'group' || !input.chatId) return
+): Promise<boolean> {
+  if (!host.topics || input.chatType !== 'group' || !input.chatId) return true
   const ctx = resolveGroupTopicContext(host, input, binding)
-  if (!ctx.eligible && !ctx.topic) return
-  await host.topics.markDone({
-    chatId: input.chatId,
-    botId: input.bot.id,
-    ...(ctx.topicAnchor ? { topicAnchor: ctx.topicAnchor } : {}),
-    ...(ctx.rootMessageId ? { rootMessageId: ctx.rootMessageId } : {}),
-    ...(ctx.threadId ? { threadId: ctx.threadId } : {}),
-    ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
-    reason: 'command_close',
-    createIfMissing: Boolean(binding),
-  })
+  if (!ctx.topic && (!ctx.eligible || !binding)) return true
+  return saveTopicCompletion(host, input, ctx, 'command_close')
 }

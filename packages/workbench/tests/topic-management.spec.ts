@@ -380,12 +380,10 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     store.upsertBot(bot)
     const mock = createMockTransport(bot.id, { delayMs: 5 })
     const titleRenameSpy = vi.fn()
-    let pendingInteraction = false
     const service = new TopicService({
       ctx: createMockContext({ liveSessionTitleRename: titleRenameSpy }),
       store,
       getTransport: (id) => (id === bot.id ? mock.transport : undefined),
-      hasPendingInteractionForSession: () => pendingInteraction,
     })
     const events: TopicChangeEvent[] = []
     const unsub = service.onTopicChanged((e) => events.push(e))
@@ -432,28 +430,26 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
 
       // 5. Approval/ask-user -> waiting (OneSecond), concurrent settle -> active (OnIt)
       service.beginExecution({ msg: makeGroupMsg(), startedAtMs: Date.now(), sessionMode: 'thread' })
-      pendingInteraction = true
+      const approval = { interactionId: 'approval', sessionId: 'sess_1', chatId: 'oc_team', chatType: 'group' }
+      await service.markWaitingBySession({ ...approval, reason: 'approval' })
       await service.markWaitingBySession({
+        interactionId: 'question',
         sessionId: 'sess_1',
         chatId: 'oc_team',
         chatType: 'group',
-        reason: 'approval',
+        reason: 'ask_user',
       })
       expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.status).toBe('waiting')
       expect(mock.added[mock.added.length - 1]?.emoji).toBe('OneSecond')
       expect(mock.removed).toHaveLength(1)
 
       // Still pending -> settling one interaction keeps waiting
-      await service.markActiveAfterInteractionBySession({
-        sessionId: 'sess_1',
-        chatId: 'oc_team',
-        chatType: 'group',
-      })
+      await service.markActiveAfterInteractionBySession(approval)
       expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.status).toBe('waiting')
 
       // All settled -> transitions back to active
-      pendingInteraction = false
       await service.markActiveAfterInteractionBySession({
+        interactionId: 'question',
         sessionId: 'sess_1',
         chatId: 'oc_team',
         chatType: 'group',
@@ -463,6 +459,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
 
       // 6. Concurrent reaction switches serialize cleanly and settle on DONE
       const p1 = service.markWaitingBySession({
+        interactionId: 'late',
         sessionId: 'sess_1',
         chatId: 'oc_team',
         chatType: 'group',
@@ -480,11 +477,15 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(doneRec?.closedAtMs).toBeGreaterThan(0)
       expect(doneRec?.statusReactionEmoji).toBe('DONE')
 
+      await service.markActiveAfterInteractionBySession({ ...approval, interactionId: 'late' })
+      expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.status).toBe('done')
+
       // 7. Human follow-up automatically re-opens done topic -> active + OnIt
       const execution = service.beginExecution({
         startedAtMs: Date.now(),
         msg: makeGroupMsg({
           messageId: 'om_followup_1',
+          createTimeMs: Date.now() + 1,
           rootId: 'om_root_1',
           threadId: 'omt_thread_1',
           text: '顺便再看下另一个用例',
@@ -622,10 +623,8 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     const bot = makeBot()
     store.upsertBot(bot)
     const mock = createMockTransport(bot.id)
-    let waiting = false
     const service = new TopicService({
       ctx: createMockContext(), store, getTransport: () => mock.transport,
-      hasPendingInteractionForTopic: (chat, root) => waiting && chat === 'oc_team' && root === 'om_root_1',
     })
     const msg = makeGroupMsg({ rootId: 'om_root_1', threadId: 'omt_thread_1', messageId: 'om_next' })
     const scope = { chatId: msg.chatId, rootMessageId: msg.rootId!, botId: bot.id }
@@ -657,8 +656,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await slow.finish()
       expect(read()?.statusReactionEmoji).toBe('DONE')
       const active = start(5)
-      waiting = true
-      const interaction = { sessionId: 'sess_lead', chatId: msg.chatId, chatType: 'group', replyToMessageId: msg.rootId }
+      const interaction = { interactionId: 'approval', sessionId: 'sess_lead', chatId: msg.chatId, chatType: 'group', replyToMessageId: msg.rootId }
       await service.markWaitingBySession({ ...interaction, reason: 'approval' })
       await deliver('om_worker', active)
       active.outcome = 'delivered'
@@ -666,7 +664,6 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await service.markActiveAfterInteractionBySession({ ...interaction, sessionId: 'sess_worker' })
       await service.reopenTopic(scope)
       expect(read()).toMatchObject({ status: 'waiting', statusReactionEmoji: 'OneSecond' })
-      waiting = false
       const resumed = start(6)
       await service.markActiveAfterInteractionBySession(interaction)
       await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
@@ -1082,6 +1079,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         startedAtMs: Date.now(),
         msg: makeGroupMsg({
           messageId: 'om_reopen_1',
+          createTimeMs: Date.now() + 1,
           rootId: 'om_root_1',
           threadId: 'omt_thread_1',
         }),
@@ -1312,7 +1310,6 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     const mock = createMockTransport(bot.id)
 
     let inFlightReactionRemoved = false
-    let pendingInteraction = true
     const executingTurns = new Map<
       string,
       {
@@ -1380,12 +1377,12 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         }
         return undefined
       },
-      hasPendingInteractionForSession: () => pendingInteraction,
     })
 
     try {
       // Non-eligible per_message session must NOT create a chat_topics row or add reactions
       const skipped = await service.markWaitingBySession({
+        interactionId: 'skip',
         sessionId: 'sess_per_msg',
         botId: bot.id,
         chatId: 'oc_team',
@@ -1398,7 +1395,11 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       expect(mock.added).toHaveLength(0)
 
       // Turn 1 eligible thread session: creates waiting row, removes claimed OnIt, adds OneSecond
+      const turn = service.beginExecution({
+        msg: makeGroupMsg({ messageId: 'om_turn1_root' }), startedAtMs: Date.now(), sessionMode: 'thread',
+      })
       const waiting = await service.markWaitingBySession({
+        interactionId: 'turn1',
         sessionId: 'sess_turn1',
         botId: bot.id,
         chatId: 'oc_team',
@@ -1425,12 +1426,11 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         nowMs: Date.now() + 5_000,
       })
 
-      pendingInteraction = false
       await service.markActiveAfterInteractionBySession({
+        interactionId: 'turn1',
         sessionId: 'sess_turn1',
         chatId: 'oc_team',
         chatType: 'group',
-        replyToMessageId: 'om_turn1_root',
       })
       expect(store.topicRepo.getTopic('oc_team', 'om_turn1_root')?.status).toBe('active')
       expect(store.topicRepo.getTopic('oc_team', 'om_turn1_root')?.statusReactionEmoji).toBe('OnIt')
@@ -1445,11 +1445,14 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         sessionMode: 'thread',
         replyMode: 'new-topic',
         sessionId: 'sess_turn1',
+        execution: turn,
         sent: { messageId: 'om_bot_r1', rootId: 'om_turn1_root', threadId: 'omt_turn1' },
         userText: '帮我排查一下首轮审批问题',
         senderName: 'Alex',
       })
       expect(delivered?.title).toBe('首轮审批问题')
+      if (turn) turn.outcome = 'delivered'
+      await turn?.finish()
       expect(delivered?.turnCount).toBe(1)
       expect(delivered?.threadId).toBe('omt_turn1')
       expect(mock.added.length).toBe(addedBeforeReply + 1)
@@ -1755,5 +1758,129 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       service.dispose()
       store.close()
     }
+  })
+})
+
+describe('topic status across executions and interactions', () => {
+  function fixture() {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = store.upsertBot(makeBot({ topicStatusReaction: false }))
+    const ctx = createMockContext()
+    const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+    const msg = makeGroupMsg({ messageId: 'om_follow', rootId: 'om_root', threadId: 'omt_main' })
+    const target = { chatId: msg.chatId, botId: bot.id, topicAnchor: msg.rootId! }
+    store.topicRepo.upsertTopic({
+      ...target, rootMessageId: msg.rootId, threadId: msg.threadId, latestSessionId: 'shared',
+      ownerBotId: bot.id, title: '原话题', status: 'active',
+    })
+    const read = () => store.topicRepo.getTopic(msg.chatId, target.topicAnchor)!
+    const begin = (changes: Partial<InboundLarkMessage>, recovery = false) => topics.beginExecution({
+      msg: { ...msg, ...changes }, startedAtMs: Date.now(), sessionMode: 'thread', sessionId: 'shared', recovery,
+    })!
+    const origin = { ...target, sessionId: 'shared', chatType: 'group', replyToMessageId: msg.rootId }
+    const dispose = () => { topics.dispose(); store.close() }
+    return { bot, store, ctx, topics, msg, origin, begin, target, read, dispose }
+  }
+
+  it('rejects stale, equal, untrusted, automated and recovered turns even when their receipts arrive after reopening', async () => {
+    const f = fixture()
+    try {
+      const closed = (await f.topics.markDone({ ...f.target, reason: 'board_done' }))!
+      const now = closed.closedAtMs!
+      const stale = [
+        f.begin({ createTimeMs: now - 1 }), f.begin({ createTimeMs: now }),
+        f.begin({ createTimeMs: NaN }), f.begin({ createTimeMs: now + 1, createTimeEstimated: true }),
+        f.begin({ createTimeMs: now + 1, senderType: 'bot' }), f.begin({ createTimeMs: now + 1 }, true),
+      ]
+      expect(f.read()).toEqual(closed)
+      const fresh = f.begin({ createTimeMs: now + 1 })
+      for (const [i, execution] of stale.entries()) {
+        await f.topics.recordReplyDelivery({
+          bot: f.bot, msg: f.msg, sessionId: 'other', execution, sent: { messageId: 'om_old_' + i },
+        })
+        await execution.finish()
+      }
+      await fresh.finish()
+      expect(f.read()).toMatchObject({ status: 'active', turnCount: closed.turnCount, latestSessionId: 'shared' })
+      expect(f.read().closedAtMs).toBeUndefined()
+    } finally { f.dispose() }
+  })
+
+  it.each(['human', 'explicit'])('keeps pending cards on %s reopen across sessions and isolates a shared session', async mode => {
+    const f = fixture()
+    const approval = { ...f.origin, interactionId: 'first', reason: 'approval' as const }
+    const question = { ...f.origin, sessionId: 'peer', interactionId: 'second', reason: 'ask_user' as const }
+    const other = { ...approval, interactionId: 'third', replyToMessageId: 'om_other' }
+    try {
+      await f.topics.markWaitingBySession(approval)
+      await f.topics.markWaitingBySession(question)
+      const closed = await f.topics.markDone(f.target)
+      const follow = { createTimeMs: closed!.closedAtMs! + 1 }
+      const separate = { ...follow, rootId: other.replyToMessageId, threadId: 'omt_other' }
+      const execution = f.begin(separate)
+      await f.topics.recordReplyDelivery({
+        bot: f.bot, msg: { ...f.msg, ...separate }, sessionId: 'shared', execution,
+        sent: { messageId: 'om_other_receipt', rootId: separate.rootId },
+      })
+      await execution.finish()
+      expect(f.read()).toEqual(closed)
+      await f.topics.markWaitingBySession(other)
+      if (mode === 'human') await f.begin(follow).finish()
+      else await f.topics.reopenTopic(f.target)
+      expect(f.read().status).toBe('waiting')
+      await f.topics.markActiveAfterInteractionBySession(approval)
+      await f.topics.markActiveAfterInteractionBySession(approval)
+      await f.topics.recordReplyDelivery({
+        bot: f.bot, msg: f.msg, sessionId: 'third', sent: { messageId: 'om_new_receipt' },
+      })
+      expect(f.read()).toMatchObject({ status: 'waiting', latestSessionId: 'third' })
+      await f.topics.markActiveAfterInteractionBySession(question)
+      expect(f.read().status).toBe('active')
+      expect(f.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('waiting')
+      await f.topics.markActiveAfterInteractionBySession(other)
+      expect(f.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('active')
+    } finally { f.dispose() }
+  })
+
+  it('closes the routed root instead of a command message or another topic on the same session', async () => {
+    const f = fixture()
+    try {
+      const routeKey = 'cli_alpha:oc_team:om_root'
+      f.store.upsertBinding({
+        routeKey, sessionId: 'shared', botId: f.bot.id, larkAppId: f.bot.larkAppId, chatId: f.msg.chatId,
+        chatType: 'group', workspaceName: 'demo', agentPreset: 'standard', workingDir: '.',
+        trigger: 'mention', createdAtMs: Date.now(), lastActivityMs: Date.now(),
+      })
+      f.store.topicRepo.upsertTopic({
+        chatId: f.msg.chatId, topicAnchor: 'om_other', ownerBotId: f.bot.id,
+        latestSessionId: 'shared', nowMs: Date.now() + 1,
+      })
+      await handleSlashCommand({ ...f, unbindRoute: vi.fn() } as unknown as SlashCommandHost, {
+        bot: f.bot, chatId: f.msg.chatId, chatType: 'group', messageId: 'om_command',
+        routeKey, workingDir: '.', workspaceName: 'demo', command: { name: 'done', args: '' }, reply: vi.fn(),
+      })
+      expect(f.read().status).toBe('done')
+      expect(f.store.topicRepo.getTopic(f.msg.chatId, 'om_other')?.status).toBe('active')
+      expect(f.store.topicRepo.getTopic(f.msg.chatId, 'om_command')).toBeUndefined()
+    } finally { f.dispose() }
+  })
+
+  it.each(['IGNORE', "ABORT, 'rejected'"])('does not archive or confirm rejected topic writes (%s)', async failure => {
+    const f = fixture()
+    try {
+      f.store.db.exec(`CREATE TRIGGER reject_status BEFORE UPDATE OF status ON chat_topics
+        BEGIN SELECT RAISE(${failure}); END`)
+      const unbindRoute = vi.fn()
+      for (const name of ['done', 'close'] as const) {
+        const reply = vi.fn(async (_text: string) => {})
+        await handleSlashCommand({ ...f, unbindRoute } as unknown as SlashCommandHost, {
+          ...f.msg, bot: f.bot, chatType: 'group', command: { name, args: '' },
+          routeKey: 'test:oc_team:om_root', workingDir: '.', workspaceName: 'demo', reply,
+        })
+        expect(reply).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('失败'))
+      }
+      expect(unbindRoute).not.toHaveBeenCalled()
+      expect(f.read().status).toBe('active')
+    } finally { f.dispose() }
   })
 })

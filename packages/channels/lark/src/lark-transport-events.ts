@@ -211,7 +211,9 @@ export function normalizeReceiveEvent(
     rawContent,
     mentions,
     imageKeys: parsedContent.imageKeys,
-    createTimeMs: Number.isFinite(createTimeRaw) && createTimeRaw > 0 ? createTimeRaw : Date.now(),
+    ...(Number.isSafeInteger(createTimeRaw) && createTimeRaw > 0
+      ? { createTimeMs: createTimeRaw }
+      : { createTimeMs: Date.now(), createTimeEstimated: true }),
   }
 }
 

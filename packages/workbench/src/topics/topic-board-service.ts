@@ -15,6 +15,7 @@ import {
   type LiveTopicBoardCardItem,
 } from '@workmate/channel-lark'
 import { isLoopbackOrigin } from '../session-handoff.js'
+import { boardSessionIds, boardText } from './topic-board-privacy.js'
 import {
   parseViewerTicketV2ExpiryMs,
   verifyScopedViewerTicketV2,
@@ -424,20 +425,23 @@ export class TopicBoardService {
     })
 
     const cardBot = resolveEffectiveCardBot(ownerBot, ownerGroup)
+    const allowed = cardBot.dshSessionLinkInCard
+      ? boardSessionIds(this.host.store, chatId, [...openTopics, ...doneTopics], 'card')
+      : undefined
     const toCardItem = (topic: ChatTopicRecord): LiveTopicBoardCardItem => {
       const topicOwner = this.host.store.getBot(topic.ownerBotId)
       const threadUrl = buildFeishuThreadAppLink(chatId, topic.threadId)
       const sessionUrl =
-        cardBot.dshSessionLinkInCard && topic.latestSessionId
+        topic.latestSessionId && allowed?.has(topic.latestSessionId)
           ? this.host.sessionWebUrl(topic.latestSessionId)
           : undefined
       return {
         topicAnchor: topic.topicAnchor,
-        title: topic.title || '未命名话题',
+        title: boardText(topic.title || '未命名话题'),
         status: topic.status,
-        ...(topicOwner?.name ? { ownerName: topicOwner.name } : {}),
-        ...(topic.creatorName ? { creatorName: topic.creatorName } : {}),
-        ...(topic.lastActorName ? { lastActorName: topic.lastActorName } : {}),
+        ...(topicOwner?.name ? { ownerName: boardText(topicOwner.name) } : {}),
+        ...(topic.creatorName ? { creatorName: boardText(topic.creatorName) } : {}),
+        ...(topic.lastActorName ? { lastActorName: boardText(topic.lastActorName) } : {}),
         updatedAtMs: topic.updatedAtMs,
         turnCount: topic.turnCount,
         ...(threadUrl ? { threadUrl } : {}),
@@ -453,7 +457,7 @@ export class TopicBoardService {
 
     return buildLiveTopicBoardCard({
       chatId,
-      ...(ownerGroup?.chatName ? { chatName: ownerGroup.chatName } : {}),
+      ...(ownerGroup?.chatName ? { chatName: boardText(ownerGroup.chatName) } : {}),
       counts,
       openItems: openTopics.map(toCardItem),
       doneItems: doneTopics.map(toCardItem),
@@ -494,7 +498,11 @@ export class TopicBoardService {
     const transport = this.host.getTransport(ownerBot.id)
     if (!transport) {
       const err = `主控数字伙伴「${ownerBot.name}」当前未连接飞书，暂无法更新群顶看板`
-      repo.recordError(chatId, existing?.botId ?? ownerBot.id, err, this.nowMs())
+      if (existing?.boardMessageId) {
+        repo.recordPatchError(chatId, existing.boardMessageId, ownerBot.id, ownerBot.larkAppId, err)
+      } else {
+        repo.recordError(chatId, ownerBot.id, err, this.nowMs())
+      }
       return { ok: false, error: err }
     }
 
@@ -528,7 +536,7 @@ export class TopicBoardService {
         const recoverLegacy = options.ensurePin && sender === 'unknown' && code === '230027'
         if (!invalidCard && !recoverLegacy) {
           const error = `更新原卡片失败（${formatBoardCardError(err)}），已保留原卡，请稍后重试`
-          repo.recordError(chatId, ownerBot.id, error, nowMs)
+          repo.recordPatchError(chatId, existing.boardMessageId, ownerBot.id, senderAppId, error)
           return { ok: false, error }
         }
       }
@@ -868,21 +876,21 @@ export class TopicBoardService {
     if (!origin || isLoopbackOrigin(origin)) {
       const error =
         '当前服务访问地址为本机回环地址，无法挂载到飞书群顶栏标签页。请先配置公网或局域网可访问的 publicBaseUrl。'
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
+      this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
       return { ok: false, code: 'loopback_origin', error }
     }
 
     const url = this.host.buildPublicBoardUrl(origin, chatId)
     if (!url) {
       const error = '无法生成只读任务看板链接，请检查服务访问地址配置。'
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
+      this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
       return { ok: false, code: 'not_configured', error }
     }
 
     const transport = this.host.getTransport(ownerBotId)
     if (!transport) {
       const error = `主控数字伙伴 ${ownerBotId} 当前未连接飞书，暂无法同步群顶栏标签页`
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
+      this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
       return { ok: false, code: 'transport_offline', error }
     }
 
@@ -954,7 +962,7 @@ export class TopicBoardService {
             lastError: null,
             updatedAtMs: nowMs,
           })
-        : this.host.store.topicBoardRepo.upsertBoard({
+        : this.host.store.topicBoardRepo.saveTabResult({
             chatId,
             botId: ownerBotId,
             chatTabUrl: url,
@@ -971,7 +979,7 @@ export class TopicBoardService {
       }
     } catch (err) {
       const error = `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatLarkBoardError(err)}`
-      this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
+      this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
       return { ok: false, code: 'lark_api_error', error }
     }
   }
@@ -1002,7 +1010,7 @@ export class TopicBoardService {
           }
         } catch (err) {
           const error = `移除飞书群顶栏标签页失败：${formatLarkBoardError(err)}`
-          this.host.store.topicBoardRepo.recordError(chatId, ownerBotId, error, nowMs)
+          this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
           return { ok: false, code: 'lark_api_error', error }
         }
       }
@@ -1124,34 +1132,32 @@ export class TopicBoardService {
     let toastContent = '任务看板已刷新'
     let toastType: 'success' | 'info' | 'warning' = 'info'
 
-    if (op === 'mark_done') {
+    if (op !== 'refresh') {
       if (!topicAnchor || !targetTopic) {
         return { toast: '该话题记录不存在或已清理。', toastType: 'warning' }
       }
-      const updated = await this.host.topics.markDone({
-        chatId,
-        botId: ownerBot.id,
-        topicAnchor,
-        reason: 'board_done',
-      })
-      if (updated) {
-        await this.host.unbindTopicSession?.(updated).catch(() => {
-          // Best-effort archive of any active session bound to the completed topic.
-        })
+      const done = op === 'mark_done'
+      let updated: ChatTopicRecord | undefined
+      try {
+        updated = done
+          ? await this.host.topics.markDone({ chatId, botId: ownerBot.id, topicAnchor, reason: 'board_done' })
+          : await this.host.topics.reopenTopic({ chatId, topicAnchor, reason: 'board_reopen' })
+      } catch (err) {
+        this.host.ctx.logger?.warn?.(`[workmate][topic-board] ${op} failed: ${String(err)}`)
+      }
+      if (!updated || (updated.status === 'done') !== done) {
+        return { toast: '保存话题状态失败，请稍后重试', toastType: 'error' }
+      }
+      if (done) {
+        try {
+          await this.host.unbindTopicSession?.(updated)
+        } catch (err) {
+          this.host.ctx.logger?.warn?.(`[workmate][topic-board] archive failed: ${String(err)}`)
+          return { toast: '话题已完成，但会话归档失败，请重试', toastType: 'warning' }
+        }
       }
       toastType = 'success'
-      toastContent = '已标记为已完成'
-    } else if (op === 'reopen') {
-      if (!topicAnchor || !targetTopic) {
-        return { toast: '该话题记录不存在或已清理。', toastType: 'warning' }
-      }
-      await this.host.topics.reopenTopic({
-        chatId,
-        topicAnchor,
-        reason: 'board_reopen',
-      })
-      toastType = 'success'
-      toastContent = '已重新开启话题'
+      toastContent = done ? '已标记为已完成' : '已重新开启话题'
     }
 
     // Cancel any debounce timer scheduled by the mutation above because we return

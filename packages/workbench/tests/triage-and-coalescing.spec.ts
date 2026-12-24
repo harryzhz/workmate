@@ -686,6 +686,33 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     }
   })
 
+  it('archives the original topic alias without following a stale session into another thread', async () => {
+    const h = createHarness()
+    const chatId = 'oc_team'
+    const binding = {
+      botId: 'bot-1', larkAppId: 'cli_demo', chatId, chatType: 'group' as const,
+      workspaceName: 'demo', agentPreset: 'standard', workingDir: h.dir,
+      trigger: 'mention', createdAtMs: Date.now(), lastActivityMs: Date.now(),
+    }
+    try {
+      h.store.upsertBinding({ ...binding, routeKey: 'cli_demo:oc_team:om_other', sessionId: 'reused' })
+      h.store.upsertBinding({
+        ...binding, routeKey: 'cli_demo:oc_team:om_original', sessionId: 'original',
+        aliasRouteKeys: ['cli_demo:oc_team:omt_target'],
+      })
+      const topic = h.store.topicRepo.upsertTopic({
+        chatId, topicAnchor: 'om_target', threadId: 'omt_target', ownerBotId: binding.botId,
+        status: 'done', latestSessionId: 'reused',
+      })!
+      await h.manager.unbindTopicSession(topic)
+      expect(h.store.getBinding('cli_demo:oc_team:om_other')?.sessionId).toBe('reused')
+      expect(h.store.getBinding('cli_demo:oc_team:om_original')).toBeUndefined()
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
   it('coalesces multiple messages queued while Worker is busy into a single follow-up turn and cleans up all reactions', async () => {
     const h = createHarness({
       manualTurnControl: true,
@@ -793,6 +820,8 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     expect(fx.sentReplies[1]?.replyToMessageId).toBe('om_burst_4')
     expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_1')?.statusReactionEmoji).toBe('DONE')
     expect(fx.addedReactions.filter((r) => r.emoji === 'DONE').map((r) => r.messageId)).toEqual(['om_burst_1'])
+    expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_1')?.turnCount).toBe(2)
+    expect(h.store.topicRepo.getTopic('oc_team', 'om_burst_4')).toBeUndefined()
     expect(fx.removedReactions).toHaveLength(4)
     expect(fx.removedReactions.map((r) => r.messageId).sort()).toEqual([
       'om_burst_1',
