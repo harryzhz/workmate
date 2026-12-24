@@ -18,7 +18,7 @@ import {
 } from '@workmate/channel-lark'
 import {
   formatApprovalClock,
-  hasPendingTopicInteraction,
+  type TopicInteraction,
   isOperatorAuthorizedForApproval,
   resolveFeishuApprovalOrigin,
 } from './approval-policy.js'
@@ -104,7 +104,10 @@ export class FeishuAskUserService {
       }
       const view = { ...saved.view, sessionUrl: this.host.sessionWebUrl(saved.view.sessionId) }
       const record: PendingQuestionRecord = { ...saved, view, settled: false }
-      this.pending.set(view.id, record)
+      this.registerPending(record, {
+        ...record.target,
+        replyMode: record.origin.deliveryMode === 'thread' ? 'new-topic' : 'reply',
+      })
       const turn = turns.get(questionReplyId(view.id))
       // Older snapshots wrote the provisional ID only on pending_turns.
       if (record.submission && !record.submission.delivery && turn?.sessionId === view.sessionId) {
@@ -184,10 +187,6 @@ export class FeishuAskUserService {
         rejectError: createCodedQuestionError('ask_user_question was aborted during shutdown', 'ASK_ABORTED'),
       })
     }
-  }
-
-  hasPendingForTopic(chatId: string, rootMessageId: string): boolean {
-    return hasPendingTopicInteraction(this.pending.values(), chatId, rootMessageId)
   }
 
   listPending(): PendingUserQuestionView[] {
@@ -332,7 +331,7 @@ export class FeishuAskUserService {
       resolveForeground,
       ...(rejectForeground ? { rejectForeground } : {}),
     }
-    this.pending.set(questionId, record)
+    this.registerPending(record)
     this.host.onHumanWaitChanged?.({
       sessionId: cleanSid,
       interactionId: questionId,
@@ -362,6 +361,23 @@ export class FeishuAskUserService {
     void this.deliverQuestion(record, timeoutMs)
   }
 
+  // A restored card needs the same topic association, but must not be sent again.
+  private registerPending(record: PendingQuestionRecord, restoredTarget?: TopicInteraction['restoredTarget']): void {
+    const { view, origin } = record
+    this.pending.set(view.id, record)
+    if (!view.chatId || record.target.skipTopicTracking) return
+    this.host.onInteractionPending?.({
+      interactionId: view.id,
+      ...(restoredTarget ? { restoredTarget } : {}),
+      sessionId: view.sessionId,
+      botId: view.botId,
+      chatId: view.chatId,
+      chatType: view.chatType,
+      ...(origin.replyToMessageId ? { replyToMessageId: origin.replyToMessageId } : {}),
+      kind: 'ask_user',
+    })
+  }
+
   private async deliverQuestion(record: PendingQuestionRecord, timeoutMs: number): Promise<void> {
     const { view, origin } = record
     const { id: questionId, sessionId, questions, sessionUrl, botId, chatId } = view
@@ -387,9 +403,6 @@ export class FeishuAskUserService {
       if (record.view.mode === 'continued') this.persist(record)
       const preview = sanitizeAskUserTextForCard(questions[0]?.header || questions[0]?.question || '交互提问', 80)
       this.recordAudit(botId, chatId, sessionId, `交互提问待回复 [${questions.length}题]：${preview}`)
-      this.host.onInteractionPending?.({
-        sessionId, botId, chatId, chatType: view.chatType, replyToMessageId: origin.replyToMessageId, kind: 'ask_user',
-      })
     } catch (err) {
       if (this.disposed) return
       const msg = sanitizeAskUserTextForCard(err instanceof Error ? err.message : String(err), 200)
@@ -926,6 +939,7 @@ export class FeishuAskUserService {
 
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
+        interactionId: questionId,
         sessionId: record.view.sessionId,
         botId: record.view.botId,
         chatId: record.view.chatId,

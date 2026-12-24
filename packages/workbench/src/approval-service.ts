@@ -10,7 +10,6 @@ import {
 } from '@workmate/channel-lark'
 import {
   formatApprovalClock,
-  hasPendingTopicInteraction,
   isOperatorAuthorizedForApproval,
   isProtectedAdminApprovalTool,
   normalizeApprovalDecision,
@@ -175,10 +174,6 @@ export class FeishuApprovalService {
     return undefined
   }
 
-  hasPendingForTopic(chatId: string, rootMessageId: string): boolean {
-    return hasPendingTopicInteraction(this.pending.values(), chatId, rootMessageId)
-  }
-
   listPending(): PendingToolApprovalView[] {
     return [...this.pending.values()].map((r) => ({
       ...r.view,
@@ -286,6 +281,19 @@ export class FeishuApprovalService {
         },
       }
       this.pending.set(approvalId, record)
+      if (resolved.origin.chatId) {
+        this.host.onInteractionPending?.({
+          interactionId: approvalId,
+          sessionId: cleanSid,
+          botId: resolved.bot.id,
+          chatId: resolved.origin.chatId,
+          chatType: resolved.origin.chatType,
+          ...(resolved.origin.replyToMessageId
+            ? { replyToMessageId: resolved.origin.replyToMessageId }
+            : {}),
+          kind: 'approval',
+        })
+      }
       this.host.onHumanWaitChanged?.({
         sessionId: cleanSid,
         interactionId: approvalId,
@@ -347,18 +355,6 @@ export class FeishuApprovalService {
             cleanSid,
             `高危操作待审批 [${cleanTool}]：${safeReason.slice(0, 120)}`,
           )
-          if (!record.settled && !this.disposed && resolved.origin.chatId) {
-            this.host.onInteractionPending?.({
-              sessionId: cleanSid,
-              botId: resolved.bot.id,
-              chatId: resolved.origin.chatId,
-              chatType: resolved.origin.chatType,
-              ...(resolved.origin.replyToMessageId
-                ? { replyToMessageId: resolved.origin.replyToMessageId }
-                : {}),
-              kind: 'approval',
-            })
-          }
         })
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err)
@@ -622,6 +618,7 @@ export class FeishuApprovalService {
 
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
+        interactionId: approvalId,
         sessionId: record.view.sessionId,
         botId: record.bot.id,
         chatId: record.view.chatId,

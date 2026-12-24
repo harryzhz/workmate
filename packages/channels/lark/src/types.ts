@@ -1158,6 +1158,8 @@ export interface LarkMention {
 }
 
 export interface InboundLarkMessage {
+  /** Internal continuation of a question that was never associated with the current topic. */
+  readonly skipTopicTracking?: boolean
   /** Only for ordinary follow-up questions on an internal reply, never an actor or approval grant. */
   readonly questionRequester?: {
     readonly sessionId: string
@@ -1184,6 +1186,8 @@ export interface InboundLarkMessage {
   readonly mentions: readonly LarkMention[]
   readonly imageKeys: readonly string[]
   readonly createTimeMs: number
+  /** Local receipt time substitutes for a missing or invalid server timestamp. */
+  readonly createTimeEstimated?: boolean
   /** Real Feishu message_id used to anchor replies/CoT when `messageId` is a synthetic LocalBus ID. */
   readonly replyAnchorMessageId?: string
   /** True when injected directly in-process by LocalPeerBus without a Feishu relay tail. */

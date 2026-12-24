@@ -155,9 +155,8 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
           botId: botId || existing.ownerBotId,
           reason: 'console_done',
         })
-        if (updated) {
-          await manager.unbindTopicSession(updated).catch(() => {})
-        }
+        if (updated?.status !== 'done') return ok({ ok: false, error: 'topic_status_not_saved' }, 409)
+        await manager.unbindTopicSession(updated)
         return ok({ ok: true, topic: updated })
       }
       const updated = await manager.topics.reopenTopic({
@@ -165,6 +164,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
         topicAnchor,
         reason: 'console_reopen',
       })
+      if (!updated || updated.status === 'done') return ok({ ok: false, error: 'topic_status_not_saved' }, 409)
       return ok({ ok: true, topic: updated })
     },
   },

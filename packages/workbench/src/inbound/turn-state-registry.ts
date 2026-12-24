@@ -272,10 +272,7 @@ export interface RecoveryRunContext {
   readonly handoffTurns?: readonly RouterHandoffTurn[]
   readonly extraImageTargets?: readonly ImageRefTarget[]
   readonly originHumanConflict?: boolean
-  readonly batchSourceMsgs?: readonly Pick<
-    InboundLarkMessage,
-    'senderType' | 'senderOpenId' | 'senderUnionId'
-  >[]
+  readonly batchSourceMsgs?: readonly InboundLarkMessage[]
   readonly peerCollabFinalRound?: boolean
   readonly peerCollabHopIndex?: number
   readonly startedAtMs: number
@@ -407,6 +404,20 @@ export class TurnStateRegistry {
     return undefined
   }
 
+  liveTopicMembers(target: TopicExecution | undefined, items: readonly QueuedWorkerTurnItem[]): QueuedWorkerTurnItem[] {
+    if (!target || this.host.isDisposed() || this.isBatchUserCancelled(items)) return []
+    return items.filter(item => this.isLiveTopicMember(target, item.activeTurn))
+  }
+
+  private isLiveTopicMember(target: TopicExecution, turn: ActiveTurnRecord): boolean {
+    const execution = turn.topicExecution
+    return Boolean(execution?.isLive() &&
+      execution.topic.chatId === target.topic.chatId &&
+      execution.topic.topicAnchor === target.topic.topicAnchor &&
+      !turn.cancelledByRecall && !turn.cancelledByUser && !turn.cancelledByDisable &&
+      !turn.cancelController?.signal.aborted && !this.isMessageRecalled(turn.botId, turn.messageId))
+  }
+
   registerExecutingTurnContext(
     sessionId: string,
     ctx: ExecutingTurnContext,
@@ -414,8 +425,17 @@ export class TurnStateRegistry {
     const sid = sessionId.trim()
     if (!sid) return () => {}
     const executionId = ctx.executionId ?? randomUUID()
-    const stored: ExecutingTurnContext =
-      ctx.executionId === executionId ? ctx : { ...ctx, executionId }
+    const ids = ctx.activeTurnIds
+    const lastId = ids?.at(-1)
+    const target = lastId && this.activeTurns.get(lastId)?.topicExecution
+    const stored: ExecutingTurnContext = ctx.executionId === executionId ? ctx : { ...ctx, executionId }
+    if (target && ids) {
+      // Inspect only this execution's members, never queued follow-ups sharing its session.
+      stored.hasLiveTopicMember = () => !stored.cancelSignal?.aborted && ids.some(id => {
+        const turn = this.activeTurns.get(id)
+        return turn && !turn.settled && this.isLiveTopicMember(target, turn)
+      })
+    }
     this.executingTurnBySession.set(sid, stored)
     return () => {
       if (this.executingTurnBySession.get(sid)?.executionId === executionId) {

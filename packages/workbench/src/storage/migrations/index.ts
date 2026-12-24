@@ -38,6 +38,7 @@ import { STORAGE_AND_INDEX_SLIMMING_MIGRATION } from './033-storage-and-index-sl
 import { CHAT_TOPIC_BOARD_PINS_MIGRATION } from './034-chat-topic-board-pins.js'
 import { CHAT_TOPIC_BOARD_SENDER_MIGRATION } from './035-chat-topic-board-sender.js'
 import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
+import { TOPIC_CLOSURE_MIGRATION } from './041-topic-closure.js'
 
 export type { SqlMigration }
 export {
@@ -77,6 +78,7 @@ export {
   CHAT_TOPIC_BOARD_PINS_MIGRATION,
   CHAT_TOPIC_BOARD_SENDER_MIGRATION,
   UNVERIFIED_BOARD_APP_MIGRATION,
+  TOPIC_CLOSURE_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -116,6 +118,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   CHAT_TOPIC_BOARD_PINS_MIGRATION,
   CHAT_TOPIC_BOARD_SENDER_MIGRATION,
   UNVERIFIED_BOARD_APP_MIGRATION,
+  TOPIC_CLOSURE_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

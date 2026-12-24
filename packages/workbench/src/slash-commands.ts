@@ -382,8 +382,8 @@ export async function handleSlashCommand(host: SlashCommandHost, input: SlashCom
       return
     }
     case 'close': {
+      if (!(await syncTopicOnCloseCommand(host, input, binding))) return
       const existed = await host.unbindRoute(routeKey, { archive: true })
-      await syncTopicOnCloseCommand(host, input, binding)
       await reply(existed ? '已归档当前会话，下一条消息将开启新会话。' : '当前没有活跃会话。')
       return
     }

@@ -84,6 +84,11 @@ describe('lark-transport-events', () => {
       senderType: 'user',
       createTimeMs: 1700000000000,
     })
+    expect(received?.createTimeEstimated).toBeUndefined()
+    for (const create_time of [undefined, 'invalid', 0, -1]) {
+      const message = { chat_id: 'oc_chat_001', message_id: 'om_delayed', create_time }
+      expect(normalizeReceiveEvent({ message }, SCOPE)?.createTimeEstimated).toBe(true)
+    }
     expect(normalizeReceiveEvent({ message: { chat_id: 'oc_chat_001' } }, SCOPE)).toBeUndefined()
 
     const recalled = normalizeRecalledEvent(

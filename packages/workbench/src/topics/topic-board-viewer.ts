@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   buildFeishuThreadAppLink,
-  redactSecretsAndPii,
+  isGroupEnabled,
   resolveEffectiveGuestReadOnly,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
@@ -22,6 +22,7 @@ import {
   type LarkSessionViewerService,
   type ViewerTicketSignOptions,
 } from '../session-viewer.js'
+import { boardSessionIds, boardText } from './topic-board-privacy.js'
 import type { LarkBridgeStore } from '../store.js'
 import {
   renderChatBoardErrorHtml,
@@ -42,6 +43,13 @@ const BOARD_PAGE_CSP =
 export interface TopicBoardViewerRequestOptions {
   readonly liveOrigin: string
   readonly advertisedOrigin: string
+}
+
+function publicBoardOrigin(raw: string): string | undefined {
+  const url = URL.parse(raw.trim())
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+    url.pathname !== '/' || url.search || url.hash || isLoopbackOrigin(url.origin)) return undefined
+  return url.origin
 }
 
 function sendBoardJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -113,9 +121,9 @@ export class TopicBoardViewerService {
     chatId: string,
     options?: ViewerTicketSignOptions,
   ): string | undefined {
-    const cleanOrigin = baseOrigin.trim().replace(/\/+$/, '')
+    const cleanOrigin = publicBoardOrigin(baseOrigin)
     const cleanChat = chatId.trim()
-    if (!cleanOrigin || !cleanChat || isLoopbackOrigin(cleanOrigin)) {
+    if (!cleanOrigin || !cleanChat) {
       return undefined
     }
     const ticket = this.signTicket(cleanChat, options)
@@ -147,6 +155,7 @@ export class TopicBoardViewerService {
         typeof this.store.getEffectiveGroup === 'function'
           ? this.store.getEffectiveGroup(bot.id, chatId)
           : this.store.getGroup(bot.id, chatId)
+      if (!isGroupEnabled(bot, group) || !this.store.isBotInChat(bot.id, chatId)) continue
       if (!chatName && group?.chatName?.trim()) {
         chatName = group.chatName.trim()
       }
@@ -176,7 +185,7 @@ export class TopicBoardViewerService {
       accessible,
       ...(ownerBot ? { ownerBot } : {}),
       ...(ownerGroup ? { ownerGroup } : {}),
-      chatName: redactSecretsAndPii(chatName || '群聊任务看板'),
+      chatName: boardText(chatName || '群聊任务看板'),
     }
   }
 
@@ -208,32 +217,27 @@ export class TopicBoardViewerService {
           })
         : counts.active + counts.waiting + counts.done
 
-    const cleanOrigin = origin.trim().replace(/\/+$/, '')
+    const cleanOrigin = publicBoardOrigin(origin)
     const sessionViewer = this.getSessionViewer?.()
-    const allowGuestSessionLinks =
-      Boolean(ctx.ownerBot) &&
-      Boolean(cleanOrigin) &&
-      !isLoopbackOrigin(cleanOrigin) &&
-      resolveEffectiveGuestReadOnly(ctx.ownerBot!, ctx.ownerGroup)
-
+    const allowed = ctx.ownerBot && cleanOrigin && sessionViewer &&
+        resolveEffectiveGuestReadOnly(ctx.ownerBot, ctx.ownerGroup)
+      ? boardSessionIds(this.store, chatId, topics, 'guest')
+      : undefined
+    const names = new Map(this.store.listBots().map(bot => [bot.id, bot.name]))
     const items: PublicTopicBoardItem[] = topics.map((topic) => {
-      const botName = this.store.getBot(topic.ownerBotId)?.name
+      const botName = names.get(topic.ownerBotId)
       const threadUrl = buildFeishuThreadAppLink(chatId, topic.threadId)
-      const sessionUrl =
-        allowGuestSessionLinks &&
-        sessionViewer &&
-        topic.latestSessionId &&
-        sessionViewer.canViewSession(topic.latestSessionId)
-          ? sessionViewer.buildViewerUrl(cleanOrigin, topic.latestSessionId)
-          : undefined
+      const sessionUrl = cleanOrigin && topic.latestSessionId && allowed?.has(topic.latestSessionId)
+        ? sessionViewer?.buildViewerUrl(cleanOrigin, topic.latestSessionId)
+        : undefined
       const actorRaw = topic.lastActorName || botName || topic.creatorName || ''
-      const summaryRaw = topic.summaryText ? redactSecretsAndPii(topic.summaryText) : undefined
+      const summaryRaw = topic.summaryText ? boardText(topic.summaryText) : undefined
       return {
         topicAnchor: topic.topicAnchor,
-        title: redactSecretsAndPii(topic.title || '未命名话题'),
+        title: boardText(topic.title || '未命名话题'),
         status: topic.status,
-        ...(botName ? { ownerName: redactSecretsAndPii(botName) } : {}),
-        ...(actorRaw ? { actorName: redactSecretsAndPii(actorRaw) } : {}),
+        ...(botName ? { ownerName: boardText(botName) } : {}),
+        ...(actorRaw ? { actorName: boardText(actorRaw) } : {}),
         turnCount: topic.turnCount,
         updatedAtMs: topic.updatedAtMs,
         createdAtMs: topic.createdAtMs,

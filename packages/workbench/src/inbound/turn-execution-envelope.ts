@@ -16,6 +16,8 @@ import {
 } from './origin-human.js'
 
 export interface ExecutingTurnContext {
+  /** Topic bookkeeping only. Does not affect attribution or permission decisions. */
+  hasLiveTopicMember?: () => boolean
   /** Unique token identifying this executing batch so mid-turn steer clones still clean up safely. */
   readonly executionId?: string
   /** Active turn IDs strictly belonging to the currently executing batch (never queued follow-ups). */

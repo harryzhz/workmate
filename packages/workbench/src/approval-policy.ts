@@ -59,15 +59,19 @@ export interface ResolvedFeishuApprovalOrigin {
   readonly requesterName?: string
 }
 
-export function hasPendingTopicInteraction(
-  records: Iterable<{ readonly origin: LarkReminderOrigin }>,
-  chatId: string,
-  rootMessageId: string,
-): boolean {
-  for (const { origin } of records) {
-    if (origin.chatId === chatId && origin.replyToMessageId === rootMessageId) return true
+export interface TopicInteraction {
+  readonly interactionId: string
+  readonly sessionId: string
+  readonly botId: string
+  readonly chatId: string
+  readonly chatType: 'p2p' | 'group'
+  readonly replyToMessageId?: string
+  readonly kind: 'approval' | 'ask_user'
+  readonly restoredTarget?: Pick<ExecutingTurnContext, 'rootId' | 'threadId' | 'sessionMode'> & {
+    readonly messageId?: string
+    readonly routeKey?: string
+    readonly replyMode: ExecutingTurnContext['replyMode']
   }
-  return false
 }
 
 export interface FeishuApprovalServiceHost {
@@ -98,22 +102,8 @@ export interface FeishuApprovalServiceHost {
     chatId: string,
     openId: string,
   ) => Promise<string | undefined>
-  readonly onInteractionPending?: (input: {
-    readonly sessionId: string
-    readonly botId: string
-    readonly chatId: string
-    readonly chatType: 'p2p' | 'group'
-    readonly replyToMessageId?: string
-    readonly kind: 'approval' | 'ask_user'
-  }) => void
-  readonly onInteractionSettled?: (input: {
-    readonly sessionId: string
-    readonly botId: string
-    readonly chatId: string
-    readonly chatType: 'p2p' | 'group'
-    readonly replyToMessageId?: string
-    readonly kind: 'approval' | 'ask_user'
-  }) => void
+  readonly onInteractionPending?: (input: TopicInteraction) => void
+  readonly onInteractionSettled?: (input: TopicInteraction) => void
   /**
    * Synchronous lifecycle hook fired immediately when a session enters or exits a
    * foreground human-wait state (approval / ask-user card), allowing callers such as

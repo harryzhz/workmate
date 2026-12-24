@@ -10,7 +10,9 @@ import {
   dispatchLarkApiRequest,
   type LarkBridgeManager,
 } from '../src/index.js'
-import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
+import { TopicService } from '../src/topics/topic-service.js'
+import { FeishuApprovalService } from '../src/approval-service.js'
+import { resolveFeishuApprovalOrigin, type TopicInteraction } from '../src/approval-policy.js'
 import { prepareQuestionResume, questionReplyId } from '../src/ask-user-resume.js'
 import { buildExecutingTurnContext } from '../src/inbound/turn-execution-envelope.js'
 import { prepareQuestionRetry } from '../src/question-admission.js'
@@ -1135,4 +1137,156 @@ it('never treats a turn number as an admission or replays an unverified legacy a
   expect(host.resumeQuestion).toHaveBeenCalledOnce()
   expect(host.store.listPendingTurns()).toHaveLength(0)
   service.dispose()
+})
+
+it.each(['sent', 'failed'])('restores a %s question to the original topic until its answer is accepted', async delivery => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  service.dispose()
+  const { store, ctx } = host
+  const rootId = 'om_question'
+  const { chatId, botId } = binding
+  const turn = {
+    ...binding, messageId: 'om_request', replyToMessageId: 'om_child', replyMode: 'new-topic' as const,
+    rootId, threadId: 'omt_question', sessionMode: 'thread' as const, replyInThread: true,
+  }
+  const read = () => store.topicRepo.getTopic(chatId, rootId)
+  let topics = new TopicService({ ctx, store, getTransport: () => undefined, getExecutingTurnContext: () => turn })
+  const events = {
+    onInteractionPending: (event: TopicInteraction) => topics.markWaitingBySession({ ...event, reason: event.kind }),
+    onInteractionSettled: (event: TopicInteraction) => topics.markActiveAfterInteractionBySession(event),
+  }
+  const original = new FeishuAskUserService({ ...host, ...events, getExecutingTurnContext: () => turn })
+  original.start()
+  if (delivery === 'failed') host.sendOriginCard.mockRejectedValueOnce(new Error('offline'))
+  const wait = original.requestForSession(input)
+  expect(read()?.status).toBe('waiting')
+  const id = original.listPending()[0]!.id
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await wait).status).toBe('pending')
+  expect(read()?.status).toBe('waiting')
+  original.dispose()
+  topics.dispose()
+
+  // The shared session has since moved, and an unrelated approval did not survive the restart.
+  store.topicRepo.upsertTopic({
+    chatId, topicAnchor: 'om_elsewhere', ownerBotId: botId, latestSessionId: input.sessionId,
+    status: 'waiting', statusReason: 'approval', nowMs: Date.now() + 100,
+  })
+  topics = new TopicService({ ctx, store, getTransport: () => undefined })
+  const restored = new FeishuAskUserService({ ...host, ...events })
+  try {
+    restored.start()
+    topics.reconcileWaitingTopics()
+    expect(read()?.status).toBe('waiting')
+    expect(store.topicRepo.getTopic(chatId, 'om_elsewhere')?.status).toBe('active')
+    expect(store.topicRepo.getTopic(chatId, 'om_child')).toBeUndefined()
+    host.resumeQuestion.mockImplementationOnce(() => true)
+    if (delivery === 'sent') await restored.handleCardAction(click(id))
+    else {
+      expect(restored.listPending()[0]?.cardDeliveryError).toContain('offline')
+      expect(restored.answerFromOwnerWeb(id, { skip: true }).ok).toBe(true)
+    }
+    expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    expect(read()?.status).toBe('waiting')
+    host.resumeQuestion.mock.calls[0]![0].onAccepted()
+    expect(read()?.status).toBe('active')
+    expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  } finally { restored.dispose(); topics.dispose() }
+})
+
+it('restores both cards but only an originally valid question holds the reopened topic waiting', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  service.dispose()
+  const { store, ctx } = host
+  const { botId, chatId } = binding
+  const rootId = 'om_root'
+  const key = { chatId, botId, topicAnchor: rootId }
+  let eligible = true
+  const turn = {
+    ...binding, rootId, threadId: 'omt_question', messageId: 'om_request', replyToMessageId: rootId,
+    replyMode: 'new-topic' as const, sessionMode: 'thread' as const, replyInThread: true,
+    hasLiveTopicMember: () => eligible,
+  }
+  const read = () => store.topicRepo.getTopic(chatId, rootId)!
+  const makeTopics = () => new TopicService({
+    ctx, store, getTransport: () => undefined, getExecutingTurnContext: () => turn,
+  })
+  let topics = makeTopics()
+  const hooks = {
+    ...host, getExecutingTurnContext: () => turn,
+    onInteractionPending: (event: TopicInteraction) => topics.markWaitingBySession({ ...event, reason: event.kind }),
+    onInteractionSettled: (event: TopicInteraction) => topics.markActiveAfterInteractionBySession(event),
+  }
+  const original = new FeishuAskUserService(hooks)
+  const ask = async () => {
+    const request = original.requestForSession(input)
+    await vi.advanceTimersByTimeAsync(5000)
+    return (await request).questionId!
+  }
+  original.start()
+  const current = await ask()
+  await topics.markDone(key)
+  await topics.reopenTopic(key)
+  eligible = false
+  const stale = await ask()
+  expect(read().status).toBe('waiting')
+  original.dispose()
+  topics.dispose()
+
+  topics = makeTopics()
+  const restored = new FeishuAskUserService(hooks)
+  try {
+    restored.start()
+    topics.reconcileWaitingTopics()
+    expect(restored.listPending()).toHaveLength(2)
+    expect(host.sendOriginCard).toHaveBeenCalledTimes(2)
+    expect(read().status).toBe('waiting')
+    await restored.handleCardAction(click(current))
+    expect(read().status).toBe('active')
+    const before = read()
+    host.resumeQuestion.mockReturnValueOnce(true)
+    await restored.handleCardAction(click(stale))
+    const job = host.resumeQuestion.mock.calls.at(-1)![0]
+    const prepared = prepareQuestionResume({
+      store, connections: { getTransport: () => ({}) }, isDisposed: () => false,
+    } as never, job)!
+    const execution = topics.beginExecution({ msg: prepared.msg, sessionMode: 'thread', startedAtMs: Date.now(), recovery: true })
+    expect(execution?.isLive()).toBe(false)
+    job.onAccepted()
+    await execution?.finish()
+    expect(restored.listPending()).toHaveLength(0)
+    expect(read()).toEqual(before)
+  } finally { restored.dispose(); topics.dispose() }
+})
+
+it('keeps the original topic waiting for an undelivered approval after the question is cancelled', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding } = lateFixture()
+  service.dispose()
+  const { store, ctx } = host
+  const topics = new TopicService({ ctx, store, getTransport: () => undefined })
+  const hooks = {
+    ...host,
+    onInteractionPending: (event: TopicInteraction) => topics.markWaitingBySession({ ...event, reason: event.kind }),
+    onInteractionSettled: (event: TopicInteraction) => topics.markActiveAfterInteractionBySession(event),
+  }
+  const approvals = new FeishuApprovalService(hooks)
+  const questions = new FeishuAskUserService(hooks)
+  const status = () => store.topicRepo.getTopic(binding.chatId, 'om_root')?.status
+  try {
+    host.sendOriginCard.mockRejectedValueOnce(new Error('offline'))
+    const approval = approvals.requestForSession({ sessionId: input.sessionId, toolName: 'example', timeoutMs: 5000 })
+    expect(status()).toBe('waiting')
+    const controller = new AbortController()
+    const question = questions.requestForSession({ ...input, signal: controller.signal })
+    controller.abort()
+    expect((await question).status).toBe('cancelled')
+    expect(approvals.listPending()[0]?.cardDeliveryError).toContain('offline')
+    expect(status()).toBe('waiting')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await approval).toMatchObject({ outcome: 'rejected', status: 'timed_out' })
+    expect(status()).toBe('active')
+  } finally { approvals.dispose(); questions.dispose(); topics.dispose() }
 })

@@ -162,6 +162,30 @@ export class RuntimeRepo {
     return this.hydrateBinding(row, aliases)
   }
 
+  // Only issue links when the viewer's ownership sources agree on one group
+  // and one bot. Private, internal and untracked sessions have no board link.
+  boardSessionOwners(ids: readonly string[], chatId: string): Map<string, string> {
+    if (!ids.length) return new Map()
+    const rows = this.db.prepare(`
+      WITH requested(sid) AS (SELECT value FROM json_each(?)),
+      owners(sid, bot, chat, is_group) AS (
+        SELECT session_id, bot_id, chat_id, trigger IS NOT 'p2p' FROM managed_sessions
+          WHERE session_id IN requested
+        UNION ALL
+        SELECT session_id, bot_id, chat_id, trigger <> 'p2p' AND coalesce(chat_type, 'group') = 'group'
+          FROM session_bindings WHERE session_id IN requested
+        UNION ALL
+        SELECT json_extract(payload_json, '$.lastSessionId'), bot_id, json_extract(payload_json, '$.origin.chatId'),
+               json_extract(payload_json, '$.origin.chatType') IS 'group'
+          FROM reminders WHERE json_extract(payload_json, '$.lastSessionId') IN requested
+      )
+      SELECT sid, min(bot) AS bot FROM owners
+      WHERE NOT EXISTS (SELECT 1 FROM dream_sessions WHERE session_id = sid)
+      GROUP BY sid HAVING min(chat IS ? AND is_group) = 1 AND count(DISTINCT bot) = 1
+    `).all(JSON.stringify(ids), chatId) as Array<{ sid: string; bot: string }>
+    return new Map(rows.map(({ sid, bot }) => [sid, bot]))
+  }
+
   getBindingBySessionId(sessionId: string): LarkSessionBinding | undefined {
     const row = this.db
       .prepare('SELECT * FROM session_bindings WHERE session_id = ? LIMIT 1')

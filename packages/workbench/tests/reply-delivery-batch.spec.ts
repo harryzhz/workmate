@@ -238,6 +238,42 @@ function createHarness(options: {
 }
 
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
+  it.each(['live', 'recall', 'cancel', 'other-topic', 'other-chat', 'recall-tail', 'stop-tail'])('checks the live topic source after sending to a stale tail (%s)', async mode => {
+    const h = createHarness()
+    const recordReplyDelivery = vi.fn(async (_input: unknown) => undefined)
+    Object.assign(h.host, { topics: { recordReplyDelivery, resolveFooterTopicTitle: () => undefined } })
+    const first = h.makeItem({ messageId: 'om_first' })
+    const last = h.makeItem({ messageId: 'om_last' })
+    const topic = { chatId: 'oc_team', topicAnchor: 'om_root' }
+    last.activeTurn.topicExecution = { topic, isLive: () => false, outcome: 'stopped', finish: async () => {} }
+    first.activeTurn.topicExecution = {
+      ...last.activeTurn.topicExecution, isLive: () => true,
+      topic: {
+        chatId: mode === 'other-chat' ? 'oc_other' : topic.chatId,
+        topicAnchor: mode === 'other-topic' ? 'om_other' : topic.topicAnchor,
+      },
+    }
+    const receipt = Promise.withResolvers<{ messageId: string }>()
+    vi.mocked(h.transport.sendReply).mockReturnValueOnce(receipt.promise)
+    const sending = h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [first, last], effectiveDecision: makeDecision(), replyText: '合批结果', startedMs: Date.now(),
+    })
+    await vi.waitFor(() => expect(h.transport.sendReply).toHaveBeenCalledWith(
+      expect.objectContaining({ replyToMessageId: last.msg.messageId }),
+    ))
+    if (mode === 'recall-tail') last.cancelController.abort()
+    if (mode === 'stop-tail') last.cancelController.abort(new TurnAbortedError('user', '停止'))
+    if (mode === 'recall') first.cancelController.abort()
+    if (mode === 'cancel') first.cancelController.abort(new TurnAbortedError('user', '停止'))
+    receipt.resolve({ messageId: 'om_sent' })
+    await sending
+    const eligible = mode === 'live' || mode === 'recall-tail'
+    expect(recordReplyDelivery).toHaveBeenCalledTimes(eligible ? 1 : 0)
+    expect(first.activeTurn.topicExecution.outcome).toBe(eligible ? 'delivered' : 'stopped')
+    if (eligible) expect(recordReplyDelivery.mock.calls[0]?.[0]).toMatchObject({ msg: first.msg })
+  })
+
   it('delivers reply to surviving batch item when another batch item is recalled, and cancels when all are recalled', async () => {
     const binding: LarkSessionBinding = {
       routeKey: 'cli_test:oc_team:om_1',

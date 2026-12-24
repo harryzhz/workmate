@@ -575,23 +575,30 @@ export class TurnReplyDelivery {
       if (delivered.cancelled) return delivered.settlement
       // /stop and recall can arrive while the final Feishu request is in flight,
       // after the batch has already left the active-turn registry.
+      let handoff: 'handoff' | 'stopped' | undefined
       if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed()) {
         this.clearBatchPendingHandoffs(batchItems)
-        return this.computePostSettleDisposition(acquired, effectiveDecision, false)
+      } else {
+        handoff = await this.dispatchBatchStagedHandoff({
+          input,
+          latestItem,
+          deliveryItem: surviving.deliveryItem,
+          deliveredRouteKey: delivered.deliveredRouteKey,
+          ...(delivered.sentReply ? { sentReply: delivered.sentReply } : {}),
+          normalizedReply: outcome.normalizedReply,
+        })
       }
-      const handoff = await this.dispatchBatchStagedHandoff({
-        input,
-        latestItem,
-        deliveryItem: surviving.deliveryItem,
-        deliveredRouteKey: delivered.deliveredRouteKey,
-        ...(delivered.sentReply ? { sentReply: delivered.sentReply } : {}),
-        normalizedReply: outcome.normalizedReply,
-      })
       const deliveredFinal = outcome.hasFinalText && delivered.sentReply?.messageId?.trim()
-      for (const { activeTurn } of batchItems) {
-        if (!activeTurn.topicExecution) continue
-        if (activeTurn.topicExecution.outcome !== 'handoff') {
-          activeTurn.topicExecution.outcome = handoff ?? (deliveredFinal ? 'delivered' : 'stopped')
+      const target = surviving.deliveryItem.activeTurn.topicExecution
+      const live = new Set(this.registry.liveTopicMembers(target, batchItems))
+      for (const item of batchItems) {
+        const execution = item.activeTurn.topicExecution
+        if (!execution) continue
+        if (!live.has(item)) {
+          // A withdrawn tail must not overrule a surviving member when the topic drains.
+          execution.outcome = live.size ? 'joined' : 'stopped'
+        } else if (execution.outcome !== 'handoff') {
+          execution.outcome = handoff ?? (deliveredFinal ? 'delivered' : 'stopped')
         }
       }
     }
@@ -822,6 +829,7 @@ export class TurnReplyDelivery {
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
             : {}),
           execution: deliveryItem.activeTurn.topicExecution,
+          batchItems,
           ...(adoptedReaction ? { adoptedReaction } : {}),
         },
       )
@@ -1491,6 +1499,7 @@ export class TurnReplyDelivery {
       readonly senderName?: string
       readonly originHuman?: PeerCollabOriginHuman
       readonly execution?: ActiveTurnRecord['topicExecution']
+      readonly batchItems?: readonly QueuedWorkerTurnItem[]
       readonly adoptedReaction?: {
         readonly botId: string
         readonly messageId: string
@@ -1588,25 +1597,32 @@ export class TurnReplyDelivery {
       ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
       ...(collabMeta?.originHuman ? { originHuman: collabMeta.originHuman } : {}),
     })
+    // Keep the transport, route aliases and handoff on the original recipient. Only the
+    // topic ledger follows a live sibling, rechecked after the send in case of recall.
+    const target = collabMeta?.execution
+    const source = target && collabMeta.batchItems
+      ? this.registry.liveTopicMembers(target, collabMeta.batchItems).at(-1) : undefined
+    if (target && collabMeta.batchItems && !source) return { routeKey, ...(sent ? { sent } : {}) }
+    const alternate = source && source.msg !== msg ? source : undefined
     await this.host.topics
       ?.recordReplyDelivery({
         bot,
-        msg,
+        msg: alternate?.msg ?? msg,
         sessionMode: decision.sessionMode,
         replyMode: decision.replyMode,
         routeKey,
         sessionId,
         ...(sent ? { sent } : {}),
-        userText: decision.userText,
-        ...(collabMeta?.senderName ? { senderName: collabMeta.senderName } : {}),
+        userText: alternate?.decision.userText ?? decision.userText,
+        senderName: alternate ? alternate.senderName : collabMeta?.senderName,
         ...(collabMeta?.originHuman?.openId
           ? { originHumanOpenId: collabMeta.originHuman.openId }
           : {}),
         ...(collabMeta?.originHuman?.name
           ? { originHumanName: collabMeta.originHuman.name }
           : {}),
-        execution: collabMeta?.execution,
-        ...(collabMeta?.adoptedReaction ? { adoptedReaction: collabMeta.adoptedReaction } : {}),
+        execution: alternate?.activeTurn.topicExecution ?? target,
+        ...(!alternate && collabMeta?.adoptedReaction ? { adoptedReaction: collabMeta.adoptedReaction } : {}),
       })
       .catch((err) => {
         // Non-fatal topic ledger / reaction sync error must never fail an already delivered reply.

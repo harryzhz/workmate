@@ -1221,6 +1221,7 @@ export async function deliverRecoveredCompletedTurn(
   const execution = turn?.inboundMsg && host.topics?.beginExecution({
     msg: turn.inboundMsg, startedAtMs: turn.startedAtMs, sessionId: turn.sessionId,
     recovery: true, routeKey: turn.routeKey, replyMode: turn.replyMode,
+    recoverySources: () => survivors().flatMap(member => member.inboundMsg ? [member.inboundMsg] : []),
   })
   try {
     if (!turn) return

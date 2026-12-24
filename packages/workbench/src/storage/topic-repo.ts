@@ -30,6 +30,8 @@ export interface ChatTopicRecord {
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly closedAtMs?: number
+  /** Most recent close, including after a reopen. */
+  readonly lastClosedAtMs?: number
 }
 
 export interface ResolveChatTopicLookup {
@@ -98,6 +100,7 @@ interface ChatTopicRow {
   readonly created_at_ms: number
   readonly updated_at_ms: number
   readonly closed_at_ms: number | null
+  readonly last_closed_at_ms: number | null
 }
 
 function normalizeStatus(raw: string | undefined): TopicStatus {
@@ -111,6 +114,7 @@ function normalizeTitleSource(raw: string | undefined): TopicTitleSource {
 }
 
 function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
+  const lastClosedAtMs = row.closed_at_ms ?? row.last_closed_at_ms
   return {
     chatId: row.chat_id,
     topicAnchor: row.topic_anchor,
@@ -133,6 +137,7 @@ function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
     ...(row.summary_text ? { summaryText: row.summary_text } : {}),
     createdAtMs: Number(row.created_at_ms),
     updatedAtMs: Number(row.updated_at_ms),
+    ...(lastClosedAtMs != null ? { lastClosedAtMs: Number(lastClosedAtMs) } : {}),
     ...(row.closed_at_ms !== null && row.closed_at_ms !== undefined
       ? { closedAtMs: Number(row.closed_at_ms) }
       : {}),
@@ -245,11 +250,21 @@ export class TopicRepo {
       const hit = this.findTopicByThread(chatId, lookup.threadId)
       if (hit) return hit
     }
+    // A shared session can point at a different thread. Only use it without an anchor.
+    if (lookup.topicAnchor?.trim() || lookup.rootMessageId?.trim() || lookup.threadId?.trim()) return undefined
     if (lookup.sessionId?.trim()) {
       const hit = this.findTopicBySession(lookup.sessionId, chatId)
       if (hit) return hit
     }
     return undefined
+  }
+
+  listWaitingInteractions(): ChatTopicRecord[] {
+    const rows = this.db.prepare(
+      `SELECT * FROM chat_topics WHERE status = 'waiting'
+        AND status_reason IN ('approval', 'ask_user', 'pending_interaction') LIMIT ?`,
+    ).all(this.maxRows) as unknown as ChatTopicRow[]
+    return rows.map(hydrateRow)
   }
 
   listManagedReactions(botId: string) {
@@ -544,7 +559,7 @@ export class TopicRepo {
           ? (existing.closedAtMs ?? nowMs)
           : null
 
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE chat_topics
             SET status = ?,
@@ -554,7 +569,9 @@ export class TopicRepo {
           WHERE chat_id = ? AND topic_anchor = ?`,
       )
       .run(status, nextReason, nowMs, nextClosedAt, chatId, topicAnchor)
-    return this.getTopic(chatId, topicAnchor)
+    if (!result.changes) return undefined
+    const saved = this.getTopic(chatId, topicAnchor)
+    return saved?.status === status ? saved : undefined
   }
 
   updateOwnerBotId(

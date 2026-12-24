@@ -41,6 +41,8 @@ interface ChatTopicBoardRow {
   readonly chat_tab_url: string | null
   readonly last_synced_at_ms: number | null
   readonly last_error: string | null
+  readonly patch_error: string | null
+  readonly tab_error: string | null
   readonly updated_at_ms: number
 }
 
@@ -49,7 +51,16 @@ function normalizePinnedMode(raw: string | undefined): TopicBoardPinnedMode {
   return 'none'
 }
 
+// The original column holds Pin/cleanup results. A card patch or an external
+// tab refresh can only clear its own error, including across restarts.
+const PATCH_ERROR = 'topic_patch_error:'
+const TAB_ERROR = 'topic_tab_error:'
+const boardColumns = `*,
+  (SELECT value FROM kv_meta WHERE key = '${PATCH_ERROR}' || chat_topic_boards.chat_id) AS patch_error,
+  (SELECT value FROM kv_meta WHERE key = '${TAB_ERROR}' || chat_topic_boards.chat_id) AS tab_error`
+
 function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
+  const lastError = row.patch_error ?? row.last_error ?? row.tab_error
   return {
     chatId: row.chat_id,
     botId: row.bot_id,
@@ -64,7 +75,7 @@ function hydrateBoardRow(row: ChatTopicBoardRow): ChatTopicBoardRecord {
     ...(row.last_synced_at_ms !== null && row.last_synced_at_ms !== undefined
       ? { lastSyncedAtMs: Number(row.last_synced_at_ms) }
       : {}),
-    ...(row.last_error ? { lastError: row.last_error } : {}),
+    ...(lastError ? { lastError } : {}),
     updatedAtMs: Number(row.updated_at_ms),
   }
 }
@@ -95,7 +106,11 @@ export function deleteUnpinnedBoard(db: BridgeDatabase, chatId: string): boolean
     `DELETE FROM chat_topic_boards WHERE chat_id = ?
        AND NOT EXISTS (SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ?)`,
   ).run(chatId, chatId)
-  if (Number(deleted.changes)) return true
+  if (Number(deleted.changes)) {
+    db.deleteMeta(PATCH_ERROR + chatId)
+    db.deleteMeta(TAB_ERROR + chatId)
+    return true
+  }
   if (db.prepare('SELECT 1 FROM chat_topic_board_pins WHERE chat_id = ? LIMIT 1').get(chatId)) {
     throw new Error('仍有看板消息 Pin 待清理，已保留配置，请重试')
   }
@@ -113,7 +128,7 @@ export class TopicBoardRepo {
     const chatId = rawChatId.trim()
     if (!chatId) return undefined
     const row = this.db
-      .prepare('SELECT * FROM chat_topic_boards WHERE chat_id = ? LIMIT 1')
+      .prepare(`SELECT ${boardColumns} FROM chat_topic_boards WHERE chat_id = ? LIMIT 1`)
       .get(chatId) as ChatTopicBoardRow | undefined
     return row ? hydrateBoardRow(row) : undefined
   }
@@ -134,6 +149,14 @@ export class TopicBoardRepo {
     return row.board_sender_app_id === appId ? 'verified' : 'different'
   }
 
+  recordPatchError(chatId: string, messageId: string, botId: string, appId: string, error: string): void {
+    this.db.transaction(() => {
+      if (this.boardSenderStatus(chatId, messageId, botId, appId) !== 'different') {
+        this.db.setMeta(PATCH_ERROR + chatId, error)
+      }
+    })
+  }
+
   // A late acknowledgement must never confirm the identity of a replacement card.
   recordSuccessfulPatch(
     chatId: string,
@@ -142,12 +165,17 @@ export class TopicBoardRepo {
     appId: string,
     nowMs: number,
   ): ChatTopicBoardRecord | undefined {
-    const updated = this.db.prepare(
-      `UPDATE chat_topic_boards SET board_sender_app_id = ?, last_synced_at_ms = ?, updated_at_ms = ?
-       WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?
-         AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
-    ).run(appId, nowMs, nowMs, chatId, messageId, botId, appId)
-    return Number(updated.changes) ? this.getBoard(chatId) : undefined
+    return this.db.transaction(() => {
+      const updated = this.db.prepare(
+        `UPDATE chat_topic_boards SET board_sender_app_id = ?, last_synced_at_ms = ?, updated_at_ms = ?,
+           last_error = CASE WHEN last_error LIKE '更新原卡片失败（%' THEN NULL ELSE last_error END
+         WHERE chat_id = ? AND board_message_id = ? AND board_sender_bot_id = ?
+           AND (board_sender_app_id IS NULL OR board_sender_app_id = ?)`,
+      ).run(appId, nowMs, nowMs, chatId, messageId, botId, appId)
+      if (!Number(updated.changes)) return undefined
+      this.db.deleteMeta(PATCH_ERROR + chatId)
+      return this.getBoard(chatId)
+    })
   }
 
   listBoards(rawBotId?: string, options?: { includeBoundGroups: boolean }): ChatTopicBoardRecord[] {
@@ -157,7 +185,7 @@ export class TopicBoardRepo {
       : 'WHERE bot_id = ?'
     const params = options?.includeBoundGroups ? [botId, botId] : [botId]
     const rows = this.db.prepare(
-      `SELECT * FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
+      `SELECT ${boardColumns} FROM chat_topic_boards ${botId ? where : ''} ORDER BY updated_at_ms DESC`,
     ).all(...(botId ? params : [])) as unknown as ChatTopicBoardRow[]
     return rows.map(hydrateBoardRow)
   }
@@ -180,7 +208,7 @@ export class TopicBoardRepo {
     const chatTabId = normalizeNullableString(input.chatTabId, existing?.chatTabId)
     const chatTabUrl = normalizeNullableString(input.chatTabUrl, existing?.chatTabUrl)
     const lastSyncedAtMs = normalizeNullableNumber(input.lastSyncedAtMs, existing?.lastSyncedAtMs)
-    const lastError = normalizeNullableString(input.lastError, existing?.lastError)
+    const lastError = normalizeNullableString(input.lastError, undefined)
 
     this.db
       .prepare(
@@ -201,7 +229,7 @@ export class TopicBoardRepo {
            chat_tab_id = excluded.chat_tab_id,
            chat_tab_url = excluded.chat_tab_url,
            last_synced_at_ms = excluded.last_synced_at_ms,
-           last_error = excluded.last_error,
+           last_error = CASE WHEN ? THEN excluded.last_error ELSE chat_topic_boards.last_error END,
            updated_at_ms = excluded.updated_at_ms`,
       )
       .run(
@@ -217,7 +245,9 @@ export class TopicBoardRepo {
         nowMs,
         boardMessageId ? botId : null,
         boardMessageId ? input.senderAppId ?? null : null,
+        input.lastError !== undefined ? 1 : 0,
       )
+    if (existing?.boardMessageId && existing.boardMessageId !== boardMessageId) this.db.deleteMeta(PATCH_ERROR + chatId)
     return this.getBoard(chatId)
   }
 
@@ -277,6 +307,15 @@ export class TopicBoardRepo {
     ).run(chatId, messageId)
   }
 
+  saveTabResult(input: UpsertChatTopicBoardInput): ChatTopicBoardRecord | undefined {
+    return this.db.transaction(() => {
+      const key = TAB_ERROR + input.chatId.trim()
+      if (input.lastError) this.db.setMeta(key, input.lastError)
+      else this.db.deleteMeta(key)
+      return this.upsertBoard({ ...input, lastError: undefined })
+    })
+  }
+
   updateBoardTab(
     rawChatId: string,
     input: {
@@ -289,7 +328,7 @@ export class TopicBoardRepo {
     },
   ): ChatTopicBoardRecord | undefined {
     const nowMs = Math.floor(input.updatedAtMs ?? Date.now())
-    return this.upsertBoard({
+    return this.saveTabResult({
       chatId: rawChatId,
       botId: input.botId,
       chatTabId: input.chatTabId,
@@ -325,7 +364,7 @@ export class TopicBoardRepo {
     const existing = this.getBoard(rawChatId)
     if (!existing && !options.botId) return undefined
     const nowMs = Math.floor(options.updatedAtMs ?? Date.now())
-    return this.upsertBoard({
+    return this.saveTabResult({
       chatId: rawChatId,
       botId: options.botId?.trim() || existing!.botId,
       chatTabId: null,

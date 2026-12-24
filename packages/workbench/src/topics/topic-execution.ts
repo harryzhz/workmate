@@ -1,9 +1,13 @@
+import type { InboundLarkMessage } from '@workmate/channel-lark'
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 
 export type ExecutionReaction = 'active' | 'done' | null
 export type ExecutionOutcome = 'delivered' | 'handoff' | 'joined' | 'stopped'
 
 export interface TopicExecution {
+  readonly topic: TopicKey
+  /** A recovered batch can lose individual sources while a send is in flight. */
+  readonly currentSource?: () => InboundLarkMessage | undefined
   outcome: ExecutionOutcome
   readonly isLive: () => boolean
   readonly finish: () => Promise<void>
@@ -33,6 +37,7 @@ export class TopicExecutions {
     topic: TopicKey,
     startedAtMs: number,
     onIdle: (reaction: ExecutionReaction) => Promise<void>,
+    currentSource?: TopicExecution['currentSource'],
   ): TopicExecution {
     const key = keyOf(topic)
     const group = this.groups.get(key) ?? { running: 0 }
@@ -41,10 +46,13 @@ export class TopicExecutions {
     const order = ++this.order
     let finished = false
     const execution: TopicExecution = {
+      topic,
+      currentSource,
       outcome: 'stopped',
-      isLive: () => !finished && this.groups.get(key) === group,
+      isLive: () => !finished && this.groups.get(key) === group && (!currentSource || Boolean(currentSource())),
       finish: async () => {
-        if (!execution.isLive()) return
+        if (finished || this.groups.get(key) !== group) return
+        if (currentSource && !currentSource()) execution.outcome = 'stopped'
         finished = true
         const { latest } = group
         // A steered input joined the original turn and has no independent result.

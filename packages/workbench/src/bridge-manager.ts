@@ -25,6 +25,7 @@ import {
   type ResolvedCliSessionIdentity,
   type SessionIdentityErrorCode,
 } from './agent-tool-facade.js'
+import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
@@ -334,14 +335,6 @@ export class LarkBridgeManager {
       getCleanupTransport: (bot) => this.connections.transportFor(bot),
       getExecutingTurnContext: (sessionId) => this.inbound?.getExecutingTurnContext(sessionId),
       claimActiveTurnReaction: (input) => this.inbound?.claimActiveTurnReaction(input),
-      hasPendingInteractionForTopic: (chatId, rootMessageId) =>
-        this.approvals?.hasPendingForTopic(chatId, rootMessageId) ||
-        this.questions?.hasPendingForTopic(chatId, rootMessageId),
-      hasPendingInteractionForSession: (sessionId) =>
-        Boolean(
-          this.approvals?.listPending().some((p) => p.sessionId === sessionId) ||
-            this.questions?.hasPending(sessionId),
-        ),
       isDisposed: () => this.disposed,
     })
 
@@ -661,23 +654,9 @@ export class LarkBridgeManager {
         this.facade.patchOriginCard(botId, messageId, card),
       resolveMemberName: (botId: string, chatId: string, openId: string) =>
         this.facade.resolveMemberName(botId, chatId, openId),
-      onInteractionPending: (input: {
-        readonly sessionId: string
-        readonly botId: string
-        readonly chatId: string
-        readonly chatType: 'p2p' | 'group'
-        readonly replyToMessageId?: string
-        readonly kind: 'approval' | 'ask_user'
-      }) => {
+      onInteractionPending: (input: TopicInteraction) => {
         void this.topics
-          .markWaitingBySession({
-            sessionId: input.sessionId,
-            botId: input.botId,
-            chatId: input.chatId,
-            chatType: input.chatType,
-            ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
-            reason: input.kind,
-          })
+          .markWaitingBySession({ ...input, reason: input.kind })
           .catch((err) => {
             // Non-fatal topic waiting status sync error must never block approval/question flow.
             this.ctx.logger.warn(
@@ -685,21 +664,9 @@ export class LarkBridgeManager {
             )
           })
       },
-      onInteractionSettled: (input: {
-        readonly sessionId: string
-        readonly botId: string
-        readonly chatId: string
-        readonly chatType: 'p2p' | 'group'
-        readonly replyToMessageId?: string
-        readonly kind: 'approval' | 'ask_user'
-      }) => {
+      onInteractionSettled: (input: TopicInteraction) => {
         void this.topics
-          .markActiveAfterInteractionBySession({
-            sessionId: input.sessionId,
-            chatId: input.chatId,
-            chatType: input.chatType,
-            ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
-          })
+          .markActiveAfterInteractionBySession(input)
           .catch((err) => {
             // Non-fatal topic active status sync error must never block approval/question settlement.
             this.ctx.logger.warn(
@@ -932,6 +899,7 @@ export class LarkBridgeManager {
       this.reminders.start(this.config.idleSweepIntervalMs > 0 ? 30_000 : 0)
     }
     await this.questions.reconcileDispatched()
+    this.topics.reconcileWaitingTopics()
     this.drain.setPhase('running')
 
     await this.inbound.recoverStalePendingTurns().catch((err) => {
@@ -1383,13 +1351,8 @@ export class LarkBridgeManager {
   }
 
   async unbindTopicSession(topic: ChatTopicRecord): Promise<void> {
-    const routeKeys = new Set<string>()
-    if (topic.latestSessionId) {
-      const bySession = this.store.getBindingBySessionId?.(topic.latestSessionId)
-      if (bySession && bySession.chatId === topic.chatId) {
-        routeKeys.add(bySession.routeKey)
-      }
-    }
+    // A shared or reused session may already be bound to an unrelated topic.
+    // Only the route and its Feishu aliases can identify the thread to archive.
     const anchors = new Set(
       [topic.topicAnchor, topic.threadId, topic.rootMessageId].filter(
         (v): v is string => Boolean(v?.trim()),
@@ -1401,12 +1364,11 @@ export class LarkBridgeManager {
         extractRouteScope(binding.routeKey),
         ...(binding.aliasRouteKeys ?? []).map((k) => extractRouteScope(k)),
       ]
-      if (scopes.some((s) => anchors.has(s))) {
-        routeKeys.add(binding.routeKey)
-      }
-    }
-    for (const routeKey of routeKeys) {
-      await this.sessions.unbindRoute(routeKey, { archive: true }).catch(() => {})
+      if (!scopes.some(scope => anchors.has(scope))) continue
+      const current = this.store.topicRepo.getTopic(topic.chatId, topic.topicAnchor)
+      if (current?.status !== 'done' || current.closedAtMs !== topic.closedAtMs) return
+      if (this.store.getBinding(binding.routeKey)?.sessionId !== binding.sessionId) continue
+      await this.sessions.unbindRoute(binding.routeKey, { archive: true })
     }
   }
 
