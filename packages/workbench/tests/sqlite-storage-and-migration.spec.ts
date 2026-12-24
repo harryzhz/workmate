@@ -797,7 +797,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(36)
+      expect(store.getStorageStats().schemaVersion).toBe(41)
       const dreamWatermarkCols = (
         store.db
           .prepare('PRAGMA table_info(dream_session_watermarks)')
@@ -996,7 +996,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(36)
+      expect(store.getStorageStats().schemaVersion).toBe(41)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({
@@ -1132,7 +1132,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: migrationsWithout025,
     })
     try {
-      expect(with024And026Only.getStats().schemaVersion).toBe(36)
+      expect(with024And026Only.getStats().schemaVersion).toBe(41)
       const tables = (
         with024And026Only
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1168,7 +1168,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: ALL_MIGRATIONS,
     })
     try {
-      expect(withReal025Backfill.getStats().schemaVersion).toBe(36)
+      expect(withReal025Backfill.getStats().schemaVersion).toBe(41)
       const applied = withReal025Backfill.listAppliedMigrations()
       expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
         true,
@@ -1267,7 +1267,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // 2. Opening with full LarkBridgeStore (ALL_MIGRATIONS v1..v26) MUST succeed losslessly.
     const upgradedStore = new LarkBridgeStore(dir)
     try {
-      expect(upgradedStore.getStorageStats().schemaVersion).toBe(36)
+      expect(upgradedStore.getStorageStats().schemaVersion).toBe(41)
       const applied = upgradedStore.db.listAppliedMigrations()
       expect(applied.some((m) => m.version === 3 && m.name === '003_bridge_memory')).toBe(true)
       expect(applied.some((m) => m.version === 23 && m.name === '023_pending_turn_collab_state')).toBe(
@@ -1343,7 +1343,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // First open applies migration 028 and defaults existing rows to delegate_creator_identity = 0
     const store1 = new LarkBridgeStore(dir)
     try {
-      expect(store1.getStorageStats().schemaVersion).toBe(36)
+      expect(store1.getStorageStats().schemaVersion).toBe(41)
       expect(
         store1.db
           .listAppliedMigrations()
@@ -1405,7 +1405,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // Re-opening store is idempotent at schema v28
     const store2 = new LarkBridgeStore(dir)
     try {
-      expect(store2.getStorageStats().schemaVersion).toBe(36)
+      expect(store2.getStorageStats().schemaVersion).toBe(41)
       expect(store2.getScheduleBinding('sched-legacy-v27')?.delegateCreatorIdentity).toBeUndefined()
     } finally {
       store2.close()
@@ -1602,7 +1602,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(36)
+      expect(store.getStorageStats().schemaVersion).toBe(41)
       expect(
         store.db
           .listAppliedMigrations()

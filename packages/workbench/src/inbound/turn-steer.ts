@@ -38,7 +38,7 @@ export function startQueuedTurnWaitFeedback(input: {
   readonly decision: Pick<AgentDecision, 'trigger' | 'receivedReactionEmoji'>
   readonly activeTurn: Pick<
     ActiveTurnRecord,
-    'settled' | 'reactionRemoved' | 'queuedReactionApplied'
+    'settled' | 'reactionRemoved' | 'queuedReactionApplied' | 'topicExecution'
   >
   readonly isDisposed: () => boolean
   readonly isAborted?: () => boolean
@@ -62,6 +62,7 @@ export function startQueuedTurnWaitFeedback(input: {
     stopped ||
     input.activeTurn.settled ||
     input.activeTurn.reactionRemoved ||
+    input.activeTurn.topicExecution?.isLive() === false ||
     Boolean(input.activeTurn.queuedReactionApplied) ||
     input.isDisposed() ||
     Boolean(input.isAborted?.())
@@ -72,7 +73,7 @@ export function startQueuedTurnWaitFeedback(input: {
       .addReaction(input.msg.messageId, STEER_QUEUED_REACTION_EMOJI)
       .then(async (reactionId) => {
         if (!reactionId) return
-        if (stopped || input.activeTurn.settled || input.activeTurn.reactionRemoved || input.isDisposed()) {
+        if (shouldSkipFeedback()) {
           // Turn left queue or settled while addReaction was in flight; remove immediately to avoid orphan emoji.
           await input.transport.removeReaction(input.msg.messageId, reactionId).catch(() => {})
           return
@@ -278,6 +279,9 @@ function resolveCrossSenderSteerDeferReason(
 
 async function swapActiveTurnQueuedReaction(input: AttemptMidTurnSteerInput): Promise<void> {
   const { host, registry, transport, msg, decision, activeTurn } = input
+  const shouldSkip = () => activeTurn.settled || activeTurn.reactionRemoved ||
+    host.isDisposed() || activeTurn.topicExecution?.isLive() === false
+  if (shouldSkip()) return
   const keepExistingQueued =
     Boolean(activeTurn.reactionId) &&
     !activeTurn.reactionRemoved &&
@@ -293,7 +297,7 @@ async function swapActiveTurnQueuedReaction(input: AttemptMidTurnSteerInput): Pr
     // Non-critical reaction swap; ignore transient Feishu API errors so queuing proceeds.
     await transport.removeReaction(msg.messageId, prevReactionId).catch(() => {})
   }
-  if (activeTurn.settled || activeTurn.reactionRemoved || host.isDisposed()) {
+  if (shouldSkip()) {
     if (prevReactionId && activeTurn.id && registry.activeTurns.has(activeTurn.id)) {
       registry.persistActiveTurn(activeTurn)
     }
@@ -305,7 +309,7 @@ async function swapActiveTurnQueuedReaction(input: AttemptMidTurnSteerInput): Pr
     .addReaction(msg.messageId, STEER_QUEUED_REACTION_EMOJI)
     .catch(() => undefined)
   if (nextReactionId) {
-    if (activeTurn.settled || activeTurn.reactionRemoved || host.isDisposed()) {
+    if (shouldSkip()) {
       // Turn settled while addReaction was in flight; clean up to avoid leaving an orphan emoji.
       await transport.removeReaction(msg.messageId, nextReactionId).catch(() => {})
       return
@@ -368,7 +372,7 @@ async function notifyDeferredExplicitSteer(
 
 async function ackSteeredTurnReaction(input: AttemptMidTurnSteerInput): Promise<void> {
   const { transport, msg, decision, activeTurn } = input
-  if (msg.localBusSynthetic || !msg.messageId) return
+  if (msg.localBusSynthetic || !msg.messageId || activeTurn.topicExecution?.isLive() === false) return
   const keepExistingAck =
     Boolean(activeTurn.reactionId) &&
     decision.receivedReactionEmoji === STEER_ACK_REACTION_EMOJI

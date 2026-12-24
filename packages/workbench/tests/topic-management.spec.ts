@@ -166,7 +166,7 @@ describe('Migration 030 & TopicRepo', () => {
     const store = new LarkBridgeStore(dir)
     try {
       const stats = store.getStorageStats()
-      expect(stats.schemaVersion).toBe(36)
+      expect(stats.schemaVersion).toBe(41)
       expect(stats.tableCounts.chat_topics).toBe(0)
       const indexes = store.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'chat_topics'")
@@ -179,6 +179,34 @@ describe('Migration 030 & TopicRepo', () => {
     } finally {
       store.close()
     }
+  })
+
+  it('retains a legacy closure across reopen and restart, scoped to the original group and topic row', () => {
+    const path = join(createTempDir(), 'workmate.db')
+    const legacy = new BridgeDatabase(path, { migrations: ALL_MIGRATIONS.filter(m => m.version <= 36) })
+    const key = { chatId: 'oc_team', topicAnchor: 'om_root', ownerBotId: 'worker' }
+    try {
+      new TopicRepo(legacy).upsertTopic({ ...key, status: 'done', nowMs: 100 })
+    } finally { legacy.close() }
+    const upgraded = new BridgeDatabase(path)
+    try {
+      const repo = new TopicRepo(upgraded)
+      const reopened = repo.updateStatus(key.chatId, key.topicAnchor, 'active')
+      expect(reopened?.closedAtMs).toBeUndefined()
+      expect(reopened?.lastClosedAtMs).toBe(100)
+    } finally { upgraded.close() }
+    const restarted = new BridgeDatabase(path)
+    try {
+      const repo = new TopicRepo(restarted)
+      expect(repo.getTopic(key.chatId, key.topicAnchor)?.lastClosedAtMs).toBe(100)
+      expect(repo.upsertTopic({ ...key, chatId: 'oc_other' })?.lastClosedAtMs).toBeUndefined()
+      expect(repo.upsertTopic({ ...key, topicAnchor: 'om_other' })?.lastClosedAtMs).toBeUndefined()
+      repo.updateStatus(key.chatId, key.topicAnchor, 'done', { closedAtMs: 200 })
+      expect(repo.upsertTopic({ ...key, status: 'active' })?.lastClosedAtMs).toBe(200)
+      restarted.prepare('DELETE FROM chat_topics WHERE chat_id = ? AND topic_anchor = ?')
+        .run(key.chatId, key.topicAnchor)
+      expect(repo.upsertTopic(key)?.lastClosedAtMs).toBeUndefined()
+    } finally { restarted.close() }
   })
 
   it('resolves topics transparently by anchor/root/thread/session without duplicating rows, filters safely, and enforces bounds', () => {
@@ -626,7 +654,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     const service = new TopicService({
       ctx: createMockContext(), store, getTransport: () => mock.transport,
     })
-    const msg = makeGroupMsg({ rootId: 'om_root_1', threadId: 'omt_thread_1', messageId: 'om_next' })
+    let msg = makeGroupMsg({ rootId: 'om_root_1', threadId: 'omt_thread_1', messageId: 'om_next' })
     const scope = { chatId: msg.chatId, rootMessageId: msg.rootId!, botId: bot.id }
     const read = () => store.topicRepo.getTopic(msg.chatId, msg.rootId!)
     const start = (startedAtMs: number) => service.beginExecution({ msg, startedAtMs, sessionMode: 'thread' })!
@@ -684,6 +712,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(read()?.status).toBe('active')
       expect(read()?.statusReactionId).toBeUndefined()
       expect(read()?.closedAtMs).toBeUndefined()
+      msg = { ...msg, messageId: 'om_reopened', createTimeMs: closedAtMs! + 1 }
       const next = start(7)
       await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
       await deliver('om_reopened_receipt', next)
@@ -1568,8 +1597,19 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     }
   })
 
-  it('replaces the claimed root reaction exactly once on process-restart recovery', async () => {
+  it.each(['initial', 'stale', 'fresh'])('delivers recovered text but only updates the live topic (%s)', async mode => {
     const dir = createTempDir()
+    const key = { chatId: 'oc_team', topicAnchor: 'om_rec_root', rootMessageId: 'om_rec_root' }
+    const cutoff = Date.now() - 20_000
+    if (mode !== 'initial') {
+      const previous = new LarkBridgeStore(dir)
+      try {
+        previous.topicRepo.upsertTopic({
+          ...key, ownerBotId: 'bot_alpha', latestSessionId: 'current', title: '新会话', status: 'done', nowMs: cutoff,
+        })
+        previous.topicRepo.updateStatus(key.chatId, key.topicAnchor, 'active')
+      } finally { previous.close() }
+    }
     const store = new LarkBridgeStore(dir)
     const bot = makeBot({ receivedReactionEmoji: 'OnIt', useInteractiveCard: true })
     store.upsertBot(bot)
@@ -1597,6 +1637,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     const hydrator = new InboundPayloadHydrator(host)
 
     try {
+      const before = store.topicRepo.getTopic(key.chatId, key.topicAnchor)
       await deliverRecoveredCompletedTurn(host, hydrator, {
         bot,
         transport: mock.transport,
@@ -1614,7 +1655,10 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
           sessionId: 'sess_rec_1',
           startedAtMs: Date.now() - 10_000,
           status: 'interrupted',
-          inboundMsg: makeGroupMsg({ messageId: 'om_rec_root', text: '重启恢复话题测试' }),
+          inboundMsg: makeGroupMsg({
+            messageId: 'om_rec_root', text: '重启恢复话题测试',
+            createTimeMs: mode === 'stale' ? cutoff - 1 : cutoff + 1,
+          }),
         },
         peerTurns: [
           {
@@ -1638,14 +1682,23 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
 
       expect(sentReplies).toHaveLength(1)
       const saved = store.topicRepo.getTopic('oc_team', 'om_rec_root')
-      expect(saved?.statusReactionId).toBe(mock.added[0]?.reactionId)
-      expect(saved?.statusReactionEmoji).toBe('DONE')
-      expect(saved?.status).toBe('active')
-      expect(mock.removed).toEqual([
-        { messageId: 'om_rec_followup', reactionId: 'rx_followup_temp' },
-        { messageId: 'om_rec_root', reactionId: 'rx_root_preserved' },
-      ])
-      expect(mock.added.map((r) => r.emoji)).toEqual(['DONE'])
+      if (mode === 'stale') {
+        expect(saved).toEqual(before)
+        expect(mock.added).toEqual([])
+        expect(mock.removed.map(r => r.reactionId).sort()).toEqual(['rx_followup_temp', 'rx_root_preserved'])
+        return
+      }
+      expect(saved).toMatchObject({
+        turnCount: 1, latestSessionId: 'sess_rec_1', status: 'active',
+        statusReactionId: mock.added.at(-1)?.reactionId, statusReactionEmoji: 'DONE',
+      })
+      const resumed = mode === 'fresh'
+      expect(mock.added.map(r => r.emoji)).toEqual(resumed ? ['OnIt', 'DONE'] : ['DONE'])
+      const root = { messageId: 'om_rec_root', reactionId: 'rx_root_preserved' }
+      const peer = { messageId: 'om_rec_followup', reactionId: 'rx_followup_temp' }
+      expect(mock.removed).toEqual(resumed
+        ? [root, peer, { messageId: 'om_rec_root', reactionId: mock.added[0]!.reactionId }]
+        : [peer, root])
     } finally {
       service.dispose()
       store.close()
@@ -1806,6 +1859,42 @@ describe('topic status across executions and interactions', () => {
     } finally { f.dispose() }
   })
 
+  it.each(['human', 'explicit'])('ignores late admission after %s reopen without blocking concurrent replies', async mode => {
+    const f = fixture()
+    try {
+      const cutoff = (await f.topics.markDone(f.target))!.closedAtMs!
+      if (mode === 'explicit') await f.topics.reopenTopic(f.target)
+      const current = { ...f.msg, createTimeMs: cutoff + 1 }
+      const first = f.begin(current)
+      f.topics.saveSummary(f.msg.chatId, f.target.topicAnchor, '新摘要')
+      const follow = { ...current, messageId: 'om_second', createTimeMs: cutoff + 2 }
+      const second = f.begin(follow)
+      const old = f.begin({ createTimeMs: cutoff - 1 })
+      const replay = f.begin({ createTimeMs: cutoff }, true)
+      expect(old.isLive()).toBe(false)
+      expect(replay.isLive()).toBe(false)
+      for (const [i, execution] of [first, second].entries()) {
+        expect(execution.isLive()).toBe(true)
+        await f.topics.recordReplyDelivery({
+          bot: f.bot, msg: i ? follow : current, execution,
+          sessionId: 'new-' + i, sent: { messageId: 'om_result_' + i },
+        })
+        execution.outcome = 'delivered'
+        await execution.finish()
+      }
+      const before = f.read()
+      expect(before).toMatchObject({ status: 'active', latestSessionId: 'new-1', turnCount: 2 })
+      for (const [i, execution] of [old, replay, undefined].entries()) {
+        await f.topics.recordReplyDelivery({
+          bot: f.bot, msg: { ...f.msg, createTimeMs: cutoff - 1 }, execution,
+          sessionId: 'old', sent: { messageId: 'om_late_' + i },
+        })
+        await execution?.finish()
+      }
+      expect(f.read()).toEqual(before)
+    } finally { f.dispose() }
+  })
+
   it.each(['human', 'explicit'])('keeps pending cards on %s reopen across sessions and isolates a shared session', async mode => {
     const f = fixture()
     const approval = { ...f.origin, interactionId: 'first', reason: 'approval' as const }
@@ -1831,7 +1920,7 @@ describe('topic status across executions and interactions', () => {
       await f.topics.markActiveAfterInteractionBySession(approval)
       await f.topics.markActiveAfterInteractionBySession(approval)
       await f.topics.recordReplyDelivery({
-        bot: f.bot, msg: f.msg, sessionId: 'third', sent: { messageId: 'om_new_receipt' },
+        bot: f.bot, msg: { ...f.msg, ...follow }, sessionId: 'third', sent: { messageId: 'om_new_receipt' },
       })
       expect(f.read()).toMatchObject({ status: 'waiting', latestSessionId: 'third' })
       await f.topics.markActiveAfterInteractionBySession(question)

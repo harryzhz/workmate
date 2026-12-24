@@ -350,6 +350,18 @@ function createTurnExecutorHarness(options?: {
 }
 
 describe('InboundTurnExecutor batch decomposition & behavioral contracts', () => {
+  it('delivers a stale topic turn without adding a receipt reaction', async () => {
+    const h = createTurnExecutorHarness()
+    const execution = { isLive: () => false, outcome: 'stopped', finish: vi.fn(async () => {}) }
+    Object.assign(h.host, { topics: { beginExecution: () => execution } })
+    await h.executor.runAgentTurn(
+      makeBot(), h.transport, makeMsg(), makeDecision({ receivedReactionEmoji: 'OnIt' }), undefined, 'trace_late',
+    )
+    expect(h.transport.addReaction).not.toHaveBeenCalled()
+    expect(h.spies.settleBatchReply).toHaveBeenCalledOnce()
+    expect(execution.finish).toHaveBeenCalledOnce()
+  })
+
   it('1) resolveBatchSwarmPolicy deterministically resolves one-shot, peer-collab suppression, persistent team mode, and leading /swarm slash', () => {
     const nativeSlashCap = {
       supported: true,

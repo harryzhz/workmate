@@ -23,6 +23,12 @@ import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-r
 import { TopicExecutions, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import type { LarkBridgeStore } from '../store.js'
 
+function isStaleTopicMessage(topic: ChatTopicRecord, msg: InboundLarkMessage): boolean {
+  const cutoff = topic.lastClosedAtMs
+  if (cutoff === undefined) return topic.status === 'done'
+  return Boolean(msg.createTimeEstimated) || !Number.isFinite(msg.createTimeMs) || msg.createTimeMs <= cutoff
+}
+
 export type TopicChangeKind =
   | 'created'
   | 'updated'
@@ -430,16 +436,16 @@ export class TopicService {
     if (!anchor) return undefined
     const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, anchor)
     const topic = { chatId: msg.chatId, topicAnchor: existing?.topicAnchor ?? anchor.topicAnchor }
-    const reopen = existing?.status === 'done' && !input.recovery && msg.senderType === 'user' &&
-      !msg.createTimeEstimated && Number.isFinite(msg.createTimeMs) &&
-      msg.createTimeMs > (existing.closedAtMs ?? existing.updatedAtMs)
-    // Discard replay reservations made while closed before a fresh turn starts.
-    if (reopen) this.executions.invalidate(topic)
+    const cannotReopen = existing?.status === 'done' && (input.recovery || msg.senderType !== 'user')
+    if (cannotReopen || (existing && isStaleTopicMessage(existing, msg))) {
+      // Delivery can still proceed. Never join the current execution group or publish its reaction.
+      return { outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
+    }
     const execution = this.executions.begin(topic, input.startedAtMs, async (reaction) => {
       await this.syncStatusReaction(topic, reaction).catch((err) => this.logReactionError(err))
     })
     if (existing) {
-      void this.activateForExecution(existing, msg.botId, reopen).catch((err) => this.logReactionError(err))
+      void this.activateForExecution(existing, msg.botId).catch((err) => this.logReactionError(err))
     }
     return execution
   }
@@ -458,9 +464,8 @@ export class TopicService {
   }
 
   private async activateForExecution(
-    existing: ChatTopicRecord, botId: string, reopen: boolean,
+    existing: ChatTopicRecord, botId: string,
   ): Promise<void> {
-    if (existing.status === 'done' && !reopen) return
     const waiting = this.hasPendingInteraction(existing)
     const next = waiting ? 'waiting' : 'active'
     if (existing.status === next) {
@@ -546,8 +551,9 @@ export class TopicService {
 
     const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, anchorInfo)
 
-    // Delayed delivery must never undo a manual close. Only fresh human input reopens it.
-    if (existing?.status === 'done' || (input.execution && !input.execution.isLive())) return existing
+    // Re-resolve the receipt's canonical topic, including untracked deliveries and restarts.
+    if (input.execution && !input.execution.isLive()) return existing
+    if (existing && (existing.status === 'done' || isStaleTopicMessage(existing, msg))) return existing
     if (sent?.messageId) {
       const receipt = `${bot.id}:${msg.chatId}:${sent.messageId}`
       if (this.recentReceipts.has(receipt)) return existing

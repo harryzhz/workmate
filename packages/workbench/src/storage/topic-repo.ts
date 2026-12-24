@@ -30,6 +30,8 @@ export interface ChatTopicRecord {
   readonly createdAtMs: number
   readonly updatedAtMs: number
   readonly closedAtMs?: number
+  /** Most recent close, including after a reopen. */
+  readonly lastClosedAtMs?: number
 }
 
 export interface ResolveChatTopicLookup {
@@ -98,6 +100,7 @@ interface ChatTopicRow {
   readonly created_at_ms: number
   readonly updated_at_ms: number
   readonly closed_at_ms: number | null
+  readonly last_closed_at_ms: number | null
 }
 
 function normalizeStatus(raw: string | undefined): TopicStatus {
@@ -111,6 +114,7 @@ function normalizeTitleSource(raw: string | undefined): TopicTitleSource {
 }
 
 function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
+  const lastClosedAtMs = row.closed_at_ms ?? row.last_closed_at_ms
   return {
     chatId: row.chat_id,
     topicAnchor: row.topic_anchor,
@@ -133,6 +137,7 @@ function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
     ...(row.summary_text ? { summaryText: row.summary_text } : {}),
     createdAtMs: Number(row.created_at_ms),
     updatedAtMs: Number(row.updated_at_ms),
+    ...(lastClosedAtMs != null ? { lastClosedAtMs: Number(lastClosedAtMs) } : {}),
     ...(row.closed_at_ms !== null && row.closed_at_ms !== undefined
       ? { closedAtMs: Number(row.closed_at_ms) }
       : {}),

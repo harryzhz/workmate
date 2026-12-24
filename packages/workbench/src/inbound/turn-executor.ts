@@ -307,7 +307,9 @@ export class InboundTurnExecutor {
         routeKey: preStage.routedDecision.routeKey,
         recovery: Boolean(recovery),
       })
-      const reactionId = await this.addInitialReaction(transport, msg, decision, recovery)
+      const reactionId = execution && !execution.isLive()
+        ? recovery?.existingReactionId
+        : await this.addInitialReaction(transport, msg, decision, recovery)
       if (this.host.isDisposed()) {
         if (!recovery && reactionId) await transport.removeReaction(msg.messageId, reactionId)
         return

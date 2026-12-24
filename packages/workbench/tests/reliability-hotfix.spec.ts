@@ -1264,6 +1264,20 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
     expect(added).toHaveLength(0)
     expect(removed).toHaveLength(0)
 
+    const staleHandle = startQueuedTurnWaitFeedback({
+      transport,
+      msg: { messageId: 'om_stale' },
+      decision: { trigger: 'mention' },
+      activeTurn: {
+        settled: false, reactionRemoved: false,
+        topicExecution: { outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() },
+      },
+      isDisposed: () => false,
+    })
+    await vi.advanceTimersByTimeAsync(QUEUED_WAIT_FEEDBACK_DELAY_MS)
+    await staleHandle.stop()
+    expect(added).toHaveLength(0)
+
     // 2. Waiting >15s on interactive mention -> adds OneSecond emoji, then removes upon stop()
     const slowHandle = startQueuedTurnWaitFeedback({
       transport,

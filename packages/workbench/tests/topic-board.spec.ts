@@ -1198,6 +1198,30 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
     } finally { board.dispose(); topics.dispose(); store.close() }
   })
 
+  it.each(['launchToken', 'ticket', 'sessionId'])('redacts quoted %s values across board display fields', key => {
+    const store = new LarkBridgeStore(createTempDir())
+    try {
+      const raw = JSON.stringify({ session: 123, [key]: 'sample "quoted" private-marker', action_type: 'visible' })
+      const nested = JSON.stringify({ detail: raw })
+      const bot = store.upsertBot(makeBot({ name: '成员' + nested, topicBoardEnabled: true }))
+      const chatId = 'oc_team'
+      store.upsertGroup({ chatId, botId: bot.id, chatName: '示例' + nested, enabled: true })
+      store.topicRepo.upsertTopic({
+        chatId, topicAnchor: 'sample', ownerBotId: bot.id, title: '标题' + nested, lastActorName: '经办' + nested,
+      })
+      const viewer = new TopicBoardViewerService(store)
+      for (const summary of [raw, nested, JSON.stringify({ detail: nested })]) {
+        store.topicRepo.updateSummary(chatId, 'sample', '摘要' + summary, Date.now())
+        const { chatName, items: [item] } = viewer.buildPublicPayload(chatId, '')
+        for (const text of [chatName, item!.title, item!.actorName, item!.ownerName, item!.summaryText]) {
+          expect(text).not.toMatch(/123|sample|quoted|private-marker/)
+          expect(text).toContain('action_type')
+          expect(text).toContain('visible')
+        }
+      }
+    } finally { store.close() }
+  })
+
   it('only links sessions owned by this group and redacts every public display field', () => {
     const store = new LarkBridgeStore(createTempDir())
     const bot = store.upsertBot(makeBot({
