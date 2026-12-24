@@ -110,17 +110,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add \
-            package.json \
-            packages/brand/package.json \
-            packages/channels/lark/package.json \
-            packages/runtimes/shared-stdio/package.json \
-            packages/runtimes/codex/package.json \
-            packages/runtimes/acp/package.json \
-            packages/runtimes/plugin/package.json \
-            packages/workbench/package.json \
-            packages/ui/package.json \
-            packages/cli/package.json
+          node scripts/release-plan.mjs --stage-manifests --tag "$RELEASE_TAG"
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
             if ! git push origin HEAD:main; then
