@@ -82,6 +82,17 @@ interface ActivePeerAskClockControl {
   resume?: () => void
 }
 
+interface PeerAskResources {
+  deadlineTimer?: PauseableTimer
+  linked?: ReturnType<typeof linkAbortSignals>
+  budgetGuard?: PeerAskBudgetGuard
+  session?: {
+    readonly id: string
+    readonly routeKey: string
+    unregister?: () => void
+  }
+}
+
 interface ActivePeerAskState {
   readonly askId: string
   readonly fromBotId: string
@@ -514,7 +525,9 @@ export class LocalPeerBus implements LocalPeerBusPort {
     const timeoutMs = clampAskTimeout(input.timeoutMs)
     // Reserve the concurrency slot synchronously BEFORE any `await` to eliminate TOCTOU races.
     const reservation = this.reservePeerAskSlot(input, validated, startedMs)
-    let handedOffToRunner = false
+    const resources: PeerAskResources = {}
+    let result: PeerAskResult
+    let cleanupFailure: { error: unknown } | undefined
     try {
       const callCtx = await this.resolvePeerAskCallContext(reservation, validated, input.signal, artifacts, startedMs)
       const spec = await this.buildPeerAskExecutionSpec({
@@ -525,8 +538,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
         artifacts,
         timeoutMs,
       })
-      handedOffToRunner = true
-      return await this.runEphemeralPeerAskSession({
+      result = await this.runEphemeralPeerAskSession({
+        resources,
         askId: reservation.askId,
         askController: reservation.askController,
         clockControl: reservation.askState.clockControl,
@@ -537,10 +550,58 @@ export class LocalPeerBus implements LocalPeerBusPort {
         spec,
       })
     } finally {
-      if (!handedOffToRunner) {
-        this.activeAsksById.delete(reservation.askId)
+      // A failed ask must keep its original error even if cleanup also fails.
+      cleanupFailure = await this.releasePeerAsk(reservation.askState, resources)
+    }
+    if (cleanupFailure) throw cleanupFailure.error
+    return result
+  }
+
+  private async releasePeerAsk(
+    { askId, clockControl }: ActivePeerAskState,
+    { budgetGuard, deadlineTimer, linked, session }: PeerAskResources,
+  ): Promise<{ error: unknown } | undefined> {
+    let failure: { error: unknown } | undefined
+    const warn = (stage: string) => {
+      // Storage and runtime errors can contain paths or message content.
+      this.host.ctx.logger?.warn?.(`[workmate][peer-ask] cleanup failed askId=${askId} stage=${stage}`)
+    }
+    const attempt = (stage: string, release: () => void) => {
+      try {
+        release()
+      } catch (error) {
+        failure ??= { error }
+        warn(stage)
       }
     }
+
+    this.activeAsksById.delete(askId)
+    clockControl.pause = undefined
+    clockControl.resume = undefined
+    attempt('budget', () => budgetGuard?.dispose())
+    attempt('deadline', () => deadlineTimer?.dispose())
+    if (session) {
+      // Keep the session index until all ancestor clocks have been resumed.
+      for (const waitId of [...clockControl.activeHumanWaitIds]) {
+        attempt('human-wait', () => this.endSessionHumanWait(session.id, waitId))
+      }
+      this.activeAsksBySession.delete(session.id)
+    }
+    clockControl.activeHumanWaitIds.clear()
+    attempt('cancel', () => linked?.dispose())
+    if (!session) return failure
+
+    attempt('context', () => session.unregister?.())
+    const finishedMs = Date.now()
+    attempt('touch', () => this.host.store.touchCollabTaskSessionActivity?.(session.id, finishedMs))
+    attempt('archive', () => this.host.store.markCollabTaskSessionArchived?.(session.id, finishedMs))
+    try {
+      await this.host.sessions.disposeEphemeral(session.id, session.routeKey, { archive: false })
+    } catch {
+      // Disposal remains best-effort and must not turn a delivered answer into a retry.
+      warn('dispose')
+    }
+    return failure
   }
 
   private validatePeerAskRequest(input: PeerAskRequestInput): {
@@ -1130,6 +1191,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
   }
 
   private async runEphemeralPeerAskSession(options: {
+    readonly resources: PeerAskResources
     readonly askId: string
     readonly askController: AbortController
     readonly clockControl: ActivePeerAskClockControl
@@ -1139,7 +1201,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly callCtx: Awaited<ReturnType<LocalPeerBus['resolvePeerAskCallContext']>>
     readonly spec: Awaited<ReturnType<LocalPeerBus['buildPeerAskExecutionSpec']>>
   }): Promise<PeerAskResult> {
-    const { askId, askController, clockControl, inputSignal, startedMs, validated, callCtx, spec } =
+    const { resources, askId, askController, clockControl, inputSignal, startedMs, validated, callCtx, spec } =
       options
     const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
     const { routeKey, timeoutMs, maxToolCalls, artifacts, promptText, syntheticMsg, decision, execCtx } =
@@ -1174,20 +1236,20 @@ export class LocalPeerBus implements LocalPeerBusPort {
 
     let timedOut = false
     let hardToolCapExceeded = false
-    let budgetGuard: PeerAskBudgetGuard | undefined
-    const deadlineTimer: PauseableTimer = createPauseableTimer(timeoutMs, () => {
+    const deadlineTimer = createPauseableTimer(timeoutMs, () => {
       timedOut = true
       if (!askController.signal.aborted) {
         askController.abort(new TurnAbortedError('user', `同机委派超时（${Math.round(timeoutMs / 1000)}s）`))
       }
     })
+    resources.deadlineTimer = deadlineTimer
     clockControl.pause = () => {
       deadlineTimer.pause()
-      budgetGuard?.pause()
+      resources.budgetGuard?.pause()
     }
     clockControl.resume = () => {
       deadlineTimer.resume()
-      budgetGuard?.resume()
+      resources.budgetGuard?.resume()
     }
 
     const linked = linkAbortSignals([
@@ -1196,6 +1258,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       callCtx.parentCancelSignal,
       askController.signal,
     ])
+    resources.linked = linked
 
     const initialAskAnchor =
       callCtx.threadAnchor ||
@@ -1228,16 +1291,28 @@ export class LocalPeerBus implements LocalPeerBusPort {
       })
     }
     const resolveFinalAskAnchor = (): string =>
-      (ephemeralSessionId
-        ? this.host.store.findCollabTaskAnchorBySession?.(ephemeralSessionId, chatId)
+      (resources.session
+        ? this.host.store.findCollabTaskAnchorBySession?.(resources.session.id, chatId)
         : undefined) ??
       (callCtx.parentSessionId
         ? this.host.store.findCollabTaskAnchorBySession?.(callCtx.parentSessionId, chatId)
         : undefined) ??
       initialAskAnchor
 
-    let ephemeralSessionId: string | undefined
-    let unregisterExecCtx: (() => void) | undefined
+    const bindSession = (id: string) => {
+      const previous = resources.session
+      resources.session = { id, routeKey }
+      if (previous) {
+        this.activeAsksBySession.delete(previous.id)
+        previous.unregister?.()
+      }
+      const active = { ...askState, ephemeralSessionId: id }
+      this.activeAsksById.set(askId, active)
+      this.activeAsksBySession.set(id, active)
+      recordAskCollabSession(id)
+      resources.session.unregister = inbound.registerEphemeralExecutingContext?.(id, execCtx)
+    }
+
     try {
       if (linked.signal.aborted) {
         throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
@@ -1248,15 +1323,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         ephemeralUntracked: true,
         allowRetiringBorrow: true,
       })
-      ephemeralSessionId = acquired.sessionId
-      const activeWithSession: ActivePeerAskState = {
-        ...askState,
-        ephemeralSessionId,
-      }
-      this.activeAsksById.set(askId, activeWithSession)
-      this.activeAsksBySession.set(ephemeralSessionId, activeWithSession)
-      recordAskCollabSession(ephemeralSessionId)
-      unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(ephemeralSessionId, execCtx)
+      bindSession(acquired.sessionId)
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (linked.signal.aborted) {
@@ -1276,28 +1343,13 @@ export class LocalPeerBus implements LocalPeerBusPort {
           ephemeralUntracked: true,
           allowRetiringBorrow: true,
         })
-        if (acquired.sessionId !== prevSessionId) {
-          this.activeAsksBySession.delete(prevSessionId)
-          unregisterExecCtx?.()
-          ephemeralSessionId = acquired.sessionId
-          const reboundState: ActivePeerAskState = {
-            ...askState,
-            ephemeralSessionId,
-          }
-          this.activeAsksById.set(askId, reboundState)
-          this.activeAsksBySession.set(ephemeralSessionId, reboundState)
-          recordAskCollabSession(ephemeralSessionId)
-          unregisterExecCtx = inbound.registerEphemeralExecutingContext?.(
-            ephemeralSessionId,
-            execCtx,
-          )
-        }
+        if (acquired.sessionId !== prevSessionId) bindSession(acquired.sessionId)
       }
       if (linked.signal.aborted) {
         throw linked.signal.reason ?? new TurnAbortedError('user', '同机后台委派已取消')
       }
 
-      budgetGuard = createPeerAskBudgetGuard({
+      resources.budgetGuard = createPeerAskBudgetGuard({
         ctx: this.host.ctx,
         agent: acquired.agent,
         sessionId: acquired.sessionId,
@@ -1321,7 +1373,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         },
       })
       if (clockControl.activeHumanWaitIds.size > 0) {
-        budgetGuard.pause()
+        resources.budgetGuard.pause()
       }
 
       const runner =
@@ -1352,7 +1404,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
         toBotId: targetBot.id,
         toOpenId: targetOpenId,
-        ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
+        toSessionId: acquired.sessionId,
         triggerMessageId: askId,
         hopCount: callCtx.depth,
         maxHops: MAX_PEER_ASK_DEPTH,
@@ -1374,6 +1426,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       }
     } catch (err) {
       const durationMs = Math.max(0, Date.now() - startedMs)
+      const { budgetGuard } = resources
+      const ephemeralSessionId = resources.session?.id
       const toolCalls = budgetGuard?.getToolCallCount()
       const softBrakeReason = budgetGuard?.getSoftBrakeReason()
       const partialAnswer = budgetGuard?.getPartialAnswer()
@@ -1508,29 +1562,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
         throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
       }
       throw new PeerCollabError('peer_ask_failed', errMsg, 500)
-    } finally {
-      budgetGuard?.dispose()
-      deadlineTimer.dispose()
-      clockControl.pause = undefined
-      clockControl.resume = undefined
-      if (ephemeralSessionId && clockControl.activeHumanWaitIds.size > 0) {
-        for (const waitId of [...clockControl.activeHumanWaitIds]) {
-          this.endSessionHumanWait(ephemeralSessionId, waitId)
-        }
-      }
-      clockControl.activeHumanWaitIds.clear()
-      linked.dispose()
-      unregisterExecCtx?.()
-      this.activeAsksById.delete(askId)
-      if (ephemeralSessionId) {
-        this.activeAsksBySession.delete(ephemeralSessionId)
-        const finishedMs = Date.now()
-        this.host.store.touchCollabTaskSessionActivity?.(ephemeralSessionId, finishedMs)
-        this.host.store.markCollabTaskSessionArchived?.(ephemeralSessionId, finishedMs)
-        await this.host.sessions
-          .disposeEphemeral(ephemeralSessionId, routeKey, { archive: false })
-          .catch(() => {})
-      }
     }
   }
 
