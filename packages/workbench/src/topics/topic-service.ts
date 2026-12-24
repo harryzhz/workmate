@@ -23,10 +23,24 @@ import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-r
 import { TopicExecutions, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import type { LarkBridgeStore } from '../store.js'
 
-function isStaleTopicMessage(topic: ChatTopicRecord, msg: InboundLarkMessage): boolean {
-  const cutoff = topic.lastClosedAtMs
-  if (cutoff === undefined) return topic.status === 'done'
+function isStaleTopicMessage(topic: ChatTopicRecord | undefined, msg: InboundLarkMessage): boolean {
+  if (msg.skipTopicTracking) return true
+  const cutoff = topic?.lastClosedAtMs
+  if (cutoff === undefined) return topic?.status === 'done'
   return Boolean(msg.createTimeEstimated) || !Number.isFinite(msg.createTimeMs) || msg.createTimeMs <= cutoff
+}
+
+function sameTopicSource(
+  target: InboundLarkMessage, candidate: InboundLarkMessage,
+  anchor: ResolvedTopicAnchorInfo, replyMode?: GroupReplyMode,
+): boolean {
+  if (candidate.botId !== target.botId || candidate.chatId !== target.chatId || candidate.chatType !== 'group') return false
+  if (candidate.threadId && target.threadId) {
+    return candidate.threadId === target.threadId &&
+      (!candidate.rootId || !target.rootId || candidate.rootId === target.rootId)
+  }
+  if (candidate.messageId === target.messageId) return true
+  return resolveCanonicalTopicAnchor({ ...candidate, replyMode })?.topicAnchor === anchor.topicAnchor
 }
 
 export type TopicChangeKind =
@@ -47,6 +61,7 @@ export interface TopicChangeEvent {
 }
 
 export interface TopicExecutingTurnLike {
+  readonly hasLiveTopicMember?: () => boolean
   readonly botId: string
   readonly chatId: string
   readonly chatType: 'p2p' | 'group'
@@ -426,6 +441,7 @@ export class TopicService {
     readonly routeKey?: string
     readonly sessionId?: string
     readonly recovery?: boolean
+    readonly recoverySources?: () => readonly InboundLarkMessage[]
   }): TopicExecution | undefined {
     const { msg } = input
     if (this.disposed || !isGroupTopicEligible({
@@ -436,14 +452,19 @@ export class TopicService {
     if (!anchor) return undefined
     const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, anchor)
     const topic = { chatId: msg.chatId, topicAnchor: existing?.topicAnchor ?? anchor.topicAnchor }
+    const sources = input.recoverySources
+    const currentSource = sources && (() => sources().findLast(candidate =>
+      !isStaleTopicMessage(existing, candidate) && sameTopicSource(msg, candidate, anchor, input.replyMode),
+    ))
     const cannotReopen = existing?.status === 'done' && (input.recovery || msg.senderType !== 'user')
-    if (cannotReopen || (existing && isStaleTopicMessage(existing, msg))) {
+    const stale = currentSource ? !currentSource() : isStaleTopicMessage(existing, msg)
+    if (cannotReopen || stale) {
       // Delivery can still proceed. Never join the current execution group or publish its reaction.
-      return { outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
+      return { topic, outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
     }
     const execution = this.executions.begin(topic, input.startedAtMs, async (reaction) => {
       await this.syncStatusReaction(topic, reaction).catch((err) => this.logReactionError(err))
-    })
+    }, currentSource)
     if (existing) {
       void this.activateForExecution(existing, msg.botId).catch((err) => this.logReactionError(err))
     }
@@ -523,7 +544,8 @@ export class TopicService {
       readonly emojiType: string
     }
   }): Promise<ChatTopicRecord | undefined> {
-    const { bot, msg, sent } = input
+    const { bot, sent } = input
+    const msg = input.execution?.currentSource?.() ?? input.msg
     if (
       !isGroupTopicEligible({
         chatType: msg.chatType,
@@ -553,7 +575,7 @@ export class TopicService {
 
     // Re-resolve the receipt's canonical topic, including untracked deliveries and restarts.
     if (input.execution && !input.execution.isLive()) return existing
-    if (existing && (existing.status === 'done' || isStaleTopicMessage(existing, msg))) return existing
+    if (existing?.status === 'done' || isStaleTopicMessage(existing, msg)) return existing
     if (sent?.messageId) {
       const receipt = `${bot.id}:${msg.chatId}:${sent.messageId}`
       if (this.recentReceipts.has(receipt)) return existing
@@ -605,7 +627,7 @@ export class TopicService {
         saved
     }
 
-    saved = this.adoptInitialTurnReactionIfEligible(saved, input.adoptedReaction)
+    if (msg.messageId === input.msg.messageId) saved = this.adoptInitialTurnReactionIfEligible(saved, input.adoptedReaction)
 
     const changeKind: TopicChangeKind = !existing
       ? 'created'
@@ -803,7 +825,8 @@ export class TopicService {
     if (this.disposed || this.host.isDisposed?.()) return undefined
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
     const execTurn = input.restoredTarget ? undefined : this.host.getExecutingTurnContext?.(input.sessionId)
-    if (execTurn && (execTurn.chatId !== input.chatId || execTurn.chatType !== 'group')) return undefined
+    if (execTurn && (execTurn.chatId !== input.chatId || execTurn.chatType !== 'group' ||
+      execTurn.hasLiveTopicMember?.() === false)) return undefined
     const target = input.restoredTarget ?? execTurn
     if (target?.sessionMode === 'chat' || target?.sessionMode === 'per_message') return undefined
     const turnAnchor = resolveCanonicalTopicAnchor({

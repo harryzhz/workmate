@@ -1270,7 +1270,10 @@ describe('PR-1 Item 5: Hot-reload reattach concurrency lease & >15s queued wait 
       decision: { trigger: 'mention' },
       activeTurn: {
         settled: false, reactionRemoved: false,
-        topicExecution: { outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() },
+        topicExecution: {
+          topic: { chatId: 'oc_demo', topicAnchor: 'om_root' },
+          outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve(),
+        },
       },
       isDisposed: () => false,
     })

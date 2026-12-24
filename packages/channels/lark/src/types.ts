@@ -1158,6 +1158,8 @@ export interface LarkMention {
 }
 
 export interface InboundLarkMessage {
+  /** Internal continuation of a question that was never associated with the current topic. */
+  readonly skipTopicTracking?: boolean
   /** Only for ordinary follow-up questions on an internal reply, never an actor or approval grant. */
   readonly questionRequester?: {
     readonly sessionId: string

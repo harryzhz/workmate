@@ -365,7 +365,7 @@ export class FeishuAskUserService {
   private registerPending(record: PendingQuestionRecord, restoredTarget?: TopicInteraction['restoredTarget']): void {
     const { view, origin } = record
     this.pending.set(view.id, record)
-    if (!view.chatId) return
+    if (!view.chatId || record.target.skipTopicTracking) return
     this.host.onInteractionPending?.({
       interactionId: view.id,
       ...(restoredTarget ? { restoredTarget } : {}),

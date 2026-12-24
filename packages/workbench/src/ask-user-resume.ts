@@ -22,6 +22,8 @@ export function isQuestionReply(messageId: string): boolean {
 }
 
 export interface QuestionTarget {
+  /** Persist only the decision made at registration. Later closes must not detach a valid card. */
+  readonly skipTopicTracking?: boolean
   readonly routeKey?: string
   readonly bound: boolean
   readonly executionId?: string
@@ -62,6 +64,7 @@ export function captureQuestionTarget(host: FeishuAskUserServiceHost, sid: strin
   const turn = host.getExecutingTurnContext(sid)
   const binding = host.store.getBindingBySessionId(sid)
   return {
+    ...(turn?.hasLiveTopicMember?.() === false ? { skipTopicTracking: true } : {}),
     bound: Boolean(binding), routeKey: binding?.routeKey ?? turn?.routeKey,
     executionId: turn?.executionId, messageId: turn?.messageId, threadId: turn?.threadId,
     rootId: turn?.rootId, sessionMode: turn?.sessionMode, runtime: turn?.questionRuntime,
@@ -141,6 +144,7 @@ export function prepareQuestionResume(host: InboundPipelineHost, input: Question
       sessionId, routeKey: target.routeKey, bound: target.bound,
       openId: view.requesterOpenId, name: view.requesterName,
     } } : {}),
+    ...(target.skipTopicTracking ? { skipTopicTracking: true } : {}),
     messageId: questionReplyId(view.id), msgType: 'text', text, rawContent: '',
     createTimeMs: Date.now(), mentions: [], imageKeys: [],
     replyAnchorMessageId: origin.replyToMessageId || input.cardMessageId,

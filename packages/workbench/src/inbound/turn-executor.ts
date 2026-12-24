@@ -299,6 +299,7 @@ export class InboundTurnExecutor {
         }
       }
 
+      const replaySources = recovery?.batchSourceMsgs
       execution = this.host.topics?.beginExecution({
         msg,
         startedAtMs: startedMs,
@@ -306,6 +307,10 @@ export class InboundTurnExecutor {
         replyMode: preStage.routedDecision.replyMode,
         routeKey: preStage.routedDecision.routeKey,
         recovery: Boolean(recovery),
+        ...(replaySources ? {
+          recoverySources: () => replaySources.filter(source =>
+            !this.registry.isMessageRecalled(bot.id, source.messageId)),
+        } : {}),
       })
       const reactionId = execution && !execution.isLive()
         ? recovery?.existingReactionId

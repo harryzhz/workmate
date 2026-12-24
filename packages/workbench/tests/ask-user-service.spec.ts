@@ -1195,6 +1195,72 @@ it.each(['sent', 'failed'])('restores a %s question to the original topic until 
   } finally { restored.dispose(); topics.dispose() }
 })
 
+it('restores both cards but only an originally valid question holds the reopened topic waiting', async () => {
+  vi.useFakeTimers()
+  const { service, host, input, binding, click } = lateFixture()
+  service.dispose()
+  const { store, ctx } = host
+  const { botId, chatId } = binding
+  const rootId = 'om_root'
+  const key = { chatId, botId, topicAnchor: rootId }
+  let eligible = true
+  const turn = {
+    ...binding, rootId, threadId: 'omt_question', messageId: 'om_request', replyToMessageId: rootId,
+    replyMode: 'new-topic' as const, sessionMode: 'thread' as const, replyInThread: true,
+    hasLiveTopicMember: () => eligible,
+  }
+  const read = () => store.topicRepo.getTopic(chatId, rootId)!
+  const makeTopics = () => new TopicService({
+    ctx, store, getTransport: () => undefined, getExecutingTurnContext: () => turn,
+  })
+  let topics = makeTopics()
+  const hooks = {
+    ...host, getExecutingTurnContext: () => turn,
+    onInteractionPending: (event: TopicInteraction) => topics.markWaitingBySession({ ...event, reason: event.kind }),
+    onInteractionSettled: (event: TopicInteraction) => topics.markActiveAfterInteractionBySession(event),
+  }
+  const original = new FeishuAskUserService(hooks)
+  const ask = async () => {
+    const request = original.requestForSession(input)
+    await vi.advanceTimersByTimeAsync(5000)
+    return (await request).questionId!
+  }
+  original.start()
+  const current = await ask()
+  await topics.markDone(key)
+  await topics.reopenTopic(key)
+  eligible = false
+  const stale = await ask()
+  expect(read().status).toBe('waiting')
+  original.dispose()
+  topics.dispose()
+
+  topics = makeTopics()
+  const restored = new FeishuAskUserService(hooks)
+  try {
+    restored.start()
+    topics.reconcileWaitingTopics()
+    expect(restored.listPending()).toHaveLength(2)
+    expect(host.sendOriginCard).toHaveBeenCalledTimes(2)
+    expect(read().status).toBe('waiting')
+    await restored.handleCardAction(click(current))
+    expect(read().status).toBe('active')
+    const before = read()
+    host.resumeQuestion.mockReturnValueOnce(true)
+    await restored.handleCardAction(click(stale))
+    const job = host.resumeQuestion.mock.calls.at(-1)![0]
+    const prepared = prepareQuestionResume({
+      store, connections: { getTransport: () => ({}) }, isDisposed: () => false,
+    } as never, job)!
+    const execution = topics.beginExecution({ msg: prepared.msg, sessionMode: 'thread', startedAtMs: Date.now(), recovery: true })
+    expect(execution?.isLive()).toBe(false)
+    job.onAccepted()
+    await execution?.finish()
+    expect(restored.listPending()).toHaveLength(0)
+    expect(read()).toEqual(before)
+  } finally { restored.dispose(); topics.dispose() }
+})
+
 it('keeps the original topic waiting for an undelivered approval after the question is cancelled', async () => {
   vi.useFakeTimers()
   const { service, host, input, binding } = lateFixture()

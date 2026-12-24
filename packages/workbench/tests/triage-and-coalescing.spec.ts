@@ -713,6 +713,71 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     }
   })
 
+  it.each([
+    { first: 1, last: -1 }, { first: -1, last: 1 }, { first: 1, last: 2 }, { first: -2, last: -1 },
+  ])('keeps the delivery target but counts only current requests in a reopened batch ($first, $last)', async ({ first, last }) => {
+    const h = createHarness({
+      manualTurnControl: true,
+      triageStream: () => makeToolCallStream({ action: 'handoff', reason: '追问' }),
+    })
+    const { store, manager } = h
+    const fx = makeFakeTransport()
+    const scope = { chatId: 'oc_team', rootId: 'om_batch', threadId: 'omt_batch' }
+    const cutoff = Date.now() - 2000
+    const current = first > 0 || last > 0
+    const bot = store.upsertBot({
+      id: 'bot-1', name: 'DevBot', larkAppId: 'cli_demo', larkAppSecret: 'sec_demo',
+      defaultWorkingDir: h.dir, groupAccessMode: 'all_joined', topicStatusReaction: true,
+      router: { enabled: true, scope: 'passive_only', coalesceQueuedMessages: true },
+    })
+    vi.spyOn(manager.connections, 'getTransport').mockReturnValue(fx.transport)
+    const read = () => store.topicRepo.getTopic(scope.chatId, scope.rootId)!
+    const send = (messageId: string, offset: number) => manager.inbound.handleInbound(bot.id, fx.transport,
+      makeGroupMsg({
+        ...scope, messageId, createTimeMs: cutoff + offset, text: '@DevBot ' + messageId,
+        mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DevBot' }],
+      }))
+    const controller = new AbortController()
+    try {
+      store.topicRepo.upsertTopic({
+        ...scope, topicAnchor: scope.rootId, rootMessageId: scope.rootId, ownerBotId: bot.id,
+        status: 'done', nowMs: cutoff,
+      })
+      const opening = send('om_open', 100)
+      await vi.waitFor(() => expect(h.submittedWorkerPrompts).toHaveLength(1))
+      const pending = [send('om_early', first)]
+      await vi.waitFor(() => expect(store.listPendingTurns().some(t => t.messageId === 'om_early')).toBe(true))
+      pending.push(send('om_late', last))
+      await vi.waitFor(() => expect(store.listPendingTurns()).toHaveLength(3))
+      h.finishNextTurn('已重开')
+      await opening
+      await vi.waitFor(() => expect(h.submittedWorkerPrompts).toHaveLength(2))
+      expect(h.submittedWorkerPrompts[1]).toContain('om_early')
+      expect(h.submittedWorkerPrompts[1]).toContain('om_late')
+      const request = { sessionId: read().latestSessionId!, signal: controller.signal }
+      const approval = manager.approvals.requestForSession({ ...request, toolName: 'example', reason: '测试' })
+      const question = manager.questions.requestForSession({
+        ...request, questions: [{ id: 'q', question: '继续吗', options: [{ label: '继续' }] }],
+      })
+      expect(manager.approvals.listPending()).toHaveLength(1)
+      expect(manager.questions.listPending()).toHaveLength(1)
+      await vi.waitFor(() => expect(read()).toMatchObject({
+        status: current ? 'waiting' : 'active', statusReactionEmoji: current ? 'OneSecond' : 'DONE',
+      }))
+      controller.abort()
+      await Promise.all([question, approval])
+      h.finishNextTurn('合批结果')
+      await Promise.all(pending)
+      expect(fx.sentReplies.at(-1)?.replyToMessageId).toBe('om_late')
+      expect(read()).toMatchObject({ status: 'active', turnCount: current ? 2 : 1, statusReactionEmoji: 'DONE' })
+      expect(store.topicRepo.getTopic(scope.chatId, 'om_late')).toBeUndefined()
+    } finally {
+      controller.abort()
+      await manager.stop()
+      store.close()
+    }
+  })
+
   it('coalesces multiple messages queued while Worker is busy into a single follow-up turn and cleans up all reactions', async () => {
     const h = createHarness({
       manualTurnControl: true,

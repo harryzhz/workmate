@@ -29,6 +29,7 @@ const first = { messageId: 'om_first' }
 const survivor = { ...first, pendingHandoff: handoff('有效请求') }
 
 async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean, options: {
+  reopened?: { readonly first: number; readonly last: number }
   peers?: readonly (Partial<LarkPendingTurn> & { messageId: string })[]
   receipts?: readonly ('ok' | 'recalled' | 'timeout')[]
   blockAt?: number
@@ -87,6 +88,11 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
   })
   const topic = () => store.topicRepo.getTopic(scope.chatId, scope.rootId)!
   expect(topic().statusReactionEmoji).toBe('DONE')
+  const cutoff = Date.now() - 10_000
+  if (options.reopened) {
+    store.topicRepo.updateStatus(scope.chatId, scope.rootId, 'done', { closedAtMs: cutoff })
+    await topics.reopenTopic({ chatId: scope.chatId, topicAnchor: scope.rootId })
+  }
   addReaction.mockClear()
   const members = [...(options.peers ?? []), {
     messageId: 'om_next', ...(staged ? { pendingHandoff: handoff('最新请求') } : {}),
@@ -96,7 +102,10 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     routeKey: [bot.larkAppId, scope.chatId, scope.rootId].join(':'),
     trigger: 'mention', replyMode: options.replyMode ?? 'new-topic', allowSilentEmptyReply: false,
     sessionId, startedAtMs: Date.now() - 5000 + i, status: 'interrupted',
-    inboundMsg: msg(messageId), targetTurn: 1, traceId: 'trace_' + messageId, ...overrides,
+    inboundMsg: options.reopened
+      ? { ...msg(messageId), createTimeMs: cutoff + (i ? options.reopened.last : options.reopened.first) }
+      : msg(messageId),
+    targetTurn: 1, traceId: 'trace_' + messageId, ...overrides,
   }))
   const pipeline = new InboundPipeline(host)
   const recovery = pipeline.recoverStalePendingTurns(bot.id)
@@ -116,6 +125,23 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     close: () => { topics.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) },
   }
 }
+
+it.each([
+  { first: 1, last: -1 }, { first: -1, last: 1 }, { first: -2, last: -1 },
+  { first: 1, last: -1, recall: 'om_first' }, { first: -1, last: 1, recall: 'om_next' },
+  { first: 1, last: 2, recall: 'om_next' },
+])('rechecks live topic members during a recovered send ($first, $last, $recall)', async test => {
+  const f = await fixture('send', false, { peers: [first], reopened: test })
+  try {
+    if (test.recall) f.recall(test.recall)
+    await f.finish()
+    expect(f.sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ replyToMessageId: 'om_next' }))
+    const current = (test.first > 0 && test.recall !== 'om_first') || (test.last > 0 && test.recall !== 'om_next')
+    expect(f.topic().turnCount).toBe(current ? 2 : 1)
+    expect(f.topic().statusReactionEmoji).toBe(current ? 'DONE' : undefined)
+    if (test.first < 0 && test.last < 0) expect(f.addReaction).not.toHaveBeenCalled()
+  } finally { f.close() }
+})
 
 describe.each([false, true])('completed recovery with staged handoff = %s', staged => {
   it.each([
