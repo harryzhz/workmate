@@ -7,6 +7,7 @@
  *   node scripts/release-plan.mjs --check-superseded --event push --ref refs/heads/main --head-sha <sha> --remote-main-sha <sha> [--github-output "$GITHUB_OUTPUT"]
  *   node scripts/release-plan.mjs --event push --ref refs/heads/main [--bump patch] [--head-sha <sha>] [--remote-main-sha <sha>] [--github-output "$GITHUB_OUTPUT"]
  *   node scripts/release-plan.mjs --apply 0.1.1
+ *   node scripts/release-plan.mjs --stage-manifests --tag v0.1.1
  *   node scripts/release-plan.mjs --bump 0.2.0
  */
 import { execFileSync } from 'node:child_process'
@@ -265,6 +266,14 @@ function parseArg(argv, flag) {
 function main() {
   const repoRoot = defaultRepoRoot
   const argv = process.argv.slice(2)
+
+  if (argv.includes('--stage-manifests')) {
+    const tag = parseArg(argv, '--tag')
+    if (!tag) throw new Error('--stage-manifests requires --tag')
+    verifyWorkspaceVersions(repoRoot, tag)
+    runGit(repoRoot, ['add', '--', ...VERSIONED_PACKAGE_PATHS])
+    return
+  }
 
   if (argv.includes('--check')) {
     const tag = parseArg(argv, '--tag') || undefined

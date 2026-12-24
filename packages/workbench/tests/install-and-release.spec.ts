@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   SUPERSEDED_MAIN_PUSH_REASON,
+  VERSIONED_PACKAGE_PATHS,
   computeReleasePlan,
   detectBumpLevel,
   isMainPushSuperseded,
@@ -50,6 +51,33 @@ describe('WorkMate install scripts & release plan', () => {
     const res = verifyWorkspaceVersions(REPO_ROOT)
     expect(res.packageCount).toBe(11)
     expect(res.version).toMatch(/^\d+\.\d+\.\d+/)
+  })
+
+  it('stages every versioned manifest including Live and leaves unrelated changes out of the release', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workmate-release-index-'))
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+    const plan = (...args: string[]) => execFileSync(process.execPath, ['scripts/release-plan.mjs', ...args], {
+      cwd: dir, encoding: 'utf8', stdio: 'pipe',
+    })
+    try {
+      git('init', '--quiet')
+      mkdirSync(join(dir, 'scripts'))
+      copyFileSync(RELEASE_PLAN_SCRIPT, join(dir, 'scripts/release-plan.mjs'))
+      for (const file of VERSIONED_PACKAGE_PATHS) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true })
+        writeFileSync(join(dir, file), JSON.stringify({ version: '0.1.0' }))
+      }
+      writeFileSync(join(dir, 'unrelated.txt'), 'do not stage')
+      plan('--apply', '0.1.1')
+      expect(() => plan('--stage-manifests', '--tag', 'v0.1.2')).toThrow(/does not match/)
+      expect(git('diff', '--cached', '--name-only')).toBe('')
+      plan('--stage-manifests', '--tag', 'v0.1.1')
+      expect(git('diff', '--cached', '--name-only').split('\n')).toEqual([...VERSIONED_PACKAGE_PATHS].sort())
+      expect(JSON.parse(git('show', ':packages/live/package.json')).version).toBe('0.1.1')
+      expect(readFileSync(RELEASE_WORKFLOW, 'utf8')).toContain('node scripts/release-plan.mjs --stage-manifests --tag "$RELEASE_TAG"')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('plans automatic patch/minor/major releases on main push while skipping release commits and docs-only changes', () => {
