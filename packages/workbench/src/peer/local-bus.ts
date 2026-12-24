@@ -82,6 +82,8 @@ interface ActivePeerAskClockControl {
   resume?: () => void
 }
 
+type PeerAskStopStatus = 'ok' | 'error' | 'timeout' | 'cancelled'
+
 interface PeerAskResources {
   deadlineTimer?: PauseableTimer
   linked?: ReturnType<typeof linkAbortSignals>
@@ -553,7 +555,8 @@ export class LocalPeerBus implements LocalPeerBusPort {
       // A failed ask must keep its original error even if cleanup also fails.
       cleanupFailure = await this.releasePeerAsk(reservation.askState, resources)
     }
-    if (cleanupFailure) throw cleanupFailure.error
+    // Preserve a partial answer already recovered at the hard tool cap.
+    if (cleanupFailure && !result.stoppedByHardToolCap) throw cleanupFailure.error
     return result
   }
 
@@ -924,6 +927,48 @@ export class LocalPeerBus implements LocalPeerBusPort {
     }
   }
 
+  /** A stopped ask already has an outcome. Audit failures must not replace it or trigger a retry. */
+  private auditStoppedPeerAsk(
+    state: ActivePeerAskState,
+    options: {
+      readonly sourceOpenId: string
+      readonly artifacts: readonly PeerArtifactRef[]
+      readonly sessionId?: string
+      readonly resolveAnchor?: () => string
+      readonly durationMs: number
+      readonly status: PeerAskStopStatus
+      readonly reason: string
+    },
+  ): void {
+    let stage = 'anchor'
+    try {
+      const anchor = options.resolveAnchor ? options.resolveAnchor() : state.threadAnchor
+      stage = 'event'
+      this.host.store.recordPeerCollabEvent({
+        kind: 'ask',
+        mode: 'local',
+        chatId: state.chatId,
+        ...(anchor ? { threadAnchor: anchor } : {}),
+        ...(anchor?.startsWith('omt_') ? { threadId: anchor } : {}),
+        fromBotId: state.fromBotId,
+        ...(options.sourceOpenId ? { fromOpenId: options.sourceOpenId } : {}),
+        ...(state.parentSessionId ? { fromSessionId: state.parentSessionId } : {}),
+        toBotId: state.toBotId,
+        toOpenId: state.toOpenId,
+        ...(options.sessionId ? { toSessionId: options.sessionId } : {}),
+        triggerMessageId: state.askId,
+        hopCount: state.depth,
+        maxHops: MAX_PEER_ASK_DEPTH,
+        status: options.status,
+        summary: `${state.questionPreview}（${options.reason}）`,
+        ...(options.artifacts.length > 0 ? { artifacts: options.artifacts } : {}),
+        durationMs: options.durationMs,
+      })
+    } catch {
+      this.host.ctx.logger?.warn?.(`[workmate][peer-ask] audit failed askId=${state.askId} stage=${stage}`)
+    }
+  }
+
   private async resolvePeerAskCallContext(
     reservation: ReturnType<LocalPeerBus['reservePeerAskSlot']>,
     validated: ReturnType<LocalPeerBus['validatePeerAskRequest']>,
@@ -942,7 +987,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
     readonly originHuman?: PeerCollabOriginHuman
     readonly originFromAutomation?: boolean
   }> {
-    const { sourceBot, sourceOpenId, targetBot, targetOpenId, chatId, question } = validated
+    const { sourceBot, sourceOpenId, targetBot, chatId } = validated
     const originHuman = await this.resolveOriginHumanForTargetBot({
       sourceBotId: sourceBot.id,
       targetBot,
@@ -962,23 +1007,11 @@ export class LocalPeerBus implements LocalPeerBusPort {
       this.host.shutdownSignal.aborted
     ) {
       const errMsg = `向「${targetBot.name}」的同机静默委派已取消`
-      this.host.store.recordPeerCollabEvent({
-        kind: 'ask',
-        mode: 'local',
-        chatId,
-        ...(reservation.threadAnchor ? { threadAnchor: reservation.threadAnchor } : {}),
-        ...(reservation.threadAnchor?.startsWith('omt_') ? { threadId: reservation.threadAnchor } : {}),
-        fromBotId: sourceBot.id,
-        ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
-        ...(reservation.parentSessionId ? { fromSessionId: reservation.parentSessionId } : {}),
-        toBotId: targetBot.id,
-        toOpenId: targetOpenId,
-        triggerMessageId: reservation.askId,
-        hopCount: reservation.depth,
-        maxHops: MAX_PEER_ASK_DEPTH,
+      this.auditStoppedPeerAsk(reservation.askState, {
+        sourceOpenId,
+        artifacts,
         status: 'cancelled',
-        summary: `${question.slice(0, 80)}（${errMsg}）`,
-        ...(artifacts.length > 0 ? { artifacts } : {}),
+        reason: errMsg,
         durationMs: Math.max(0, Date.now() - startedMs),
       })
       throw new PeerCollabError('peer_ask_cancelled', errMsg, 499)
@@ -1437,31 +1470,21 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ].filter(Boolean)
       const diagSuffix = diagParts.length > 0 ? ` [${diagParts.join(', ')}]` : ''
 
+      const audit = (status: PeerAskStopStatus, reason: string) =>
+        this.auditStoppedPeerAsk(askState, {
+          sourceOpenId,
+          artifacts,
+          sessionId: ephemeralSessionId,
+          resolveAnchor: resolveFinalAskAnchor,
+          durationMs,
+          status,
+          reason: reason + diagSuffix,
+        })
+
       if (hardToolCapExceeded && !timedOut) {
-        const finalAskAnchor = resolveFinalAskAnchor()
-        const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
         if (partialAnswer) {
           const stoppedAnswer = `${partialAnswer}\n\n（注：目标运行时不支持中途软刹车，工具调用已达 ${toolCalls ?? maxToolCalls} 步超出上限 ${maxToolCalls} 步，已提前止损并返回上述已捕获结论；如需多步深入排查请改用 workmate peer handoff 异步交棒）`
-          this.host.store.recordPeerCollabEvent({
-            kind: 'ask',
-            mode: 'local',
-            chatId,
-            threadAnchor: finalAskAnchor,
-            ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
-            fromBotId: sourceBot.id,
-            ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
-            ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
-            toBotId: targetBot.id,
-            toOpenId: targetOpenId,
-            ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
-            triggerMessageId: askId,
-            hopCount: callCtx.depth,
-            maxHops: MAX_PEER_ASK_DEPTH,
-            status: 'ok',
-            summary: `${question.slice(0, 80)}（超步止损返回已捕获结论${diagSuffix}）`,
-            ...(artifacts.length > 0 ? { artifacts } : {}),
-            durationMs,
-          })
+          audit('ok', '超步止损返回已捕获结论')
           return {
             mode: 'local',
             fromBotId: sourceBot.id,
@@ -1477,26 +1500,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
           }
         }
         const capErrMsg = `向「${targetBot.name}」的同机静默委派因目标运行时不支持中途软刹车且工具调用超出上限（${toolCalls ?? maxToolCalls} 步 / 上限 ${maxToolCalls} 步）提前止损，未捕获到有效中间结论；请改用 workmate peer handoff 异步交棒`
-        this.host.store.recordPeerCollabEvent({
-          kind: 'ask',
-          mode: 'local',
-          chatId,
-          threadAnchor: finalAskAnchor,
-          ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
-          fromBotId: sourceBot.id,
-          ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
-          ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
-          toBotId: targetBot.id,
-          toOpenId: targetOpenId,
-          ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
-          triggerMessageId: askId,
-          hopCount: callCtx.depth,
-          maxHops: MAX_PEER_ASK_DEPTH,
-          status: 'error',
-          summary: `${question.slice(0, 80)}（${capErrMsg}${diagSuffix}）`,
-          ...(artifacts.length > 0 ? { artifacts } : {}),
-          durationMs,
-        })
+        audit('error', capErrMsg)
         throw new PeerCollabError('peer_ask_tool_cap_exceeded', capErrMsg, 504, {
           ...(softBrakeReason ? { softBrakeReason } : {}),
           ...(toolCalls !== undefined ? { toolCalls } : {}),
@@ -1520,7 +1524,6 @@ export class LocalPeerBus implements LocalPeerBusPort {
           : err instanceof Error
             ? err.message
             : String(err)
-      const eventSummaryReason = timedOut ? `${baseTimeoutMsg}${diagSuffix}` : `${errMsg}${diagSuffix}`
 
       if (timedOut) {
         this.host.ctx.logger?.warn?.(
@@ -1528,29 +1531,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
         )
       }
 
-      const finalAskAnchor = resolveFinalAskAnchor()
-      const finalAskThreadId = finalAskAnchor.startsWith('omt_') ? finalAskAnchor : undefined
-      this.host.store.recordPeerCollabEvent({
-        kind: 'ask',
-        mode: 'local',
-        chatId,
-        threadAnchor: finalAskAnchor,
-        ...(finalAskThreadId ? { threadId: finalAskThreadId } : {}),
-        fromBotId: sourceBot.id,
-        ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
-        ...(callCtx.parentSessionId ? { fromSessionId: callCtx.parentSessionId } : {}),
-        toBotId: targetBot.id,
-        toOpenId: targetOpenId,
-        ...(ephemeralSessionId ? { toSessionId: ephemeralSessionId } : {}),
-        triggerMessageId: askId,
-        hopCount: callCtx.depth,
-        maxHops: MAX_PEER_ASK_DEPTH,
-        status,
-        summary: `${question.slice(0, 80)}（${eventSummaryReason}）`,
-        ...(artifacts.length > 0 ? { artifacts } : {}),
-        durationMs,
-      })
-
+      audit(status, timedOut ? baseTimeoutMsg : errMsg)
       if (timedOut) {
         throw new PeerCollabError('peer_ask_timeout', errMsg, 504, {
           ...(timeoutPartialAnswer ? { partialAnswer: timeoutPartialAnswer } : {}),
