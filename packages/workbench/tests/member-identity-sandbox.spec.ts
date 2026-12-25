@@ -2495,8 +2495,14 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
     }
   })
 
-  it('auto-binds sandboxed gh credential helper for authorized GitHub hosts without leaking across members', async () => {
-    const fakeBinDir = makeTempDir('wm-fake-gh-bin-')
+  it.each(['commonjs', 'module'])('auto-binds sandboxed gh per member and host under a %s package', async (parentType) => {
+    const fixtureDir = makeTempDir('wm-fake-gh-')
+    writeFileSync(join(fixtureDir, 'package.json'), JSON.stringify({ type: parentType }))
+    const fakeBinDir = join(fixtureDir, 'bin')
+    mkdirSync(fakeBinDir)
+    // The extensionless gh uses require() regardless of the enclosing package type.
+    writeFileSync(join(fakeBinDir, 'package.json'), JSON.stringify({ type: 'commonjs' }))
+
     const repoDir = makeTempDir('wm-gh-cred-repo-')
     const fakeGhPath = join(fakeBinDir, 'gh')
     const fakeGhScript = [
