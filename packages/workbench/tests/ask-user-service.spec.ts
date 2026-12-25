@@ -1,8 +1,9 @@
+import { getEventListeners } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { LarkAskUserAnswer, LarkAskUserQuestionItem } from '@workmate/channel-lark'
+import type { LarkAskUserAnswer, LarkAskUserQuestionItem, LarkContactRequest } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   FeishuAskUserService,
@@ -685,7 +686,8 @@ it.each([
     expect(await sandbox.execute()).toMatchObject({ ...expected, allowed, ...(!allowed ? { code: 'auth_required' } : {}) })
     expect(await sandbox.inspect()).toMatchObject({ resolved: true, source: 'question_reply', unionId })
     if (scenario === 'live' || scenario === 'live-denied') {
-      expect(live).toHaveBeenCalledExactlyOnceWith(binding.botId, 'ou_peer', binding.larkAppId)
+      expect(live).toHaveBeenCalledExactlyOnceWith(binding.botId, 'ou_peer', binding.larkAppId,
+        expect.objectContaining({ signal: expect.any(AbortSignal), deadlineMs: expect.any(Number) }))
     }
     if (scenario === 'other-app') return
     learn(binding.botId, 'on_other')
@@ -693,6 +695,108 @@ it.each([
     expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
   } finally { sandbox.dispose() }
 })
+
+describe.each(['execute', 'inspect'] as const)('late-answer request lifetime for %s', mode => {
+  it.each(['already-aborted', 'turn-ended', 'caller', 'turn', 'timeout', 'late-success'] as const)(
+    'rejects %s without accepting late identity evidence', async change => {
+      const fixture = memberQuestion({ senderUnionId: undefined })
+      const caller = new AbortController()
+      const turn = new AbortController()
+      const late = Promise.withResolvers<{ openId: string; unionId: string }>()
+      const lookup = vi.fn((_bot, _open, _app, _request?: LarkContactRequest) => late.promise)
+      const sandbox = questionSandbox(fixture, lookup)
+      const { identity, toolName } = sandbox
+      const { sessionId } = fixture.input
+      try {
+        sandbox.authorize('open:ou_peer')
+        sandbox.authorize('on_peer')
+        identity.updateConfig({ allowNonHumanServiceIdentity: true, serviceIdentityUnionId: 'on_peer' })
+        await fixture.service.handleCardAction(await fixture.wait())
+        const current = { ...fixture.resume(), cancelSignal: turn.signal }
+        fixture.getExecutingTurnContext.mockReturnValue(current)
+        if (change === 'already-aborted') caller.abort()
+        if (change === 'turn-ended') turn.abort()
+        const manager = { identity, store: fixture.host.store } as unknown as LarkBridgeManager
+        const timers = vi.getTimerCount()
+        let settled = false
+        const pending = dispatchLarkApiRequest(fixture.fake.ctx, manager, {
+          ...(mode === 'execute'
+            ? { method: 'POST', path: '/agent/identity/resolve', body: { toolName } }
+            : { method: 'GET', path: '/agent/identity/me' }),
+          sessionId, isCliAuthenticated: true, principalKind: 'cli',
+          ...(change === 'timeout' ? {} : { signal: caller.signal }),
+        }).finally(() => { settled = true })
+        await vi.advanceTimersByTimeAsync(0)
+        const preCancelled = change === 'already-aborted' || change === 'turn-ended'
+        expect(lookup).toHaveBeenCalledTimes(preCancelled ? 0 : 1)
+        const request = lookup.mock.calls[0]?.[3]
+        if (!preCancelled) {
+          expect(settled).toBe(false)
+          expect(request?.signal.aborted).toBe(false)
+          expect(request?.deadlineMs).toBe(Date.now() + 10_000)
+          if (change === 'timeout') {
+            await vi.advanceTimersByTimeAsync(9_999)
+            expect(settled).toBe(false)
+            await vi.advanceTimersByTimeAsync(1)
+          } else if (change === 'turn') turn.abort()
+          else {
+            if (change === 'late-success') late.resolve({ openId: 'ou_peer', unionId: 'on_peer' })
+            caller.abort()
+          }
+          await vi.advanceTimersByTimeAsync(0)
+          expect(request?.signal.aborted).toBe(true)
+          expect(getEventListeners(request!.signal, 'abort')).toHaveLength(0)
+        }
+        expect(settled).toBe(true)
+        expect((await pending).payload).toMatchObject(mode === 'execute' ? { allowed: false } : { resolved: false })
+        expect(vi.getTimerCount()).toBe(timers)
+        late.resolve({ openId: 'ou_peer', unionId: 'on_peer' })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(current.questionMember?.unionId).toBeUndefined()
+        const audit = identity.listAuditEvents({ limit: 20 }).filter(e => e.action === 'resolve')
+        expect(audit.map(e => e.outcome)).toEqual(mode === 'execute' ? ['denied'] : [])
+        if (!turn.signal.aborted) {
+          expect(await sandbox.execute()).toMatchObject({ allowed: true, member: { unionId: 'on_peer' } })
+          expect(lookup).toHaveBeenCalledTimes(preCancelled ? 1 : 2)
+          expect(vi.getTimerCount()).toBe(timers)
+        }
+      } finally { sandbox.dispose() }
+    },
+  )
+})
+
+it.each(['caller', 'turn', 'replacement', 'revoked'] as const)(
+  'rechecks %s before recording a late-answer tool grant after asynchronous setup', async change => {
+    const fixture = memberQuestion()
+    const caller = new AbortController()
+    const turn = new AbortController()
+    const sandbox = questionSandbox(fixture)
+    const { identity, toolName } = sandbox
+    try {
+      sandbox.authorize('on_peer')
+      await fixture.service.handleCardAction(await fixture.wait())
+      const current = { ...fixture.resume(), cancelSignal: turn.signal }
+      fixture.getExecutingTurnContext.mockReturnValue(current)
+      const started = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      vi.spyOn(identity.registry.get('isolated-home'), 'resolveEnv').mockImplementation(async () => {
+        started.resolve()
+        await release.promise
+        return { envSet: {}, envUnset: [], prependArgs: [] }
+      })
+      const pending = identity.resolveForExecution({ sessionId: fixture.input.sessionId, toolName, signal: caller.signal })
+      await started.promise
+      if (change === 'caller') caller.abort()
+      if (change === 'turn') turn.abort()
+      if (change === 'replacement') fixture.getExecutingTurnContext.mockReturnValue({ ...current, executionId: 'new' })
+      if (change === 'revoked') identity.resetMember('on_peer', toolName)
+      release.resolve()
+      expect(await pending).toMatchObject({ allowed: false, code: change === 'revoked' ? 'auth_required' : 'non_human_turn_denied' })
+      const audit = identity.listAuditEvents({ limit: 20 }).filter(e => e.action === 'resolve')
+      expect(audit.map(e => e.outcome)).toEqual([change === 'revoked' ? 'auth_required' : 'denied'])
+    } finally { sandbox.dispose() }
+  },
+)
 
 it.each(['replacement', 'rebind', 'cancel', 'conflict', 'revoked'] as const)(
   'revalidates a late answer after an in-flight directory lookup (%s)', async change => {

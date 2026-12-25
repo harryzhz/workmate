@@ -477,16 +477,16 @@ export class LarkBridgeManager {
         const bot = this.store.getBot(botId)
         return bot ? { botName: bot.name, adminUsers: bot.adminUsers } : undefined
       },
-      resolveUserUnionId: async (botId, openId, expectedAppId) => {
+      resolveUserUnionId: async (botId, openId, expectedAppId, request) => {
         const bot = this.store.getBot(botId)
         if (!bot) return undefined
         const active = this.connections.transports.get(botId)
         if (expectedAppId) {
           // A new transport would bypass backoff on the connection that received this answer.
-          if (bot.larkAppId !== expectedAppId || active?.config.larkAppId !== expectedAppId) {
+          if (!request || bot.larkAppId !== expectedAppId || active?.config.larkAppId !== expectedAppId) {
             throw new Error('提问所属应用连接不可用，无法核对成员身份')
           }
-          const verified = await active.transport.verifyUserIdentity(openId, expectedAppId)
+          const verified = await active.transport.verifyUserIdentity(openId, expectedAppId, request)
           if (this.connections.transports.get(botId) !== active || this.store.getBot(botId)?.larkAppId !== expectedAppId) {
             throw new Error('核对成员身份期间提问应用已切换')
           }

@@ -1,9 +1,39 @@
-import type { InboundLarkMessage } from '@workmate/channel-lark'
+import type { InboundLarkMessage, LarkContactRequest } from '@workmate/channel-lark'
 import type { ExecutingTurnContext } from '../inbound/turn-execution-envelope.js'
 import type { LarkBridgeStore } from '../store.js'
 import { classifyExecutingTurnActor } from './turn-actor.js'
 
 export type QuestionMember = NonNullable<InboundLarkMessage['questionMember']>
+
+// Leave time for grant checks and tool setup within the CLI's 25 second request window.
+const QUESTION_LOOKUP_TIMEOUT_MS = 10_000
+
+export async function lookupQuestionIdentity<T>(
+  parent: AbortSignal | undefined,
+  read: (request: LarkContactRequest) => Promise<T>,
+): Promise<T> {
+  parent?.throwIfAborted()
+  const timeout = new AbortController()
+  const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal
+  const deadlineMs = Date.now() + QUESTION_LOOKUP_TIMEOUT_MS
+  const timer = setTimeout(() => timeout.abort(), QUESTION_LOOKUP_TIMEOUT_MS)
+  timer.unref?.()
+  // An unresponsive provider must not keep the caller waiting even if it ignores abort.
+  let onAbort: (() => void) | undefined
+  try {
+    const result = await new Promise<T>((resolve, reject) => {
+      onAbort = () => reject(signal.reason)
+      signal.addEventListener('abort', onAbort, { once: true })
+      read({ signal, deadlineMs }).then(resolve, reject)
+    })
+    signal.throwIfAborted()
+    if (Date.now() >= deadlineMs) throw new Error('通讯录身份核验超时')
+    return result
+  } finally {
+    clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
 
 // A continuation shares this evidence with its pending turn and subsequent questions.
 // Pin the first confirmed identity so later checks cannot switch to another member.

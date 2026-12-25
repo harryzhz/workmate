@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
+import { contactRequest, createLarkHttpInstance, type LarkContactRequest } from './lark-contact-request.js'
 import {
   createReadyCardCallbackStatus,
   createUnknownCardCallbackStatus,
@@ -286,6 +287,7 @@ export class LarkBotTransport {
       appId: bot.larkAppId,
       appSecret: bot.larkAppSecret,
       disableTokenCache: false,
+      httpInstance: createLarkHttpInstance(),
       loggerLevel: lark.LoggerLevel.warn,
       logger: this.sdkLogger,
     })
@@ -1878,9 +1880,14 @@ export class LarkBotTransport {
   }
 
   /** Bypass display caches. Only a successful, matching SDK response can attest a missing union ID. */
-  async verifyUserIdentity(openId: string, expectedAppId: string): Promise<{ openId: string; unionId?: string }> {
+  async verifyUserIdentity(
+    openId: string,
+    expectedAppId: string,
+    request: LarkContactRequest,
+  ): Promise<{ openId: string; unionId?: string }> {
     if (!expectedAppId || this.bot.larkAppId !== expectedAppId) throw new Error('通讯录应用不匹配')
-    const user = await this.fetchContactUser(openId)
+    request.signal.throwIfAborted()
+    const user = await contactRequest.run(request, () => this.fetchContactUser(openId))
     return { openId: user.openId, ...(user.unionId ? { unionId: user.unionId } : {}) }
   }
 
@@ -1894,11 +1901,13 @@ export class LarkBotTransport {
   private async fetchContactUser(openId: string, fallbackName?: string): Promise<CachedUserDetail> {
     if (!openId.trim()) throw new Error('缺少通讯录用户标识')
     this.checkContactBackoff(openId)
+    const request = contactRequest.getStore()
     try {
       const res = await this.client.contact.user.get({
         path: { user_id: openId },
         params: { user_id_type: 'open_id' },
       })
+      request?.signal.throwIfAborted()
       // A concurrent failure while awaiting the SDK invalidates this in-flight result.
       this.checkContactBackoff(openId)
       if (res?.code !== 0) throw new Error('通讯录查询未成功')
@@ -1920,6 +1929,8 @@ export class LarkBotTransport {
         cachedAtMs: Date.now(),
       }
     } catch (error) {
+      // A cancelled lookup says nothing about the directory or concurrent lookups.
+      if (request && (request.signal.aborted || Date.now() >= request.deadlineMs)) throw error
       if (!this.contactDeniedUntilMs.has(openId)) {
         setBoundedCacheEntry(this.contactDeniedUntilMs, openId, Date.now() + CONTACT_DENIED_TTL_MS, MAX_CONTACT_DENIED_CACHE)
       }

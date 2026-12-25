@@ -554,6 +554,7 @@ export class MemberIdentityService {
    * using the exact same human, bot-listener admin, schedule/reminder creator, and dreaming rules.
    */
   async inspectSessionIdentity(input: {
+    readonly signal?: AbortSignal
     readonly sessionId?: string
     readonly externalSessionId?: string
   }): Promise<SessionIdentityInspectionResult> {
