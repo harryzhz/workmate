@@ -203,38 +203,34 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
     expect(undeclared).toEqual([])
   })
 
-  it('serves concise offline subcommand --help / help without cli-endpoint.json', async () => {
+  // Each real CLI startup gets its own test timeout and temporary home.
+  it.each([
+    { args: ['reminder', 'create', '--help'], expectContains: '--after' },
+    { args: ['reminder', 'update', '--help'], expectContains: '--after' },
+    { args: ['peer', 'handoff', '--help'], expectContains: '--summary' },
+    { args: ['memory', 'help'], expectContains: 'upsert' },
+    { args: ['history', '--help'], expectContains: '--compact' },
+    { args: ['send', '--help'], expectContains: '--content-file' },
+    { args: ['silence', '--help'], expectContains: '--force' },
+    { args: ['schedule', '--help'], expectContains: 'clear-ended' },
+    { args: ['schedule', 'clear-ended', '--help'], expectContains: '--bot' },
+    { args: ['message', '--help'], expectContains: '--no-download' },
+    { args: ['ask', '--help'], expectContains: '--required' },
+    { args: ['session', 'list', '--help'], expectContains: '--include-internal' },
+  ])('serves concise offline help for $args without cli-endpoint.json', async ({ args, expectContains }) => {
     const emptyHome = makeTempDir('workmate-offline-home-')
-    const offlineEnv = {
+    const res = await runCli(args, {
       WORKMATE_HOME: emptyHome,
       DSH_HOME: emptyHome,
       WORKMATE_API_URL: '',
       WORKMATE_CLI_TOKEN: '',
       WORKMATE_ENDPOINT_FILE: join(emptyHome, 'missing-endpoint.json'),
-    }
+    })
 
-    const cases: Array<{ readonly args: string[]; readonly expectContains: string }> = [
-      { args: ['reminder', 'create', '--help'], expectContains: '--after' },
-      { args: ['reminder', 'update', '--help'], expectContains: '--after' },
-      { args: ['peer', 'handoff', '--help'], expectContains: '--summary' },
-      { args: ['memory', 'help'], expectContains: 'upsert' },
-      { args: ['history', '--help'], expectContains: '--compact' },
-      { args: ['send', '--help'], expectContains: '--content-file' },
-      { args: ['silence', '--help'], expectContains: '--force' },
-      { args: ['schedule', '--help'], expectContains: 'clear-ended' },
-      { args: ['schedule', 'clear-ended', '--help'], expectContains: '--bot' },
-      { args: ['message', '--help'], expectContains: '--no-download' },
-      { args: ['ask', '--help'], expectContains: '--required' },
-      { args: ['session', 'list', '--help'], expectContains: '--include-internal' },
-    ]
-
-    for (const c of cases) {
-      const res = await runCli(c.args, offlineEnv)
-      expect(res.exitCode, `command: workmate ${c.args.join(' ')} stderr=${res.stderr}`).toBe(0)
-      expect(res.stdout).toContain(c.expectContains)
-      expect(res.stdout).not.toContain('WorkMate CLI — 数字伙伴与宿主控制台命令行工具')
-      expect(res.stdout.split(/\r?\n/).length).toBeLessThan(50)
-    }
+    expect(res.exitCode, `command: workmate ${args.join(' ')} stderr=${res.stderr}`).toBe(0)
+    expect(res.stdout).toContain(expectContains)
+    expect(res.stdout).not.toContain('WorkMate CLI — 数字伙伴与宿主控制台命令行工具')
+    expect(res.stdout.split(/\r?\n/).length).toBeLessThan(50)
   })
 
   it.each(['API', 'endpoint file'])('isolates both CLI launchers from the parent %s and identity', async (source) => {
