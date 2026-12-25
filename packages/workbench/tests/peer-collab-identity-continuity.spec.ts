@@ -1058,11 +1058,7 @@ describe('peer-collab member identity continuity', () => {
     store.close()
   })
 
-  it('preserves scheduled_peer_delegated across hot-reload reattach and multi-hop handoffs, resets on real human reply, and blocks recovery thread-history scraping when opt-in is off', async () => {
-    const dir = makeTempDir('wm-peer-sched-cont-')
-    const fixture = createPersistentHostFixture()
-    const storeV1 = new LarkBridgeStore(dir)
-
+  function seedCollabPair(storeV1: LarkBridgeStore, dir: string) {
     storeV1.upsertBot({
       id: 'bot-leader',
       name: 'Leader',
@@ -1118,6 +1114,98 @@ describe('peer-collab member identity continuity', () => {
       name: 'Bob',
       senderType: 'user',
     })
+  }
+
+  it('resumes both a direct and a LocalBus question under the same member, once per original session', async () => {
+    const dir = makeTempDir()
+    const fixture = createPersistentHostFixture()
+    const store = new LarkBridgeStore(dir)
+    seedCollabPair(store, dir)
+    const mgr = new LarkBridgeManager(fixture.makePluginCtx(), {
+      dataDir: dir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 100,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    const source = store.getBot('bot-verifier')!
+    const target = store.getBot('bot-leader')!
+    const { transport } = makeMockTransport({ botOpenId: 'ou_bot_verifier' })
+    mgr.connections.transports.set(source.id, { config: source, transport })
+    mgr.connections.transports.set(target.id, {
+      config: target, transport: makeMockTransport({ botOpenId: 'ou_bot_leader' }).transport,
+    })
+    configureSandbox(mgr)
+    mgr.questions.start()
+    vi.spyOn(mgr.facade, 'sendOriginCard').mockImplementation(async origin => ({ messageId: 'om_card_' + origin.botId }))
+    vi.spyOn(mgr.facade, 'patchOriginCard').mockResolvedValue(undefined)
+    const msg = makePeerCollabMsg({
+      localBusSynthetic: false, messageId: 'om_human', senderType: 'user',
+      senderOpenId: 'ou_verifier_bob', senderUnionId: 'on_bob',
+    })
+    const inbound = mgr.inbound.handleInbound(source.id, transport, msg)
+    await waitUntil(() => fixture.liveTurns.length === 1)
+    const direct = fixture.liveTurns[0]!
+    await mgr.localPeerBus.dispatchLocalHandoff({
+      bot: source, transport, msg, decision: { replyMode: 'new-topic' },
+      pending: {
+        targetOpenId: 'ou_bot_leader', targetName: target.name, targetLocalBotId: target.id,
+        targetAppId: target.larkAppId, mode: 'local', summary: '请确认颜色',
+        artifacts: [], files: [], stagedAtMs: Date.now(),
+      },
+      traceId: 'tr-color', sessionId: direct.sessionId, deliveredRouteKey: 'cli_test_verifier:oc_team:om_root_1',
+      replyText: '收到', hopIndex: 0,
+    })
+    await waitUntil(() => fixture.liveTurns.length === 2)
+    const delegated = fixture.liveTurns[1]!
+    const cases = [
+      { turn: direct, bot: source, operatorOpenId: 'ou_verifier_bob' },
+      { turn: delegated, bot: target, operatorOpenId: 'ou_leader_bob' },
+    ]
+    vi.useFakeTimers()
+    const waiting = cases.map(({ turn }) => mgr.agentAskUser({
+      sessionId: turn.sessionId, timeoutMs: 5000, questions: [{ id: 'color', question: '颜色？' }],
+    }))
+    try {
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(await Promise.all(waiting)).toMatchObject([{ status: 'pending' }, { status: 'pending' }])
+    } finally { vi.useRealTimers() }
+    for (const { turn } of cases) turn.complete('请在原卡回答')
+    await inbound
+    await waitUntil(() => cases.every(({ turn }) => !mgr.inbound.getExecutingTurnContext(turn.sessionId)))
+
+    for (const { turn, bot, operatorOpenId } of cases) {
+      const { sessionId } = turn
+      const card = mgr.questions.listPending().find(q => q.sessionId === sessionId)!
+      expect(card.requesterOpenId).toBe(operatorOpenId)
+      const click = {
+        botId: bot.id, larkAppId: bot.larkAppId, chatId: msg.chatId, messageId: card.cardMessageId,
+        operatorOpenId, actionValue: { kind: 'dsh_ask_user', questionId: card.id, mode: 'form' },
+        formValue: { custom_0: '青色' },
+      }
+      await Promise.all([mgr.questions.handleCardAction(click), mgr.questions.handleCardAction(click)])
+      await waitUntil(() => fixture.liveTurns.some(t => t.sessionId === sessionId && t !== turn))
+      const resumed = mgr.inbound.getExecutingTurnContext(sessionId)!
+      expect(classifyExecutingTurnActor(resumed).kind).toBe('non_human')
+      expect(await mgr.identity.inspectSessionIdentity({ sessionId })).toMatchObject({
+        resolved: true, source: 'question_reply', unionId: 'on_bob',
+      })
+      expect(await mgr.identity.resolveForExecution({ sessionId, toolName: 'corp-cli' })).toMatchObject({
+        allowed: true, source: 'question_reply', member: { unionId: 'on_bob' },
+      })
+      fixture.liveTurns.at(-1)!.complete('已确认青色')
+      await waitUntil(() => !mgr.inbound.getExecutingTurnContext(sessionId))
+      expect(fixture.liveAgents.get(sessionId)?.followupCalls).toBe(2)
+    }
+    expect(mgr.questions.listRecent().map(q => q.status)).toEqual(['answered', 'answered'])
+    expect(fixture.liveTurns).toHaveLength(4)
+    await mgr.stop()
+    store.close()
+  })
+
+  it('preserves scheduled_peer_delegated across hot-reload reattach and multi-hop handoffs, resets on real human reply, and blocks recovery thread-history scraping when opt-in is off', async () => {
+    const dir = makeTempDir('wm-peer-sched-cont-')
+    const fixture = createPersistentHostFixture()
+    const storeV1 = new LarkBridgeStore(dir)
+
+    seedCollabPair(storeV1, dir)
 
     const ctxV1 = fixture.makePluginCtx()
     const tLeaderV1 = makeMockTransport({ botOpenId: 'ou_bot_leader' })

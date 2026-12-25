@@ -13,10 +13,16 @@ import {
 import { TopicService } from '../src/topics/topic-service.js'
 import { FeishuApprovalService } from '../src/approval-service.js'
 import { resolveFeishuApprovalOrigin, type TopicInteraction } from '../src/approval-policy.js'
-import { prepareQuestionResume, questionReplyId } from '../src/ask-user-resume.js'
-import { buildExecutingTurnContext } from '../src/inbound/turn-execution-envelope.js'
+import { prepareQuestionResume, questionReplyId, resolveQuestionMember } from '../src/ask-user-resume.js'
+import {
+  buildExecutingTurnContext, extractOriginHumanFromExecutingContext, taintExecutingTurnContextForSteer,
+  type ExecutingTurnContext,
+} from '../src/inbound/turn-execution-envelope.js'
+import { MemberIdentityService } from '../src/identity/identity-service.js'
+import { resolveCreatorIdentityFromTurn } from '../src/reminders/origin-resolver.js'
+import { evaluateAdminCliAccess } from '../src/routes/admin-cli-guard.js'
 import { prepareQuestionRetry } from '../src/question-admission.js'
-import { loadWaitingQuestions } from '../src/storage/waiting-questions.js'
+import { loadWaitingQuestions, saveWaitingQuestion } from '../src/storage/waiting-questions.js'
 import { runTurnAndCollectReply } from '../src/turn-runner.js'
 
 function createFakeContext() {
@@ -574,6 +580,176 @@ function lateFixture() {
   return { host, fake, service, input, binding, click }
 }
 
+
+function memberQuestion(overrides: Partial<ExecutingTurnContext> = {}) {
+  vi.useFakeTimers()
+  const fixture = lateFixture()
+  const { host, binding, input, click, service } = fixture
+  const { store } = host
+  let turn: ExecutingTurnContext = {
+    ...binding, trigger: 'mention', executionId: 'initial', messageId: 'om_root',
+    replyMode: 'reply', replyInThread: true, senderType: 'user', batchAllHuman: true,
+    senderOpenId: 'ou_peer', senderUnionId: 'on_peer', ...overrides,
+  }
+  const getExecutingTurnContext = () => turn
+  Object.assign(host, { getExecutingTurnContext })
+  host.resumeQuestion.mockImplementation(() => true)
+  const wait = async () => {
+    const pending = service.requestForSession(input)
+    await vi.advanceTimersByTimeAsync(5000)
+    const result = await pending
+    expect(result.status).toBe('pending')
+    return { ...click(result.questionId!), operatorOpenId: 'ou_peer' }
+  }
+  const resume = () => {
+    const job = host.resumeQuestion.mock.calls.at(-1)![0]
+    const prepared = prepareQuestionResume({
+      store, connections: { getTransport: () => ({}) }, isDisposed: () => false,
+    } as never, job)!
+    turn = buildExecutingTurnContext(prepared.bot, prepared.msg, prepared.decision)
+    job.onAccepted()
+    return turn
+  }
+  return { ...fixture, wait, resume, getExecutingTurnContext }
+}
+
+it('restores a queued self-answer, rechecks member grants and keeps admin, approval and delegation separate', async () => {
+  const { host, binding, input, service, wait, resume, getExecutingTurnContext } = memberQuestion()
+  const { store } = host
+  const { sessionId } = input
+  store.upsertBot({ ...store.getBot(binding.botId)!, adminUsers: ['ou_peer'], adminCliControlEnabled: true })
+  const dataDir = dirname(store.db.dbPath)
+  const identity = new MemberIdentityService({
+    db: store.db, dataDir, endpointFile: join(dataDir, 'test-endpoint.json'), baseEnv: {},
+    resolveCliSessionIdentity: () => ({ provided: true, unresolved: false, canonicalSessionId: sessionId }),
+    getExecutingTurnContext, resolveQuestionMember: (sid, turn) => resolveQuestionMember(store, sid, turn),
+  })
+  const manager = { store, inbound: { getExecutingTurnContext } } as unknown as LarkBridgeManager
+  const toolName = 'color-cli'
+  const execute = () => identity.resolveForExecution({ sessionId, toolName })
+  try {
+    identity.updateConfig({ enabled: true })
+    identity.upsertTool({ name: toolName, mode: 'isolated-home', requireAuth: true, enabled: true })
+    identity.ensureMember({ unionId: 'on_peer' })
+    identity.markGrantAuthorized({ unionIdOrSlug: 'on_peer', toolName })
+    expect(evaluateAdminCliAccess(manager, { sessionId }).ok).toBe(true)
+    const click = await wait()
+    await service.handleCardAction(click)
+    service.dispose()
+    service.start()
+    service.resumeQueued()
+    service.resumeQueued()
+    expect(host.resumeQuestion).toHaveBeenCalledTimes(2)
+    const resumed = resume()
+    expect(await execute()).toMatchObject({ allowed: true, source: 'question_reply', member: { unionId: 'on_peer' } })
+    expect(evaluateAdminCliAccess(manager, { sessionId })).toMatchObject({ ok: false, code: 'admin_cli_not_admin' })
+    expect(resolveFeishuApprovalOrigin(host, sessionId)?.requesterOpenId).toBeUndefined()
+    expect(extractOriginHumanFromExecutingContext(resumed)).toBeUndefined()
+    expect(resolveCreatorIdentityFromTurn({}, binding.botId, {} as never, resumed)).toEqual({})
+    const steer = taintExecutingTurnContextForSteer(resumed, { senderType: 'user', senderOpenId: 'ou_peer' })
+    expect(resolveQuestionMember(store, sessionId, steer.tainted)).toBeUndefined()
+    expect(resolveQuestionMember(store, 'another', resumed)).toBeUndefined()
+    const next = await wait()
+    identity.resetMember('on_peer', toolName)
+    await service.handleCardAction(next)
+    resume()
+    expect(await execute()).toMatchObject({ allowed: false, code: 'auth_required', source: 'question_reply' })
+    identity.ensureMember({ unionId: 'on_peer', status: 'disabled' })
+    expect(await execute()).toMatchObject({ allowed: false, code: 'member_disabled' })
+    store.upsertBinding({ ...binding, sessionId: 'replacement' })
+    expect(await identity.inspectSessionIdentity({ sessionId })).toMatchObject({ resolved: false })
+    expect(await execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
+  } finally {
+    identity.dispose()
+    service.dispose()
+  }
+})
+
+it.each(['admin', 'console', 'skip', 'conflict', 'legacy', 'retry'] as const)(
+  'does not grant a member identity on %s, even for a later follow-up', async mode => {
+    const { host, service, wait, resume } = memberQuestion()
+    const action = await wait()
+    if (mode === 'legacy') {
+      service.dispose()
+      const [saved] = loadWaitingQuestions(host.store.db)
+      saveWaitingQuestion(host.store.db, { ...saved!, target: { ...saved!.target, member: undefined } })
+      service.start()
+    }
+    if (mode === 'retry') {
+      await service.handleCardAction(action)
+      host.resumeQuestion.mock.calls[0]![0].onRejected()
+    }
+    if (mode === 'console') {
+      expect(service.answerFromOwnerWeb(action.actionValue.questionId, {
+        answers: [{ id: 'q', selected: ['青色'] }],
+      }, 'ou_peer').ok).toBe(true)
+    } else if (mode === 'skip') {
+      await service.handleCardAction({ ...action, actionValue: { ...action.actionValue, mode: 'skip' } })
+    } else if (mode === 'conflict') {
+      await service.handleCardAction({ ...action, operatorUnionId: 'on_other' })
+    } else {
+      await service.handleCardAction({ ...action, operatorOpenId: mode === 'legacy' ? 'ou_peer' : 'ou_admin' })
+    }
+    for (let i = 0; i < 2; i++) {
+      if (i) await service.handleCardAction(await wait())
+      const turn = resume()
+      expect(turn.questionRequester?.openId).toBe('ou_peer')
+      expect(resolveQuestionMember(host.store, 's1', turn)).toBeUndefined()
+    }
+    service.dispose()
+  },
+)
+
+const peerOrigin = {
+  trigger: 'peer-collab', senderType: 'bot', batchAllHuman: false, batchAllBot: true,
+  senderOpenId: 'ou_bot', senderUnionId: undefined, originHumanOpenId: 'ou_peer', originHumanUnionId: 'on_peer',
+} as const
+
+it.each([
+  { batchSenderOpenIds: ['ou_peer', 'ou_other'] }, { steered: true }, { originHumanAmbiguous: true },
+  { trigger: 'listener' }, { trigger: 'substitute' }, { routeKey: 'other' },
+  peerOrigin, { ...peerOrigin, localBusHumanUnionId: 'on_other' },
+  { ...peerOrigin, localBusHumanUnionId: 'on_peer', originFromAutomation: true },
+  { ...peerOrigin, localBusHumanUnionId: 'on_peer', originHumanDelegatedFromSchedule: true },
+] as const)('rejects insufficient or mixed registration evidence %j', async origin => {
+  const { host, service, binding, wait, resume } = memberQuestion(origin)
+  host.store.upsertSenderProfile({ botId: binding.botId, openId: 'ou_peer', unionId: 'on_peer', senderType: 'user' })
+  await service.handleCardAction(await wait())
+  expect(resolveQuestionMember(host.store, 's1', resume())).toBeUndefined()
+  service.dispose()
+})
+
+it('uses the private sender on the original app and rejects loss of private access', async () => {
+  const { host, binding, service, wait, resume } = memberQuestion({
+    trigger: 'p2p', chatType: 'p2p', senderUnionId: undefined, replyInThread: false,
+  })
+  const { store } = host
+  store.upsertBinding({ ...binding, chatType: 'p2p', trigger: 'p2p', userOpenId: 'ou_peer' })
+  store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
+  store.upsertSenderProfile({ botId: 'other', openId: 'ou_peer', unionId: 'on_other', senderType: 'user' })
+  await service.handleCardAction(await wait())
+  const turn = resume()
+  expect(resolveQuestionMember(store, 's1', turn)?.unionId).toBe('open:ou_peer')
+  store.upsertBot({ ...store.getBot(binding.botId)!, allowedUsers: ['ou_someone'] })
+  expect(resolveQuestionMember(store, 's1', turn)).toBeUndefined()
+  service.dispose()
+})
+
+it('refuses wrong apps and cards, empty answers and conflicting target-app profiles', async () => {
+  const { host, service, binding, wait, resume } = memberQuestion({ ...peerOrigin, localBusHumanUnionId: 'on_peer' })
+  const profile = { botId: binding.botId, openId: 'ou_peer', unionId: 'on_peer', senderType: 'user' as const }
+  host.store.upsertSenderProfile(profile)
+  const action = await wait()
+  for (const change of [{ larkAppId: 'cli_other' }, { messageId: 'om_elsewhere' },
+    { actionValue: { ...action.actionValue, mode: 'form' }, formValue: { custom_0: '   ' } }]) {
+    expect((await service.handleCardAction({ ...action, ...change }))?.toastType).toBe('warning')
+  }
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  await service.handleCardAction(action)
+  host.store.upsertSenderProfile({ ...profile, unionId: 'on_other' })
+  expect(resolveQuestionMember(host.store, 's1', resume())).toBeUndefined()
+  service.dispose()
+})
 
 function legacyQuestion(chatType: 'group' | 'p2p') {
   const fixture = lateFixture()

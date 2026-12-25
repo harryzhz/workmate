@@ -31,6 +31,9 @@ export interface ExecutingTurnContext {
   readonly chatName?: string
   readonly trigger?: AgentDecision['trigger'] | 'peer-ask'
   readonly questionRequester?: InboundLarkMessage['questionRequester']
+  readonly questionMember?: InboundLarkMessage['questionMember']
+  readonly localBusHumanUnionId?: string
+  readonly steered?: boolean
   readonly senderOpenId?: string
   readonly senderUnionId?: string
   readonly senderType?: 'user' | 'bot'
@@ -221,6 +224,8 @@ export function buildExecutingTurnContext(
   const batchSenderUnionIds = [
     ...new Set(sourceMsgs.map((m) => m.senderUnionId?.trim() ?? '').filter(Boolean)),
   ]
+  const singleInternalBot = sourceMsgs.length === 1 && batchAllBot && msg.senderType === 'bot' &&
+    msg.botId === bot.id && msg.larkAppId === bot.larkAppId
   const activeTurnIds = execution?.activeTurnIds
     ? [...new Set(execution.activeTurnIds.map((id) => id.trim()).filter(Boolean))]
     : undefined
@@ -236,6 +241,10 @@ export function buildExecutingTurnContext(
     trigger: decision.trigger,
     ...(msg.senderType === 'bot' && isQuestionReply(msg.messageId) && msg.questionRequester
       ? { questionRequester: msg.questionRequester } : {}),
+    ...(singleInternalBot && isQuestionReply(msg.messageId) && msg.questionMember
+      ? { questionMember: msg.questionMember } : {}),
+    ...(singleInternalBot && msg.localBusSynthetic && msg.localBusHumanUnionId
+      ? { localBusHumanUnionId: msg.localBusHumanUnionId } : {}),
     ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
     ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
     senderType: msg.senderType,
@@ -475,6 +484,7 @@ export function taintExecutingTurnContextForSteer(
 
   const tainted: ExecutingTurnContext = {
     ...prev,
+    steered: true,
     batchAllHuman: prevBatchAllHuman !== false && msg.senderType === 'user' && Boolean(steerSenderId),
     batchAllBot: (prevBatchAllBot ?? prev.senderType === 'bot') === true && msg.senderType === 'bot',
     batchSenderOpenIds: nextSenders,
@@ -486,6 +496,7 @@ export function taintExecutingTurnContextForSteer(
     tainted,
     restoreOn: (current: ExecutingTurnContext): ExecutingTurnContext => {
       const {
+        steered: _steered,
         batchAllHuman: _h,
         batchAllBot: _b,
         batchSenderOpenIds: _o,
@@ -495,6 +506,7 @@ export function taintExecutingTurnContextForSteer(
       } = current
       return {
         ...rest,
+        ...(prev.steered ? { steered: true } : {}),
         ...(prevBatchAllHuman !== undefined ? { batchAllHuman: prevBatchAllHuman } : {}),
         ...(prevBatchAllBot !== undefined ? { batchAllBot: prevBatchAllBot } : {}),
         ...(prevBatchSenderOpenIds !== undefined

@@ -424,6 +424,7 @@ export type IdentityResolutionErrorCode =
 
 export type IdentityResolutionSource =
   | 'human_turn'
+  | 'question_reply'
   | 'peer_delegated'
   | 'scheduled_peer_delegated'
   | 'bot_listener_admin'

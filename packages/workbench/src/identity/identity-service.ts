@@ -10,6 +10,7 @@ import {
 import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
 import {
   IdentityExecutionResolver,
+  type IdentityExecutionResolverHost,
   type ResolveExecutionIdentityInput,
   type SessionIdentityInspectionResult,
 } from './execution-resolver.js'
@@ -100,6 +101,7 @@ export interface MemberIdentityServiceHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
+  readonly resolveQuestionMember?: IdentityExecutionResolverHost['resolveQuestionMember']
   resolveAutomationSessionContext?(sessionId: string): AutomationSessionIdentityContext | undefined
   getBotAdminUsers?(
     botId: string,
@@ -187,6 +189,7 @@ export class MemberIdentityService {
       resolveCliSessionIdentity: (rawSessionId, externalSessionId) =>
         host.resolveCliSessionIdentity(rawSessionId, externalSessionId),
       getExecutingTurnContext: (sessionId) => host.getExecutingTurnContext(sessionId),
+      resolveQuestionMember: host.resolveQuestionMember,
       ...(host.resolveAutomationSessionContext
         ? {
             resolveAutomationSessionContext: (sessionId: string) =>

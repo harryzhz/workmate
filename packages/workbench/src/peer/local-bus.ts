@@ -20,6 +20,7 @@ import {
 } from '@workmate/channel-lark'
 import type { AgentToolFacade } from '../agent-tool-facade.js'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
+import { interactiveQuestionMember } from '../identity/question-member.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
 import type { trySteerLiveAgent } from '../inbound/turn-steer.js'
 import { linkAbortSignals, type ExecutingTurnContext } from '../inbound/turn-state-registry.js'
@@ -417,6 +418,14 @@ export class LocalPeerBus implements LocalPeerBusPort {
       ...(isAutomationOrigin ? { skipThreadHistoryFallback: true } : {}),
     })
 
+    // History can supply a card recipient, but only the still-live sender can attest a member.
+    const initiator = !isAutomationOrigin && sourceExecCtx?.botId === sourceBot.id &&
+      sourceExecCtx.larkAppId === sourceBot.larkAppId && sourceExecCtx.chatId === msg.chatId &&
+      sourceExecCtx === inbound.getExecutingTurnContext(input.sessionId)
+      ? interactiveQuestionMember(this.host.store, sourceExecCtx) : undefined
+    const verifiedHandoff = initiator && originHuman?.openId && originHuman.unionId === initiator.unionId &&
+      !initiator.unionId.startsWith('open:')
+
     // Synchronously persist `peer_collab_events` BEFORE dispatching async `inbound.handleInbound`
     // so target bot's `acquireAgent` backfill by `(chat_id, to_bot_id, trigger_message_id)` is race-free.
     const sentThreadId = sentReply?.threadId?.trim() || undefined
@@ -464,7 +473,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       .handleInbound(
         targetReady.bot.id,
         targetTransport,
-        syntheticMsg,
+        verifiedHandoff ? { ...syntheticMsg, localBusHumanUnionId: initiator.unionId } : syntheticMsg,
         originHuman ? { localHandoffOriginHuman: originHuman } : undefined,
       )
       .catch((err) => {

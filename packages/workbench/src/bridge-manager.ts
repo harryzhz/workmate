@@ -27,6 +27,7 @@ import {
 } from './agent-tool-facade.js'
 import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
+import { resolveQuestionMember } from './ask-user-resume.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
@@ -467,6 +468,7 @@ export class LarkBridgeManager {
       resolveCliSessionIdentity: (rawSessionId, extSessionId) =>
         this.facade.resolveCliSessionIdentity(rawSessionId, extSessionId),
       getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+      resolveQuestionMember: (sessionId, turn) => resolveQuestionMember(store, sessionId, turn),
       resolveAutomationSessionContext: (sessionId) =>
         this.reminders?.getReminderIdentityContext(sessionId) ??
         this.schedules?.getScheduleIdentityContext(sessionId) ??

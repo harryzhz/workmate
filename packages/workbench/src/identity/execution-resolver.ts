@@ -55,6 +55,7 @@ export interface IdentityExecutionResolverHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
+  resolveQuestionMember?(sessionId: string, turn: ExecutingTurnContext): { readonly unionId: string } | undefined
   resolveAutomationSessionContext?(sessionId: string): AutomationSessionIdentityContext | undefined
   getBotAdminUsers?(
     botId: string,
@@ -263,6 +264,21 @@ export class IdentityExecutionResolver {
     return { done: false, sessionId: identity.canonicalSessionId }
   }
 
+  // This exception belongs only to the identity sandbox. Schedules, reminders and peer
+  // delegation must still see a bot turn, even when the original requester is an admin.
+  private async resolveToolActor(sessionId: string, turn: ExecutingTurnContext) {
+    const actor = classifyExecutingTurnActor(turn)
+    if (actor.kind === 'non_human' && turn.questionMember) {
+      const member = this.host.resolveQuestionMember?.(sessionId, turn)
+      if (member) return { kind: 'member', source: 'question_reply', unionId: member.unionId, displayName: undefined } as const
+    }
+    if (actor.kind !== 'human') return actor
+    const resolved = await this.resolveCanonicalMemberIdAsync({
+      botId: turn.botId, openId: actor.openId, unionId: actor.unionId, displayName: actor.displayName,
+    })
+    return { kind: 'member', source: actor.source, ...resolved } as const
+  }
+
   private async resolveExecutingTurnActor(options: {
     readonly config: IdentitySandboxConfig
     readonly tool: IdentityToolConfig
@@ -272,7 +288,7 @@ export class IdentityExecutionResolver {
     readonly signal?: AbortSignal
   }): Promise<IdentityResolveResult> {
     const { config, tool, sessionId, executingTurn, args, signal } = options
-    const classified = classifyExecutingTurnActor(executingTurn)
+    const classified = await this.resolveToolActor(sessionId, executingTurn)
     if (classified.kind === 'ambiguous_batch') {
       return this.denyAndAudit({
         toolName: tool.name,
@@ -309,13 +325,7 @@ export class IdentityExecutionResolver {
       })
     }
 
-    const resolvedHuman = await this.resolveCanonicalMemberIdAsync({
-      botId: executingTurn.botId,
-      ...(classified.unionId ? { unionId: classified.unionId } : {}),
-      ...(classified.openId ? { openId: classified.openId } : {}),
-      ...(classified.displayName ? { displayName: classified.displayName } : {}),
-    })
-    if (!resolvedHuman.unionId) {
+    if (!classified.unionId) {
       return this.denyAndAudit({
         toolName: tool.name,
         code: 'missing_sender_identity',
@@ -329,8 +339,8 @@ export class IdentityExecutionResolver {
     return this.resolveForMember({
       config,
       tool,
-      unionId: resolvedHuman.unionId,
-      ...(resolvedHuman.displayName ? { displayName: resolvedHuman.displayName } : {}),
+      unionId: classified.unionId,
+      ...(classified.displayName ? { displayName: classified.displayName } : {}),
       source: classified.source,
       sessionId,
       botId: executingTurn.botId,
@@ -345,7 +355,7 @@ export class IdentityExecutionResolver {
   ): Promise<{ readonly source: IdentityResolutionSource; readonly unionId: string } | undefined> {
     const executingTurn = this.host.getExecutingTurnContext(sessionId)
     if (executingTurn) {
-      return this.resolveInspectTurnActor(executingTurn)
+      return this.resolveInspectTurnActor(sessionId, executingTurn)
     }
     const automation = this.host.resolveAutomationSessionContext?.(sessionId)
     if (!automation) return undefined
@@ -354,17 +364,12 @@ export class IdentityExecutionResolver {
   }
 
   private async resolveInspectTurnActor(
+    sessionId: string,
     executingTurn: ExecutingTurnContext,
   ): Promise<{ readonly source: IdentityResolutionSource; readonly unionId: string } | undefined> {
-    const classified = classifyExecutingTurnActor(executingTurn)
-    if (classified.kind === 'human') {
-      const actor = await this.resolveCanonicalMemberIdAsync({
-        botId: executingTurn.botId,
-        ...(classified.unionId ? { unionId: classified.unionId } : {}),
-        ...(classified.openId ? { openId: classified.openId } : {}),
-        ...(classified.displayName ? { displayName: classified.displayName } : {}),
-      })
-      return actor.unionId ? { source: classified.source, unionId: actor.unionId } : undefined
+    const classified = await this.resolveToolActor(sessionId, executingTurn)
+    if (classified.kind === 'member') {
+      return classified.unionId ? { source: classified.source, unionId: classified.unionId } : undefined
     }
     if (classified.kind === 'pure_bot_listener') {
       const admin = await this.pickBotAdminCandidate(executingTurn.botId)

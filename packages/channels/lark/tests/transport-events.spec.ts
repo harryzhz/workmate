@@ -155,7 +155,7 @@ describe('lark-transport-events', () => {
 
     const cardAction = normalizeCardAction(
       {
-        operator: { open_id: 'ou_user_001' },
+        operator: { open_id: 'ou_user_001', union_id: 'on_member' },
         action: {
           value: { kind: 'approve' },
           options: ['a', 123, 'b'],
@@ -170,6 +170,7 @@ describe('lark-transport-events', () => {
       botId: 'bot-alpha',
       larkAppId: 'cli_alpha_001',
       operatorOpenId: 'ou_user_001',
+      operatorUnionId: 'on_member',
       actionValue: { kind: 'approve' },
       options: ['a', 'b'],
       tag: 'button',

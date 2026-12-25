@@ -256,6 +256,8 @@ function resolveCrossSenderSteerDeferReason(
   executingTurn: ExecutingTurnContext,
   msg: InboundLarkMessage,
 ): 'cross_sender' | 'ambiguous_actor' | 'non_human_sender' | undefined {
+  // Keep a self-answer isolated even if normal sender-based queue splitting is disabled.
+  if (executingTurn.questionMember) return 'ambiguous_actor'
   const identityConfig = host.identity?.getConfig()
   if (!identityConfig?.enabled || !identityConfig.splitBatchBySender) return undefined
   if (msg.senderType !== 'user') return 'non_human_sender'
