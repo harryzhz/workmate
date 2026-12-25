@@ -75,6 +75,7 @@ flowchart TB
 
 - **严格限定同机与单点快问**：跨机伙伴显式报错（`peer_ask_local_only`），引导改用 `workmate peer handoff`；已废弃 `--deep` 重度模式（CLI 与后端均 fail-closed 报错 `peer_ask_deep_deprecated` 引导改用 `peer handoff`）；禁止跨群、跨伙伴越权调用（fail-closed CLI 会话作用域校验）。
 - **隔离临时会话、防排水死锁与同话题只读记忆**：在目标伙伴侧创建无痕一次性临时会话执行（`ephemeralUntracked: true`，不污染工作区树与 `managed_sessions`），通过能力无关连接选项 `allowRetiringBorrow` 在软退休健康进程上安全重入借用（保持单进程 `--app-data-dir` 写锁独占）、在硬退休忙碌时 fail-fast 避免 60s 排水死锁；首轮本地只读提取目标伙伴自己在本话题最近 1–2 轮结论摘要注入 `<target_thread_memory>`（≤ 1,500 字、严格按 `(botId, chatId)` 隔离、零飞书 HTTP）。
+- **快问结束时释放资源**：从同步占用并发名额起，每次请求独立清理计时器、取消监听、执行上下文和在途索引。更新活动时间、写入归档标记和释放临时会话分别尝试，仍由会话管理器保护在途轮次和待答问题。取消、超时、执行失败或达到工具调用上限时，即使读取最终锚点或写入协作事件失败，也保留原状态、诊断和已有的部分回答。审计与清理失败的告警只记录快问编号和失败步骤。
 - **预算守卫、人类审批暂停墙钟与精准单点停止**：调用链环路检测（A→B→A 立即拒）、最大嵌套深度 ≤ 2、全局并发上限 ≤ 4、超时控制（默认 120s，范围 5–600s；按模型能力动态降档，冷态目录查询超时 2s；`PeerAskBudgetGuard` 追踪在途 `activeToolCallIds`，75% 时间预算绝不打断纯推理收尾，仅在工具返回边界或后续新工具调用时软刹车；不支持中途 steer 的标准 ACP 超步 `maxToolCalls + 2` 提前止损并返回已捕获 `partialAnswer`；进入人类审批/提问卡等待态时自动暂停墙钟与 75% 计时器，人类响应后按剩余预算恢复；超时/止损响应附带 `partialAnswer` / `softBrakeReason` / `toolCalls` 诊断字段），并与父会话及话题级裸 `/cancel`（或裸 `/stop`）绑定级联取消；同时支持按单智能体或 `askId` 精准停止，不中断主控或其他并行伙伴：
   - **飞书群聊**：`@某伙伴 /stop`、`/stop @某伙伴`、裸 `/stop <伙伴名>` 或 `@主控 /stop <伙伴名|@伙伴|askId>` 均只停止目标单智能体；仅无 `@` 且无参数的裸 `/cancel` / `/stop` 触发全员急停。
   - **CLI / 控制面**：`workmate peer status`（`GET /agent/peer/active`）查看活跃伙伴与在途 `peer ask`；`workmate peer stop --to <伙伴> | --ask-id <askId>`（`POST /agent/peer/stop`）精准终止目标并写入 `peer_collab_events(kind='cancel')` 审计。

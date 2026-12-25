@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -8,7 +9,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LarkBotConfigSchema,
   buildRouteKey,
@@ -21,7 +22,7 @@ import { ensureCliAuthEndpoint } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { PeerCollabService } from '../src/peer/collab-service.js'
 import { PeerCollabError } from '../src/peer/helpers.js'
-import { LocalPeerBus } from '../src/peer/local-bus.js'
+import { LocalPeerBus, MAX_CONCURRENT_PEER_ASKS } from '../src/peer/local-bus.js'
 import {
   RUNTIME_EFFORT_LOOKUP_TIMEOUT_MS,
   createPeerAskBudgetGuard,
@@ -31,6 +32,8 @@ import {
   MAX_PEER_ASK_THREAD_MEMORY_CHARS,
   buildPeerAskTargetThreadMemoryReminder,
 } from '../src/peer/peer-ask-thread-memory.js'
+import { peerRoutes } from '../src/routes/peer.js'
+import type { LarkRouteContext } from '../src/routes/router.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { TurnAbortedError } from '../src/turn-runner.js'
 
@@ -393,6 +396,278 @@ function makeFakeBusDeps(
   }
 }
 
+function emitPartialAnswer(ctx: ReturnType<typeof createEventBusCtx>, session: Session, text: string) {
+  ctx.emitSessionEvent(session, {
+    seq: 1,
+    time: Date.now(),
+    type: 'assistant/message',
+    data: { turn: 1, message: { content: [{ type: 'text', text }] } },
+  } as unknown as SessionEvent)
+}
+
+async function exceedToolCap(ctx: ReturnType<typeof createEventBusCtx>, session: Session, signal: AbortSignal) {
+  for (let i = 1; i <= 9 && !signal.aborted; i++) {
+    const callId = `cap_${i}`
+    ctx.emitSessionEvent(session, {
+      seq: i * 2,
+      time: Date.now(),
+      type: 'tool/call',
+      data: { callId, name: 'read_file', arguments: '{}' },
+    } as unknown as SessionEvent)
+    ctx.emitSessionEvent(session, {
+      seq: i * 2 + 1,
+      time: Date.now(),
+      type: 'tool/result',
+      data: { message: { toolCallId: callId } },
+    } as unknown as SessionEvent)
+    // Let the asynchronous steering fallback settle before the next tool call.
+    await Promise.resolve()
+  }
+}
+
+describe('peer ask resource cleanup', () => {
+  let store: LarkBridgeStore
+  beforeEach(() => {
+    store = new LarkBridgeStore(makeTempDir('wm-ask-cleanup-'))
+    seedTeamBots(store, makeTempDir('wm-ask-work-'))
+    vi.useFakeTimers()
+  })
+  afterEach(() => store.close())
+
+  function setup(agent?: Agent) {
+    const ctx = createEventBusCtx()
+    const controller = new AbortController()
+    const { signal } = controller
+    const runTurn = vi.fn(
+      async (_agent: Agent, _content: unknown, _opts: { cancelSignal: AbortSignal }) => 'answer',
+    )
+    let next = 0
+    const { bus, sessions, inbound } = makeFakeBusDeps(store, ctx, {
+      acquireSessionId: () => `ephemeral-${++next}`,
+      currentAgent: agent ? () => agent : undefined,
+      runTurn,
+    })
+    const ask = (sessionId = 'sess_parent_alpha') =>
+      bus.executePeerAsk({ sessionId, to: 'Beta', question: 'check', enforceCliScope: true, signal })
+    const assertIdle = () => {
+      expect(bus.activeAskCount).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+      expect(ctx.listenerCount()).toBe(0)
+      for (let i = 1; i <= next; i++) {
+        expect(inbound.getExecutingTurnContext(`ephemeral-${i}`)).toBeUndefined()
+      }
+    }
+    return { ask, assertIdle, bus, controller, ctx, runTurn, sessions, signal }
+  }
+
+  const partial = 'sample intermediate answer'
+  const cancelled = { ok: false, code: 'peer_ask_cancelled', error: expect.stringContaining('已取消') }
+  const timeout = { ok: false, code: 'peer_ask_timeout', toolCalls: 0, error: expect.stringContaining('已超时') }
+  const cap = { toolCalls: 9, softBrakeReason: 'tool_limit' }
+  const outcomes = [
+    ['before', 499, cancelled, 'cancelled'],
+    ['cancel', 499, cancelled, 'cancelled'],
+    ['failure', 500, { ok: false, code: 'peer_ask_failed', error: 'execution failed' }, 'error'],
+    ['timeout', 504, timeout, 'timeout'],
+    ['timeout-partial', 504, { ...timeout, partialAnswer: partial, error: expect.stringContaining(partial) }, 'timeout'],
+    ['cap', 504, { ...cap, ok: false, code: 'peer_ask_tool_cap_exceeded', error: expect.stringContaining('超出上限') }, 'error'],
+    ['cap-partial', 200, { ...cap, ok: true, answer: expect.stringContaining(partial), stoppedByHardToolCap: true }, 'ok'],
+  ] as const
+
+  describe.each(outcomes)('peer ask route on %s', (reason, status, payload, eventStatus) => {
+    const faults = reason === 'before' ? ['none', 'event'] : ['none', 'anchor', 'event', 'event+cleanup']
+
+    it.each(faults)('preserves the result and releases resources with audit fault: %s', async (fault) => {
+      const agent = { status: 'running', isExternalAgent: true, trySteerActiveTurn: async () => 'fallback' }
+      const { bus, ctx, controller, sessions, runTurn, assertIdle } = setup(agent as unknown as Agent)
+      const started = Promise.withResolvers<AbortSignal>()
+      const turn = Promise.withResolvers<string>()
+      runTurn.mockImplementationOnce((_agent, _content, { cancelSignal }) => {
+        cancelSignal.addEventListener('abort', () => turn.reject(cancelSignal.reason), { once: true })
+        started.resolve(cancelSignal)
+        return turn.promise
+      })
+      const unavailable = (): never => {
+        throw new Error('private storage details')
+      }
+      const persist = store.recordPeerCollabEvent.bind(store)
+      const write = vi.spyOn(store, 'recordPeerCollabEvent')
+      if (fault === 'event') {
+        write.mockImplementationOnce((event) => {
+          persist(event) // A write can fail after insertion. Never retry the event.
+          return unavailable()
+        })
+      }
+      if (fault === 'event+cleanup') {
+        write.mockImplementationOnce(unavailable)
+        vi.spyOn(store, 'touchCollabTaskSessionActivity').mockImplementationOnce(unavailable)
+        vi.spyOn(store, 'markCollabTaskSessionArchived').mockImplementationOnce(unavailable)
+      }
+      if (reason === 'before') controller.abort()
+      const route = peerRoutes.find((item) => item.pattern === '/agent/peer/ask')!
+      const result = route.handler({
+        manager: { localPeerBus: bus },
+        request: {
+          sessionId: 'sess_parent_alpha',
+          signal: controller.signal,
+          body: { to: 'Beta', question: 'sample private question' },
+        },
+        auth: { isCliAuthenticated: true },
+      } as unknown as LarkRouteContext)
+      if (reason !== 'before') {
+        const cancelSignal = await started.promise
+        if (fault === 'anchor') {
+          vi.spyOn(store, 'findCollabTaskAnchorBySession').mockImplementationOnce(unavailable)
+        }
+        const session = { id: 'ephemeral-1' } as unknown as Session
+        if (reason.endsWith('-partial')) emitPartialAnswer(ctx, session, partial)
+        if (reason.startsWith('cap')) await exceedToolCap(ctx, session, cancelSignal)
+        else if (reason.startsWith('timeout')) await vi.advanceTimersByTimeAsync(120_000)
+        else if (reason === 'cancel') controller.abort()
+        else turn.reject(new Error('execution failed'))
+      }
+      const response = await result
+      expect(response).toMatchObject({ status, payload })
+      expect(JSON.stringify(response)).not.toContain('private storage details')
+      expect(write).toHaveBeenCalledTimes(fault === 'anchor' ? 0 : 1)
+      const recorded = store.listPeerCollabEvents({ kind: 'ask' }).map((event) => event.status)
+      expect(recorded).toEqual(fault === 'none' || fault === 'event' ? [eventStatus] : [])
+      const logs = JSON.stringify(ctx.logger.warn.mock.calls)
+      for (const sensitive of ['sample private question', partial, 'private storage details', 'execution failed']) {
+        expect(logs).not.toContain(sensitive)
+      }
+      const warnings = ctx.logger.warn.mock.calls.filter(([message]) => message.includes('audit failed'))
+      const stage = fault === 'anchor' ? 'anchor' : 'event'
+      expect(warnings).toEqual(fault === 'none' ? [] : [
+        [expect.stringMatching(new RegExp(`^\\[workmate\\]\\[peer-ask\\] audit failed askId=ask_[a-f0-9-]+ stage=${stage}$`))],
+      ])
+      if (fault === 'event+cleanup') {
+        expect(store.touchCollabTaskSessionActivity).toHaveBeenCalledTimes(1)
+        expect(store.markCollabTaskSessionArchived).toHaveBeenCalledTimes(1)
+      }
+      expect(sessions.disposeEphemeral).toHaveBeenCalledTimes(reason === 'before' ? 0 : 1)
+      assertIdle()
+    })
+  })
+
+  it('recovers immediately after repeated parent anchor lookup failures without acquiring a session', async () => {
+    const { ask, assertIdle, sessions } = setup()
+    const lookup = vi.spyOn(store, 'findCollabTaskAnchorBySession')
+    const failure = new Error('anchor unavailable')
+    for (let i = 0; i < MAX_CONCURRENT_PEER_ASKS; i++) {
+      lookup.mockReturnValueOnce(undefined).mockImplementationOnce(() => { throw failure })
+      await expect(ask('unanchored')).rejects.toBe(failure)
+    }
+    expect(sessions.acquireAgent).not.toHaveBeenCalled()
+    expect(sessions.disposeEphemeral).not.toHaveBeenCalled()
+    assertIdle()
+    await expect(ask('unanchored')).resolves.toMatchObject({ answer: 'answer' })
+    expect(sessions.disposeEphemeral).toHaveBeenCalledExactlyOnceWith(
+      'ephemeral-1', expect.stringMatching(/^peer-ask:/), { archive: false },
+    )
+    assertIdle()
+  })
+
+  it.each(['touch', 'archive'])('attempts both writes and releases exactly once on %s failure', async (stage) => {
+    const { ask, assertIdle, sessions, ctx } = setup()
+    const touch = vi.spyOn(store, 'touchCollabTaskSessionActivity')
+    const archive = vi.spyOn(store, 'markCollabTaskSessionArchived')
+    const failure = new Error('private storage details')
+    const write = stage === 'touch' ? touch : archive
+    write.mockImplementationOnce(() => { throw failure })
+    await expect(ask()).rejects.toBe(failure)
+    expect(touch).toHaveBeenCalledTimes(1)
+    expect(archive).toHaveBeenCalledTimes(1)
+    expect(sessions.disposeEphemeral).toHaveBeenCalledExactlyOnceWith(
+      'ephemeral-1', expect.any(String), { archive: false },
+    )
+    expect(store.listPeerCollabEvents({ kind: 'ask' }).map((e) => e.status)).toEqual(['ok'])
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining(stage))
+    expect(JSON.stringify(ctx.logger.warn.mock.calls)).not.toContain(failure.message)
+    assertIdle()
+    // A stale session index would treat this as a nested call back into Beta.
+    await expect(ask('ephemeral-1')).resolves.toMatchObject({ answer: 'answer', depth: 1 })
+    assertIdle()
+  })
+
+  it('preserves the turn failure when both final writes and disposal also fail', async () => {
+    const { ask, assertIdle, ctx, runTurn, sessions } = setup()
+    runTurn.mockRejectedValueOnce(new Error('execution failed'))
+    const failure = new Error('private cleanup details')
+    vi.spyOn(store, 'touchCollabTaskSessionActivity').mockImplementationOnce(() => { throw failure })
+    vi.spyOn(store, 'markCollabTaskSessionArchived').mockImplementationOnce(() => { throw failure })
+    sessions.disposeEphemeral.mockRejectedValueOnce(failure)
+    await expect(ask()).rejects.toMatchObject({ code: 'peer_ask_failed', status: 500, message: 'execution failed' })
+    expect(sessions.disposeEphemeral).toHaveBeenCalledTimes(1)
+    expect(store.listPeerCollabEvents({ kind: 'ask' }).map((e) => e.status)).toEqual(['error'])
+    for (const stage of ['touch', 'archive', 'dispose']) {
+      expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining(stage))
+    }
+    expect(JSON.stringify(ctx.logger.warn.mock.calls)).not.toContain(failure.message)
+    assertIdle()
+  })
+
+  it.each(['cancelled', 'timeout'])('preserves peer_ask_%s despite an archive error', async (reason) => {
+    const { ask, assertIdle, controller, runTurn, sessions } = setup()
+    const started = Promise.withResolvers<void>()
+    runTurn.mockImplementationOnce((_agent, _content, { cancelSignal }) =>
+      new Promise<string>((_resolve, reject) => {
+        cancelSignal.addEventListener('abort', () => reject(cancelSignal.reason), { once: true })
+        started.resolve()
+      }),
+    )
+    vi.spyOn(store, 'markCollabTaskSessionArchived').mockImplementationOnce(() => {
+      throw new Error('archive unavailable')
+    })
+    const result = expect(ask()).rejects.toMatchObject({
+      code: `peer_ask_${reason}`,
+      status: reason === 'timeout' ? 504 : 499,
+    })
+    await started.promise
+    if (reason === 'timeout') await vi.advanceTimersByTimeAsync(120_000)
+    else controller.abort()
+    await result
+    expect(store.listPeerCollabEvents({ kind: 'ask' }).map((e) => e.status)).toEqual([reason])
+    expect(sessions.disposeEphemeral).toHaveBeenCalledTimes(1)
+    assertIdle()
+  })
+
+  it('leaves a concurrent ask and its cancellation listener intact when another ask fails', async () => {
+    const { ask, assertIdle, bus, ctx, runTurn, sessions, signal } = setup()
+    const started = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<string>()
+    runTurn.mockImplementationOnce(() => {
+      started.resolve()
+      return reply.promise
+    })
+    const sibling = ask()
+    await started.promise
+    const active = bus.listActiveAsks()
+    const timers = vi.getTimerCount()
+    const listeners = getEventListeners(signal, 'abort')
+    try {
+      expect(active).toHaveLength(1)
+      expect(listeners).toHaveLength(1)
+      vi.spyOn(store, 'markCollabTaskSessionArchived').mockImplementationOnce(() => {
+        throw new Error('archive unavailable')
+      })
+      await expect(ask()).rejects.toThrow('archive unavailable')
+      expect(bus.listActiveAsks()).toEqual(active)
+      expect(vi.getTimerCount()).toBe(timers)
+      expect(getEventListeners(signal, 'abort')).toEqual(listeners)
+      expect(ctx.listenerCount()).toBe(1)
+      expect(sessions.disposeEphemeral).toHaveBeenCalledExactlyOnceWith(
+        'ephemeral-2', expect.any(String), { archive: false },
+      )
+    } finally {
+      reply.resolve('sibling answer')
+      await expect(sibling).resolves.toMatchObject({ answer: 'sibling answer' })
+    }
+    assertIdle()
+  })
+})
+
 describe('PR-2 peer ask reliability, budget guard, thread memory, and human-wait wall-clock pause', () => {
   it('1) rejects deprecated --deep across HTTP API and backend with 400 peer_ask_deep_deprecated', async () => {
     const dataDir = makeTempDir('wm-pr2-deep-')
@@ -570,38 +845,10 @@ describe('PR-2 peer ask reliability, budget guard, thread memory, and human-wait
             const onAbort = () => reject(new TurnAbortedError('user', 'hard tool cap'))
             opts.cancelSignal.addEventListener('abort', onAbort, { once: true })
 
-            void (async () => {
-              if (includePartial) {
-                eventCtx.emitSessionEvent(fakeSession, {
-                  seq: 1,
-                  time: Date.now(),
-                  type: 'assistant/message',
-                  data: {
-                    turn: 1,
-                    message: {
-                      content: [{ type: 'text', text: '已确认鉴权中间件位于 src/http-api.ts:88。' }],
-                    },
-                  },
-                } as unknown as SessionEvent)
-              }
-              for (let i = 1; i <= 9; i += 1) {
-                if (opts.cancelSignal.aborted) break
-                eventCtx.emitSessionEvent(fakeSession, {
-                  seq: i * 2,
-                  time: Date.now(),
-                  type: 'tool/call',
-                  data: { callId: `cap_${i}`, name: 'read_file', arguments: '{}' },
-                } as unknown as SessionEvent)
-                eventCtx.emitSessionEvent(fakeSession, {
-                  seq: i * 2 + 1,
-                  time: Date.now(),
-                  type: 'tool/result',
-                  data: { message: { toolCallId: `cap_${i}` } },
-                } as unknown as SessionEvent)
-                // Flush microtasks so async steerFn('fallback') resolves after step 6
-                await Promise.resolve()
-              }
-            })()
+            if (includePartial) {
+              emitPartialAnswer(eventCtx, fakeSession, '已确认鉴权中间件位于 src/http-api.ts:88。')
+            }
+            void exceedToolCap(eventCtx, fakeSession, opts.cancelSignal).catch(reject)
           }),
       })
 
