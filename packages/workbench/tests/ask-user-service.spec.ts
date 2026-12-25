@@ -650,7 +650,7 @@ it.each([
     host.store.upsertSenderProfile({ botId, openId: 'ou_peer', unionId, senderType: 'user' })
   const live = vi.fn(async () => {
     if (scenario === 'live-control') learn()
-    return scenario.startsWith('live') ? { unionId: 'on_peer' } : undefined
+    return { openId: 'ou_peer', ...(scenario.startsWith('live') ? { unionId: 'on_peer' } : {}) }
   })
   const sandbox = questionSandbox(fixture, live)
   try {
@@ -699,7 +699,7 @@ it.each(['replacement', 'rebind', 'cancel', 'conflict', 'revoked'] as const)(
     const controller = new AbortController()
     const fixture = memberQuestion({ senderUnionId: undefined })
     const { service, host, binding, wait, resume } = fixture
-    const lookup = Promise.withResolvers<{ unionId: string }>()
+    const lookup = Promise.withResolvers<{ openId: string; unionId: string }>()
     const started = Promise.withResolvers<void>()
     const sandbox = questionSandbox(fixture, () => { started.resolve(); return lookup.promise })
     try {
@@ -719,7 +719,7 @@ it.each(['replacement', 'rebind', 'cancel', 'conflict', 'revoked'] as const)(
         host.store.upsertSenderProfile({ botId: binding.botId, openId: 'ou_peer', unionId: 'on_other', senderType: 'user' })
       }
       if (change === 'revoked') sandbox.identity.resetMember('on_peer', sandbox.toolName)
-      lookup.resolve({ unionId: 'on_peer' })
+      lookup.resolve({ openId: 'ou_peer', unionId: 'on_peer' })
       expect(await pending).toMatchObject({ allowed: false, code: change === 'revoked' ? 'auth_required' : 'non_human_turn_denied' })
       if (change === 'conflict' || change === 'rebind' || change === 'cancel') {
         expect(await sandbox.inspect()).toMatchObject({ resolved: false })
@@ -729,9 +729,29 @@ it.each(['replacement', 'rebind', 'cancel', 'conflict', 'revoked'] as const)(
   },
 )
 
+it.each([
+  ['no provider', undefined],
+  ['empty response', async () => undefined],
+  ['unconfirmed user', async () => ({ unionId: 'on_peer' })],
+  ['different user', async () => ({ openId: 'ou_other' })],
+] as const)('rejects incomplete question identity evidence (%s) even with a service grant', async (_, lookup) => {
+  const fixture = memberQuestion({ senderUnionId: undefined })
+  const sandbox = questionSandbox(fixture, lookup)
+  try {
+    sandbox.authorize('open:ou_peer')
+    sandbox.authorize('on_peer')
+    sandbox.identity.updateConfig({ allowNonHumanServiceIdentity: true, serviceIdentityUnionId: 'on_peer' })
+    await fixture.service.handleCardAction(await fixture.wait())
+    fixture.resume()
+    expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+    expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'missing_sender_identity' })
+  } finally { sandbox.dispose() }
+})
+
 it('does not reuse a temporary grant if a scoped lookup fails or returns a synthetic key', async () => {
   const fixture = memberQuestion({ senderUnionId: undefined })
-  const live = vi.fn().mockRejectedValueOnce(new Error('directory unavailable')).mockResolvedValue({ unionId: 'open:ou_other' })
+  const live = vi.fn().mockRejectedValueOnce(new Error('directory unavailable'))
+    .mockResolvedValue({ openId: 'ou_peer', unionId: 'open:ou_other' })
   const sandbox = questionSandbox(fixture, live)
   try {
     sandbox.authorize('open:ou_peer')
@@ -866,7 +886,7 @@ it('uses the private sender on the original app and rejects loss of private acce
   store.upsertSenderProfile({ botId: 'other', openId: 'ou_peer', unionId: 'on_other', senderType: 'user' })
   await service.handleCardAction(await wait())
   resume()
-  const sandbox = questionSandbox(fixture)
+  const sandbox = questionSandbox(fixture, async () => ({ openId: 'ou_peer' }))
   try {
     sandbox.authorize('open:ou_peer')
     expect(await sandbox.execute()).toMatchObject({ allowed: true, member: { unionId: 'open:ou_peer' } })

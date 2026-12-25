@@ -61,11 +61,12 @@ export interface IdentityExecutionResolverHost {
   getBotAdminUsers?(
     botId: string,
   ): { readonly botName?: string; readonly adminUsers: readonly string[] } | undefined
+  /** With expectedAppId, require a live match and return the actual open ID even without a union ID. */
   resolveUserUnionId?(
     botId: string,
     openId: string,
     expectedAppId?: string,
-  ): Promise<{ readonly unionId?: string; readonly displayName?: string } | undefined>
+  ): Promise<{ readonly openId?: string; readonly unionId?: string; readonly displayName?: string } | undefined>
 }
 
 interface MemberResolveContext {
@@ -275,18 +276,20 @@ export class IdentityExecutionResolver {
     if (actor.kind === 'non_human' && turn.questionMember) {
       const member = this.host.resolveQuestionMember?.(sessionId, turn)
       if (!member) return actor
-      if (!member.unionId && this.host.resolveUserUnionId) {
-        // The general canonical lookup also searches other bots. Only query this card's app.
+      if (!member.unionId) {
+        // Missing identity data is different from verifying this user has no union ID.
+        const failed = { kind: 'question_lookup_failed' } as const
+        if (!turn.larkAppId || !this.host.resolveUserUnionId) return failed
         let live
         try {
           live = await this.host.resolveUserUnionId(turn.botId, member.openId, turn.larkAppId)
         } catch {
-          // An unavailable directory cannot confirm that the temporary key is still appropriate.
-          return { kind: 'question_lookup_failed' } as const
+          return failed
         }
+        if (live?.openId !== member.openId) return failed
         if (this.host.getExecutingTurnContext(sessionId) !== turn ||
             this.host.resolveQuestionMember?.(sessionId, turn) !== member ||
-            !pinQuestionUnionId(member, live?.unionId)) return actor
+            !pinQuestionUnionId(member, live.unionId)) return actor
       }
       const unionId = member.unionId ?? `open:${member.openId}`
       return { kind: 'member', source: 'question_reply', unionId, displayName: undefined } as const

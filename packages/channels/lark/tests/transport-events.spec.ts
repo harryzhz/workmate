@@ -202,7 +202,7 @@ describe('lark-transport-events', () => {
     }
 
     internals.client.contact.user.get = vi.fn(async ({ path }: { path: { user_id: string } }) => ({
-      data: { user: { name: `User ${path.user_id}` } },
+      code: 0, data: { user: { open_id: path.user_id, name: `User ${path.user_id}` } },
     }))
     for (let i = 0; i < 2005; i += 1) {
       await internals.lookupUserDetail(`ou_user_${i}`)

@@ -481,24 +481,28 @@ export class LarkBridgeManager {
         const bot = this.store.getBot(botId)
         if (!bot) return undefined
         const active = this.connections.transports.get(botId)
-        if (expectedAppId && (bot.larkAppId !== expectedAppId || (active && active.config.larkAppId !== expectedAppId))) {
-          throw new Error('提问所属应用已切换，无法核对成员身份')
+        if (expectedAppId) {
+          // A new transport would bypass backoff on the connection that received this answer.
+          if (bot.larkAppId !== expectedAppId || active?.config.larkAppId !== expectedAppId) {
+            throw new Error('提问所属应用连接不可用，无法核对成员身份')
+          }
+          const verified = await active.transport.verifyUserIdentity(openId, expectedAppId)
+          if (this.connections.transports.get(botId) !== active || this.store.getBot(botId)?.larkAppId !== expectedAppId) {
+            throw new Error('核对成员身份期间提问应用已切换')
+          }
+          return verified
         }
         const transport = active?.transport ?? this.connections.transportFor(bot)
         const cached = transport.getCachedUserProfile?.(openId)
         const profile = cached?.unionId?.trim() ? cached : await transport.resolveUserSummary?.(openId)
         const unionId = profile?.unionId?.trim()
         if (!profile || !unionId) return undefined
-        if (expectedAppId && profile.openId !== openId) throw new Error('提问成员与查询结果不一致')
-        // A question lookup must not overwrite a conflicting profile learned while awaiting the directory.
-        if (!expectedAppId) {
-          this.store.upsertSenderProfile?.({
-            botId, openId, unionId,
-            ...(profile.name?.trim() ? { name: profile.name.trim() } : {}),
-            ...(profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
-            senderType: 'user',
-          })
-        }
+        this.store.upsertSenderProfile?.({
+          botId, openId, unionId,
+          ...(profile.name?.trim() ? { name: profile.name.trim() } : {}),
+          ...(profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
+          senderType: 'user',
+        })
         return { unionId, ...(profile.name?.trim() ? { displayName: profile.name.trim() } : {}) }
       },
       resolveLarkAppCredentials: (botId) => {

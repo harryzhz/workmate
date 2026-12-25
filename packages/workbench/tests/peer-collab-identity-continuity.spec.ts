@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type {
-  InboundLarkMessage,
+import type { Client } from '@larksuiteoapi/node-sdk'
+import {
+  type InboundLarkMessage,
   LarkBotTransport,
-  LarkHistoryMessage,
+  type LarkHistoryMessage,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { classifyExecutingTurnActor } from '../src/identity/turn-actor.js'
@@ -1116,6 +1117,121 @@ describe('peer-collab member identity continuity', () => {
     })
   }
 
+  async function expireQuestions(mgr: LarkBridgeManager, sessions: string[]) {
+    vi.useFakeTimers()
+    try {
+      const pending = sessions.map(sessionId => mgr.agentAskUser({
+        sessionId, timeoutMs: 5000, questions: [{ id: 'color', question: '颜色？' }],
+      }))
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(await Promise.all(pending)).toMatchObject(sessions.map(() => ({ status: 'pending' })))
+    } finally { vi.useRealTimers() }
+  }
+
+  async function answerTwice(mgr: LarkBridgeManager, sessionId: string, operatorOpenId: string) {
+    const card = mgr.questions.listPending().find(q => q.sessionId === sessionId)!
+    expect(card.requesterOpenId).toBe(operatorOpenId)
+    const click = {
+      botId: card.botId, larkAppId: mgr.store.getBot(card.botId)!.larkAppId,
+      chatId: card.chatId, messageId: card.cardMessageId, operatorOpenId,
+      actionValue: { kind: 'dsh_ask_user', questionId: card.id, mode: 'form' },
+      formValue: { custom_0: '青色' },
+    }
+    await Promise.all([mgr.questions.handleCardAction(click), mgr.questions.handleCardAction(click)])
+  }
+
+  it.each([
+    'timeout', 'api-error', 'empty', 'wrong-open', 'wrong-open-no-union', 'cached', 'swapped', 'no-union', 'formal',
+  ] as const)('checks the SDK response before using a late-answer tool grant (%s)', async scenario => {
+    const dir = makeTempDir()
+    const fixture = createPersistentHostFixture()
+    const store = new LarkBridgeStore(dir)
+    seedCollabVerifierBot(store, dir)
+    const mgr = new LarkBridgeManager(fixture.makePluginCtx(), {
+      dataDir: dir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 100,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    const bot = store.getBot('bot-verifier')!
+    const { transport } = makeMockTransport({ botOpenId: 'ou_bot_verifier' })
+    mgr.connections.transports.set(bot.id, { config: bot, transport })
+    configureSandbox(mgr)
+    const openId = 'ou_original'
+    const temporary = 'open:ou_original'
+    if (scenario !== 'formal') {
+      mgr.identity.ensureMember({ unionId: temporary })
+      mgr.identity.markGrantAuthorized({ unionIdOrSlug: temporary, toolName: 'corp-cli' })
+    }
+    if (!['formal', 'wrong-open', 'cached'].includes(scenario)) mgr.identity.resetMember('on_bob', 'corp-cli')
+    mgr.questions.start()
+    vi.spyOn(mgr.facade, 'sendOriginCard').mockResolvedValue({ messageId: 'om_card' })
+    vi.spyOn(mgr.facade, 'patchOriginCard').mockResolvedValue(undefined)
+    try {
+      const inbound = mgr.inbound.handleInbound(bot.id, transport, makePeerCollabMsg({
+        localBusSynthetic: false, messageId: 'om_human', senderType: 'user', senderOpenId: openId,
+      }))
+      await waitUntil(() => fixture.liveTurns.length === 1)
+      const first = fixture.liveTurns[0]!
+      const { sessionId } = first
+      await expireQuestions(mgr, [sessionId])
+      first.complete('请在原卡回答')
+      await inbound
+      await answerTwice(mgr, sessionId, openId)
+      await waitUntil(() => fixture.liveTurns.length === 2)
+      expect(fixture.liveTurns[1]!.sessionId).toBe(sessionId)
+      expect(mgr.questions.listRecent()).toMatchObject([{ status: 'answered' }])
+
+      // Use the real directory and its caches, with only the SDK request stubbed.
+      const directory = new LarkBotTransport(bot, { onMessage: () => {} })
+      const client = (directory as unknown as { client: Client }).client
+      const get = vi.spyOn(client.contact.user, 'get')
+      mgr.connections.transports.set(bot.id, { config: bot, transport: directory })
+      if (scenario === 'cached') {
+        get.mockResolvedValueOnce({ code: 0, data: { user: { open_id: openId, union_id: 'on_bob' } } })
+        await directory.resolveUserSummary(openId)
+        get.mockClear()
+      }
+      get.mockImplementation(async () => {
+        if (scenario === 'timeout' || scenario === 'cached') throw new Error('timeout')
+        if (scenario === 'empty') return { code: 0 }
+        if (scenario === 'swapped') {
+          mgr.connections.transports.set(bot.id, { config: { ...bot, larkAppId: 'cli_other' }, transport: directory })
+        }
+        const user = {
+          open_id: scenario.startsWith('wrong-open') ? 'ou_other' : openId,
+          ...(scenario.endsWith('no-union') ? {} : { union_id: 'on_bob' }),
+        }
+        return { code: scenario === 'api-error' ? 41050 : 0, data: { user } }
+      })
+      const inspect = () => mgr.identity.inspectSessionIdentity({ sessionId })
+      const execute = () => mgr.identity.resolveForExecution({ sessionId, toolName: 'corp-cli' })
+      const valid = scenario === 'formal' || scenario === 'no-union'
+      const unionId = scenario === 'formal' ? 'on_bob' : temporary
+      const expected = valid ? { resolved: true, unionId, source: 'question_reply' } : { resolved: false }
+      if (['api-error', 'wrong-open', 'cached', 'formal'].includes(scenario)) {
+        expect(await inspect()).toMatchObject(expected)
+      }
+      expect(await execute()).toMatchObject(valid
+        ? { allowed: true, member: { unionId }, source: 'question_reply' }
+        : { allowed: false, code: 'missing_sender_identity' })
+      expect(await inspect()).toMatchObject(expected)
+      expect(get).toHaveBeenCalledWith({ path: { user_id: openId }, params: { user_id_type: 'open_id' } })
+      expect(get).toHaveBeenCalledTimes(scenario === 'no-union' ? 2 : 1)
+      expect(store.getSenderProfile(bot.id, openId)?.unionId).toBeUndefined()
+      expect(fixture.liveAgents.get(sessionId)?.followupCalls).toBe(2)
+      if (scenario === 'no-union') {
+        get.mockResolvedValue({ code: 0, data: { user: { open_id: openId, union_id: 'on_bob' } } })
+        expect(await execute()).toMatchObject({ allowed: false, code: 'auth_required', member: { unionId: 'on_bob' } })
+        expect(await inspect()).toMatchObject({ resolved: true, unionId: 'on_bob' })
+        expect(get).toHaveBeenCalledTimes(3)
+      }
+    } finally {
+      mgr.connections.transports.set(bot.id, { config: bot, transport })
+      fixture.liveTurns[1]?.complete('已确认')
+      await mgr.stop()
+      store.close()
+    }
+  })
+
   it('resumes both a direct and a LocalBus question under the same member, once per original session', async () => {
     const dir = makeTempDir()
     const fixture = createPersistentHostFixture()
@@ -1156,31 +1272,17 @@ describe('peer-collab member identity continuity', () => {
     await waitUntil(() => fixture.liveTurns.length === 2)
     const delegated = fixture.liveTurns[1]!
     const cases = [
-      { turn: direct, bot: source, operatorOpenId: 'ou_verifier_bob' },
-      { turn: delegated, bot: target, operatorOpenId: 'ou_leader_bob' },
+      { turn: direct, operatorOpenId: 'ou_verifier_bob' },
+      { turn: delegated, operatorOpenId: 'ou_leader_bob' },
     ]
-    vi.useFakeTimers()
-    const waiting = cases.map(({ turn }) => mgr.agentAskUser({
-      sessionId: turn.sessionId, timeoutMs: 5000, questions: [{ id: 'color', question: '颜色？' }],
-    }))
-    try {
-      await vi.advanceTimersByTimeAsync(5000)
-      expect(await Promise.all(waiting)).toMatchObject([{ status: 'pending' }, { status: 'pending' }])
-    } finally { vi.useRealTimers() }
+    await expireQuestions(mgr, cases.map(({ turn }) => turn.sessionId))
     for (const { turn } of cases) turn.complete('请在原卡回答')
     await inbound
     await waitUntil(() => cases.every(({ turn }) => !mgr.inbound.getExecutingTurnContext(turn.sessionId)))
 
-    for (const { turn, bot, operatorOpenId } of cases) {
+    for (const { turn, operatorOpenId } of cases) {
       const { sessionId } = turn
-      const card = mgr.questions.listPending().find(q => q.sessionId === sessionId)!
-      expect(card.requesterOpenId).toBe(operatorOpenId)
-      const click = {
-        botId: bot.id, larkAppId: bot.larkAppId, chatId: msg.chatId, messageId: card.cardMessageId,
-        operatorOpenId, actionValue: { kind: 'dsh_ask_user', questionId: card.id, mode: 'form' },
-        formValue: { custom_0: '青色' },
-      }
-      await Promise.all([mgr.questions.handleCardAction(click), mgr.questions.handleCardAction(click)])
+      await answerTwice(mgr, sessionId, operatorOpenId)
       await waitUntil(() => fixture.liveTurns.some(t => t.sessionId === sessionId && t !== turn))
       const resumed = mgr.inbound.getExecutingTurnContext(sessionId)!
       expect(classifyExecutingTurnActor(resumed).kind).toBe('non_human')
