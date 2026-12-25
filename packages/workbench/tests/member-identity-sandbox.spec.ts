@@ -1664,7 +1664,7 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
       ).toHaveBeenCalledWith(bobMsg.messageId, STEER_QUEUED_REACTION_EMOJI)
 
       // 2. Same sender (Alice) succeeds with mid-turn steer and remains a single untainted actor
-      const aliceSteered = await attemptMidTurnSteer({
+      const aliceSteer = {
         host,
         registry,
         hydrator,
@@ -1680,10 +1680,19 @@ describe('real subprocess identity shim E2E & route policy registration', () => 
         selfItem: { traceId: 't-alice-2', msg: aliceFollowupMsg, decision: baseDecision } as never,
         activeTurn: { settled: false, reactionRemoved: false } as never,
         isRecovery: false,
-      })
-      expect(aliceSteered).toBe(true)
+      }
+      expect(await attemptMidTurnSteer(aliceSteer)).toBe(true)
       expect(trySteerActiveTurn).toHaveBeenCalledTimes(1)
       expect(registry.getExecutingTurnContext('sess-steer-1')?.batchSenderUnionIds).toEqual(['on_alice'])
+
+      // A late answer remains a single, isolated delivery even with ordinary splitting off.
+      service.updateConfig({ splitBatchBySender: false })
+      registry.registerExecutingTurnContext('sess-steer-1', {
+        ...aliceTurnCtx, senderType: 'bot', batchAllHuman: false, batchAllBot: true,
+        questionMember: { openId: 'ou_alice', unionId: 'on_alice' },
+      })
+      expect(await attemptMidTurnSteer(aliceSteer)).toBe(false)
+      expect(trySteerActiveTurn).toHaveBeenCalledTimes(1)
     } finally {
       service.dispose()
       db.close()

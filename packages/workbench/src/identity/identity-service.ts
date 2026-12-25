@@ -10,6 +10,7 @@ import {
 import { IdentityAuthFlow, type LarkAppBootstrapCredentials } from './auth-flow.js'
 import {
   IdentityExecutionResolver,
+  type IdentityExecutionResolverHost,
   type ResolveExecutionIdentityInput,
   type SessionIdentityInspectionResult,
 } from './execution-resolver.js'
@@ -100,14 +101,12 @@ export interface MemberIdentityServiceHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
+  readonly resolveQuestionMember?: IdentityExecutionResolverHost['resolveQuestionMember']
   resolveAutomationSessionContext?(sessionId: string): AutomationSessionIdentityContext | undefined
   getBotAdminUsers?(
     botId: string,
   ): { readonly botName?: string; readonly adminUsers: readonly string[] } | undefined
-  resolveUserUnionId?(
-    botId: string,
-    openId: string,
-  ): Promise<{ readonly unionId?: string; readonly displayName?: string } | undefined>
+  readonly resolveUserUnionId?: IdentityExecutionResolverHost['resolveUserUnionId']
   resolveLarkAppCredentials?(botId?: string): LarkAppBootstrapCredentials | undefined
 }
 
@@ -187,6 +186,7 @@ export class MemberIdentityService {
       resolveCliSessionIdentity: (rawSessionId, externalSessionId) =>
         host.resolveCliSessionIdentity(rawSessionId, externalSessionId),
       getExecutingTurnContext: (sessionId) => host.getExecutingTurnContext(sessionId),
+      resolveQuestionMember: host.resolveQuestionMember,
       ...(host.resolveAutomationSessionContext
         ? {
             resolveAutomationSessionContext: (sessionId: string) =>
@@ -196,12 +196,7 @@ export class MemberIdentityService {
       ...(host.getBotAdminUsers
         ? { getBotAdminUsers: (botId: string) => host.getBotAdminUsers!(botId) }
         : {}),
-      ...(host.resolveUserUnionId
-        ? {
-            resolveUserUnionId: (botId: string, openId: string) =>
-              host.resolveUserUnionId!(botId, openId),
-          }
-        : {}),
+      resolveUserUnionId: host.resolveUserUnionId?.bind(host),
     })
   }
 
@@ -559,6 +554,7 @@ export class MemberIdentityService {
    * using the exact same human, bot-listener admin, schedule/reminder creator, and dreaming rules.
    */
   async inspectSessionIdentity(input: {
+    readonly signal?: AbortSignal
     readonly sessionId?: string
     readonly externalSessionId?: string
   }): Promise<SessionIdentityInspectionResult> {

@@ -13,6 +13,7 @@ export interface CardActionEvent {
   readonly botId: string
   readonly larkAppId: string
   readonly operatorOpenId?: string
+  readonly operatorUnionId?: string
   readonly actionValue: Record<string, unknown>
   readonly formValue?: Record<string, unknown>
   readonly inputValue?: string
@@ -311,6 +312,8 @@ export function normalizeCardAction(
     botId: scope.botId,
     larkAppId: scope.larkAppId,
     ...(typeof operator.open_id === 'string' ? { operatorOpenId: operator.open_id } : {}),
+    ...(typeof operator.union_id === 'string' && operator.union_id.trim()
+      ? { operatorUnionId: operator.union_id.trim() } : {}),
     actionValue: hasValueObj ? (rawValue as Record<string, unknown>) : {},
     ...(hasFormObj ? { formValue: rawFormValue as Record<string, unknown> } : {}),
     ...(typeof action?.input_value === 'string' ? { inputValue: action.input_value } : {}),

@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
+import { contactRequest, createLarkHttpInstance, type LarkContactRequest } from './lark-contact-request.js'
 import {
   createReadyCardCallbackStatus,
   createUnknownCardCallbackStatus,
@@ -31,6 +32,7 @@ import {
   listChatMembersAndBotsWithDirectory,
   listJoinedLarkChats,
   searchLarkUsersWithDirectory,
+  type DirectoryCachedUserDetail as CachedUserDetail,
   type LarkDirectoryHost,
 } from './lark-directory.js'
 import {
@@ -202,16 +204,6 @@ export interface SendLarkReplyResult {
   readonly threadId?: string
 }
 
-interface CachedUserDetail {
-  readonly openId: string
-  readonly unionId?: string
-  readonly name: string
-  readonly enName?: string
-  readonly email?: string
-  readonly avatarUrl?: string
-  readonly cachedAtMs: number
-}
-
 interface CachedMemberProfile {
   readonly openId: string
   readonly name?: string
@@ -295,6 +287,7 @@ export class LarkBotTransport {
       appId: bot.larkAppId,
       appSecret: bot.larkAppSecret,
       disableTokenCache: false,
+      httpInstance: createLarkHttpInstance(),
       loggerLevel: lark.LoggerLevel.warn,
       logger: this.sdkLogger,
     })
@@ -1872,55 +1865,77 @@ export class LarkBotTransport {
     }
   }
 
+  /** Display lookups may use names and enriched avatars, never as evidence for a tool grant. */
   private async lookupUserDetail(openId: string, fallbackName?: string): Promise<CachedUserDetail | undefined> {
-    const now = Date.now()
     const cached = this.userCache.get(openId)
-    if (cached && now - cached.cachedAtMs < USER_DETAIL_TTL_MS) {
-      return cached
+    if (cached && Date.now() - cached.cachedAtMs < USER_DETAIL_TTL_MS) return cached
+    try {
+      const detail = await this.fetchContactUser(openId, fallbackName)
+      setBoundedCacheEntry(this.userCache, openId, detail, MAX_USER_DETAIL_CACHE)
+      return detail
+    } catch {
+      // The contact scope may exclude a colleague. Keep display fallback out of the cache.
+      return fallbackName ? { openId, name: fallbackName, cachedAtMs: Date.now() } : undefined
     }
-    const deniedUntil = this.contactDeniedUntilMs.get(openId) ?? 0
-    if (now >= deniedUntil) {
-      try {
-        const res = await this.client.contact.user.get({
-          path: { user_id: openId },
-          params: { user_id_type: 'open_id' },
-        })
-        const u = res.data?.user
-        if (u) {
-          const avatarUrl = u.avatar?.avatar_72 || u.avatar?.avatar_240 || u.avatar?.avatar_origin
-          const unionId = typeof u.union_id === 'string' && u.union_id.trim() ? u.union_id.trim() : undefined
-          const detail: CachedUserDetail = {
-            openId,
-            ...(unionId ? { unionId } : {}),
-            name: u.name || fallbackName || openId,
-            ...(u.en_name ? { enName: u.en_name } : {}),
-            ...(u.email || u.enterprise_email ? { email: u.enterprise_email || u.email } : {}),
-            ...(avatarUrl ? { avatarUrl } : {}),
-            cachedAtMs: now,
-          }
-          setBoundedCacheEntry(this.userCache, openId, detail, MAX_USER_DETAIL_CACHE)
-          this.contactDeniedUntilMs.delete(openId)
-          return detail
-        }
-      } catch {
-        // App may lack Contact Scope authority (41050) for this colleague; backoff direct get
-        // without poisoning `userCache`, so directory search enrichment can still fill avatarUrl.
-        setBoundedCacheEntry(
-          this.contactDeniedUntilMs,
-          openId,
-          now + CONTACT_DENIED_TTL_MS,
-          MAX_CONTACT_DENIED_CACHE,
-        )
+  }
+
+  /** Bypass display caches. Only a successful, matching SDK response can attest a missing union ID. */
+  async verifyUserIdentity(
+    openId: string,
+    expectedAppId: string,
+    request: LarkContactRequest,
+  ): Promise<{ openId: string; unionId?: string }> {
+    if (!expectedAppId || this.bot.larkAppId !== expectedAppId) throw new Error('通讯录应用不匹配')
+    request.signal.throwIfAborted()
+    const user = await contactRequest.run(request, () => this.fetchContactUser(openId))
+    return { openId: user.openId, ...(user.unionId ? { unionId: user.unionId } : {}) }
+  }
+
+  private checkContactBackoff(openId: string): void {
+    const until = this.contactDeniedUntilMs.get(openId)
+    if (!until) return
+    if (Date.now() < until) throw new Error('通讯录查询处于退避期')
+    this.contactDeniedUntilMs.delete(openId)
+  }
+
+  private async fetchContactUser(openId: string, fallbackName?: string): Promise<CachedUserDetail> {
+    if (!openId.trim()) throw new Error('缺少通讯录用户标识')
+    this.checkContactBackoff(openId)
+    const request = contactRequest.getStore()
+    try {
+      const res = await this.client.contact.user.get({
+        path: { user_id: openId },
+        params: { user_id_type: 'open_id' },
+      })
+      request?.signal.throwIfAborted()
+      // A concurrent failure while awaiting the SDK invalidates this in-flight result.
+      this.checkContactBackoff(openId)
+      if (res?.code !== 0) throw new Error('通讯录查询未成功')
+      const user = res.data?.user
+      if (!user?.open_id || user.open_id !== openId) throw new Error('通讯录未返回匹配的用户')
+      const unionId = user.union_id
+      if (unionId !== undefined && (typeof unionId !== 'string' || !unionId.trim() ||
+          unionId.trim() !== unionId || unionId.startsWith('open:'))) {
+        throw new Error('通讯录返回的统一成员标识无效')
       }
-    }
-    if (fallbackName) {
+      const avatarUrl = user.avatar?.avatar_72 || user.avatar?.avatar_240 || user.avatar?.avatar_origin
       return {
-        openId,
-        name: fallbackName,
-        cachedAtMs: now,
+        openId: user.open_id,
+        ...(unionId ? { unionId } : {}),
+        name: user.name || fallbackName || openId,
+        ...(user.en_name ? { enName: user.en_name } : {}),
+        ...(user.email || user.enterprise_email ? { email: user.enterprise_email || user.email } : {}),
+        ...(avatarUrl ? { avatarUrl } : {}),
+        cachedAtMs: Date.now(),
       }
+    } catch (error) {
+      // A cancelled lookup says nothing about the directory or concurrent lookups.
+      if (request && (request.signal.aborted || Date.now() >= request.deadlineMs)) throw error
+      if (!this.contactDeniedUntilMs.has(openId)) {
+        setBoundedCacheEntry(this.contactDeniedUntilMs, openId, Date.now() + CONTACT_DENIED_TTL_MS, MAX_CONTACT_DENIED_CACHE)
+      }
+      throw error
     }
-    return undefined
   }
 
   private log(level: 'info' | 'warn' | 'error', message: string): void {

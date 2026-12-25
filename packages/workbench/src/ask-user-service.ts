@@ -32,7 +32,8 @@ import {
 } from './ask-user-model.js'
 
 import {
-  captureQuestionTarget, isQuestionCurrent, questionReplyId, resolveQuestionOrigin, type QuestionSubmission, type WaitingQuestion,
+  captureQuestionTarget, isQuestionCurrent, questionReplyId, resolveQuestionOrigin, selfAnsweredMember,
+  type QuestionSubmission, type WaitingQuestion,
 } from './ask-user-resume.js'
 import {
   loadWaitingQuestions, MAX_WAITING_QUESTIONS, removeWaitingQuestion, saveWaitingQuestion,
@@ -322,7 +323,7 @@ export class FeishuAskUserService {
     const record: PendingQuestionRecord = {
       view,
       origin: resolved.origin,
-      target: captureQuestionTarget(this.host, cleanSid),
+      target: captureQuestionTarget(this.host, view, resolved.origin),
       ...(input.wait?.timed && input.wait.callId ? {
         waitCallId: input.wait.callId,
         ...(input.agent && typeof input.agent === 'object' ? { agent: new WeakRef(input.agent) } : {}),
@@ -567,7 +568,7 @@ export class FeishuAskUserService {
     const operatorLabel = sanitizeAskUserTextForCard(
       await this.resolveOperatorLabel(record, action.operatorOpenId), 60,
     )
-    const source = { syncCard: true, operatorOpenId: action.operatorOpenId }
+    const source = { syncCard: true, operatorOpenId: action.operatorOpenId, operatorUnionId: action.operatorUnionId }
 
     if (mode === 'skip') {
       if (isStrictApprovalQuestionBatch(record.view.questions)) {
@@ -700,7 +701,7 @@ export class FeishuAskUserService {
     answers: readonly LarkAskUserAnswerItem[],
     status: 'answered' | 'skipped',
     operatorLabel: string,
-    options?: { readonly syncCard?: boolean; readonly operatorOpenId?: string },
+    options?: { readonly syncCard?: boolean } & Pick<QuestionSubmission, 'operatorOpenId' | 'operatorUnionId'>,
   ): CardActionResult {
     const syncCard = options?.syncCard === true
     if (record.view.mode === 'blocking' && Date.now() >= record.view.expiresAtMs) this.expireWait(record)
@@ -723,7 +724,10 @@ export class FeishuAskUserService {
       }
     }
     if (view.mode === 'continued') {
-      const submission = { status, answers, operatorLabel, operatorOpenId: options?.operatorOpenId }
+      const submission = {
+        status, answers, operatorLabel,
+        operatorOpenId: options?.operatorOpenId, operatorUnionId: options?.operatorUnionId,
+      }
       return this.submitLate(record, submission)
     }
     return this.finishAnswer(record, { answers, status, operatorLabel }, syncCard)
@@ -865,9 +869,10 @@ export class FeishuAskUserService {
       if (canSubmit() && this.tryNative(record, submission)) {
         return record.submission === submission ? queued : retry
       }
+      const answeringMember = canSubmit() ? selfAnsweredMember(this.host.store, record, submission) : undefined
       this.persist(record)
       if (this.host.resumeQuestion?.({
-        view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, ...submission,
+        view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, answeringMember, ...submission,
         previous: record.previous, canSubmit,
         onDispatched: (messageId) => {
           if (!canSubmit()) throw new Error('原提问已失效')

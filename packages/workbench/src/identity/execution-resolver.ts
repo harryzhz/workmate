@@ -1,8 +1,10 @@
+import type { LarkContactRequest } from '@workmate/channel-lark'
 import { SessionIdentityError, type ResolvedCliSessionIdentity } from '../agent-tool-facade.js'
 import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { IdentityAdapterRegistry } from './adapter-registry.js'
 import type { IdentityRepo } from './identity-repo.js'
 import type { IdentityPluginManifest, PluginToolDriver } from './plugin-protocol.js'
+import { lookupQuestionIdentity, pinQuestionUnionId, type QuestionMember } from './question-member.js'
 import { ensureMemberSandboxDirs } from './sandbox-fs.js'
 import { classifyExecutingTurnActor } from './turn-actor.js'
 import type {
@@ -55,17 +57,22 @@ export interface IdentityExecutionResolverHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
+  resolveQuestionMember?(sessionId: string, turn: ExecutingTurnContext): QuestionMember | undefined
   resolveAutomationSessionContext?(sessionId: string): AutomationSessionIdentityContext | undefined
   getBotAdminUsers?(
     botId: string,
   ): { readonly botName?: string; readonly adminUsers: readonly string[] } | undefined
+  /** With expectedAppId, require a live match and return the actual open ID even without a union ID. */
   resolveUserUnionId?(
     botId: string,
     openId: string,
-  ): Promise<{ readonly unionId?: string; readonly displayName?: string } | undefined>
+    expectedAppId?: string,
+    request?: LarkContactRequest,
+  ): Promise<{ readonly openId?: string; readonly unionId?: string; readonly displayName?: string } | undefined>
 }
 
 interface MemberResolveContext {
+  readonly questionTurn?: ExecutingTurnContext
   readonly config: IdentitySandboxConfig
   readonly tool: IdentityToolConfig
   readonly member: MemberIdentityView
@@ -116,6 +123,11 @@ function toMemberSummary(member: MemberIdentityView): {
   }
 }
 
+function toolSignal(turn: ExecutingTurnContext, request?: AbortSignal): AbortSignal | undefined {
+  if (!turn.questionMember || !turn.cancelSignal) return request
+  return request ? AbortSignal.any([request, turn.cancelSignal]) : turn.cancelSignal
+}
+
 export class IdentityExecutionResolver {
   constructor(private readonly host: IdentityExecutionResolverHost) {}
 
@@ -153,6 +165,7 @@ export class IdentityExecutionResolver {
    * using the exact same human, bot-listener admin, schedule/reminder creator, and dreaming rules.
    */
   async inspectSessionIdentity(input: {
+    readonly signal?: AbortSignal
     readonly sessionId?: string
     readonly externalSessionId?: string
   }): Promise<SessionIdentityInspectionResult> {
@@ -169,10 +182,14 @@ export class IdentityExecutionResolver {
       return this.buildSessionInspectionResult(config, tools)
     }
 
-    const match =
-      (await this.resolveInspectSessionActor(sessionId)) ??
-      this.resolveConfiguredServiceIdentity(config)
-    return this.buildSessionInspectionResult(config, tools, match)
+    const turn = this.host.getExecutingTurnContext(sessionId)
+    const match = turn
+      ? await this.resolveInspectTurnActor(sessionId, turn, toolSignal(turn, input.signal))
+      : await this.resolveInspectAutomationActor(sessionId)
+    if (turn?.questionMember && (!match || !this.questionIsCurrent(sessionId, turn, match.unionId, input.signal))) {
+      return this.buildSessionInspectionResult(config, tools)
+    }
+    return this.buildSessionInspectionResult(config, tools, match ?? this.resolveConfiguredServiceIdentity(config))
   }
 
   isGhToolAuthorized(unionId: string, config: IdentitySandboxConfig): boolean {
@@ -263,6 +280,50 @@ export class IdentityExecutionResolver {
     return { done: false, sessionId: identity.canonicalSessionId }
   }
 
+  // This exception belongs only to the identity sandbox. Schedules, reminders and peer
+  // delegation must still see a bot turn, even when the original requester is an admin.
+  private async resolveToolActor(sessionId: string, turn: ExecutingTurnContext, signal?: AbortSignal) {
+    const actor = classifyExecutingTurnActor(turn)
+    if (actor.kind === 'non_human' && turn.questionMember) {
+      if (signal?.aborted) return actor
+      const member = this.host.resolveQuestionMember?.(sessionId, turn)
+      if (!member) return actor
+      if (!member.unionId) {
+        // Missing identity data is different from verifying this user has no union ID.
+        const failed = { kind: 'question_lookup_failed' } as const
+        const lookup = this.host.resolveUserUnionId
+        if (!turn.larkAppId || !lookup) return failed
+        let live
+        try {
+          live = await lookupQuestionIdentity(signal, request =>
+            lookup(turn.botId, member.openId, turn.larkAppId, request))
+        } catch {
+          return signal?.aborted ? actor : failed
+        }
+        if (signal?.aborted) return actor
+        if (live?.openId !== member.openId) return failed
+        if (this.host.getExecutingTurnContext(sessionId) !== turn ||
+            this.host.resolveQuestionMember?.(sessionId, turn) !== member ||
+            !pinQuestionUnionId(member, live.unionId)) return actor
+      }
+      const unionId = member.unionId ?? `open:${member.openId}`
+      return { kind: 'member', source: 'question_reply', unionId, displayName: undefined } as const
+    }
+    if (actor.kind !== 'human') return actor
+    const resolved = await this.resolveCanonicalMemberIdAsync({
+      botId: turn.botId, openId: actor.openId, unionId: actor.unionId, displayName: actor.displayName,
+    })
+    return { kind: 'member', source: actor.source, ...resolved } as const
+  }
+
+  private questionIsCurrent(
+    sessionId: string, turn: ExecutingTurnContext, unionId: string, signal?: AbortSignal,
+  ): boolean {
+    if (signal?.aborted || turn.cancelSignal?.aborted || this.host.getExecutingTurnContext(sessionId) !== turn) return false
+    const member = this.host.resolveQuestionMember?.(sessionId, turn)
+    return !!member && (member.unionId ?? `open:${member.openId}`) === unionId
+  }
+
   private async resolveExecutingTurnActor(options: {
     readonly config: IdentitySandboxConfig
     readonly tool: IdentityToolConfig
@@ -271,8 +332,9 @@ export class IdentityExecutionResolver {
     readonly args?: readonly string[]
     readonly signal?: AbortSignal
   }): Promise<IdentityResolveResult> {
-    const { config, tool, sessionId, executingTurn, args, signal } = options
-    const classified = classifyExecutingTurnActor(executingTurn)
+    const { config, tool, sessionId, executingTurn, args } = options
+    const signal = toolSignal(executingTurn, options.signal)
+    const classified = await this.resolveToolActor(sessionId, executingTurn, signal)
     if (classified.kind === 'ambiguous_batch') {
       return this.denyAndAudit({
         toolName: tool.name,
@@ -297,7 +359,18 @@ export class IdentityExecutionResolver {
       })
     }
 
+    if (classified.kind === 'question_lookup_failed') {
+      return this.denyAndAudit({
+        toolName: tool.name, code: 'missing_sender_identity',
+        sessionId, botId: executingTurn.botId, chatId: executingTurn.chatId,
+        message: '当前应用的成员身份查询失败，已拒绝执行工具。',
+      })
+    }
+
     if (classified.kind === 'non_human') {
+      if (executingTurn.questionMember) {
+        return this.denyExpiredQuestion({ tool, sessionId, botId: executingTurn.botId, chatId: executingTurn.chatId })
+      }
       return this.resolveNonHumanTurn({
         config,
         tool,
@@ -309,13 +382,7 @@ export class IdentityExecutionResolver {
       })
     }
 
-    const resolvedHuman = await this.resolveCanonicalMemberIdAsync({
-      botId: executingTurn.botId,
-      ...(classified.unionId ? { unionId: classified.unionId } : {}),
-      ...(classified.openId ? { openId: classified.openId } : {}),
-      ...(classified.displayName ? { displayName: classified.displayName } : {}),
-    })
-    if (!resolvedHuman.unionId) {
+    if (!classified.unionId) {
       return this.denyAndAudit({
         toolName: tool.name,
         code: 'missing_sender_identity',
@@ -329,8 +396,9 @@ export class IdentityExecutionResolver {
     return this.resolveForMember({
       config,
       tool,
-      unionId: resolvedHuman.unionId,
-      ...(resolvedHuman.displayName ? { displayName: resolvedHuman.displayName } : {}),
+      unionId: classified.unionId,
+      ...(classified.source === 'question_reply' ? { questionTurn: executingTurn } : {}),
+      ...(classified.displayName ? { displayName: classified.displayName } : {}),
       source: classified.source,
       sessionId,
       botId: executingTurn.botId,
@@ -340,13 +408,9 @@ export class IdentityExecutionResolver {
     })
   }
 
-  private async resolveInspectSessionActor(
+  private async resolveInspectAutomationActor(
     sessionId: string,
   ): Promise<{ readonly source: IdentityResolutionSource; readonly unionId: string } | undefined> {
-    const executingTurn = this.host.getExecutingTurnContext(sessionId)
-    if (executingTurn) {
-      return this.resolveInspectTurnActor(executingTurn)
-    }
     const automation = this.host.resolveAutomationSessionContext?.(sessionId)
     if (!automation) return undefined
     const picked = await this.pickAutomationMemberCandidate(automation)
@@ -354,17 +418,13 @@ export class IdentityExecutionResolver {
   }
 
   private async resolveInspectTurnActor(
+    sessionId: string,
     executingTurn: ExecutingTurnContext,
+    signal?: AbortSignal,
   ): Promise<{ readonly source: IdentityResolutionSource; readonly unionId: string } | undefined> {
-    const classified = classifyExecutingTurnActor(executingTurn)
-    if (classified.kind === 'human') {
-      const actor = await this.resolveCanonicalMemberIdAsync({
-        botId: executingTurn.botId,
-        ...(classified.unionId ? { unionId: classified.unionId } : {}),
-        ...(classified.openId ? { openId: classified.openId } : {}),
-        ...(classified.displayName ? { displayName: classified.displayName } : {}),
-      })
-      return actor.unionId ? { source: classified.source, unionId: actor.unionId } : undefined
+    const classified = await this.resolveToolActor(sessionId, executingTurn, signal)
+    if (classified.kind === 'member') {
+      return classified.unionId ? { source: classified.source, unionId: classified.unionId } : undefined
     }
     if (classified.kind === 'pure_bot_listener') {
       const admin = await this.pickBotAdminCandidate(executingTurn.botId)
@@ -774,6 +834,7 @@ export class IdentityExecutionResolver {
   }
 
   private async resolveForMember(options: {
+    readonly questionTurn?: ExecutingTurnContext
     readonly config: IdentitySandboxConfig
     readonly tool: IdentityToolConfig
     readonly unionId: string
@@ -787,6 +848,9 @@ export class IdentityExecutionResolver {
   }): Promise<IdentityResolveResult> {
     const { config, tool, unionId, displayName, source, sessionId, botId, chatId, args, signal } =
       options
+    if (options.questionTurn && !this.questionIsCurrent(sessionId, options.questionTurn, unionId, signal)) {
+      return this.denyExpiredQuestion(options)
+    }
     const member = this.host.ensureMember({
       unionId,
       ...(displayName ? { displayName } : {}),
@@ -805,6 +869,7 @@ export class IdentityExecutionResolver {
     }
 
     const ctx: MemberResolveContext = {
+      questionTurn: options.questionTurn,
       config,
       tool,
       member,
@@ -819,10 +884,13 @@ export class IdentityExecutionResolver {
     const manifestStep = await this.loadPluginManifestForExecution(ctx)
     if (!manifestStep.ok) return manifestStep.result
 
+    if (ctx.questionTurn && !this.questionIsCurrent(sessionId, ctx.questionTurn, unionId, signal)) {
+      return this.denyExpiredQuestion(ctx)
+    }
     const grantStep = this.checkMemberToolGrant(ctx, manifestStep.manifest)
     if (!grantStep.ok) return grantStep.result
 
-    return this.resolveMemberToolEnv(ctx, grantStep.grant, grantStep.isLinked)
+    return this.resolveMemberToolEnv(ctx, grantStep.grant, grantStep.isLinked, manifestStep.manifest)
   }
 
   private async loadPluginManifestForExecution(
@@ -882,10 +950,18 @@ export class IdentityExecutionResolver {
     }
   }
 
+  private denyExpiredQuestion(ctx: Pick<MemberResolveContext, 'tool' | 'sessionId' | 'botId' | 'chatId'>) {
+    return this.denyAndAudit({
+      toolName: ctx.tool.name, sessionId: ctx.sessionId, botId: ctx.botId, chatId: ctx.chatId,
+      code: 'non_human_turn_denied', message: '提问所属请求、轮次或成员身份已失效，已拒绝执行工具。',
+    })
+  }
+
   private async resolveMemberToolEnv(
     ctx: MemberResolveContext,
     grant: MemberToolGrantRecord | undefined,
     isLinked: boolean,
+    manifest?: IdentityPluginManifest,
   ): Promise<IdentityResolveResult> {
     const { config, tool, member, source, sessionId, botId, chatId, args, signal } = ctx
     const paths = ensureMemberSandboxDirs(this.host.dataDir, member.slug)
@@ -901,6 +977,13 @@ export class IdentityExecutionResolver {
         ...(ghAuthorized !== undefined ? { ghAuthorized } : {}),
         ...(signal ? { signal } : {}),
       })
+      // Tool setup can await a plugin or token exchange. Recheck before any grant write or allowed audit.
+      if (ctx.questionTurn) {
+        if (!this.questionIsCurrent(sessionId, ctx.questionTurn, member.unionId, signal) ||
+            this.host.findMember(member.unionId)?.status !== 'active') return this.denyExpiredQuestion(ctx)
+        const current = this.checkMemberToolGrant(ctx, manifest)
+        if (!current.ok) return current.result
+      }
       this.selfHealLinkedGrantIfNeeded(member, tool, grant, isLinked)
       this.host.repo.recordAudit({
         unionId: member.unionId,

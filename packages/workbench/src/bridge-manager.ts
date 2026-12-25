@@ -27,6 +27,7 @@ import {
 } from './agent-tool-facade.js'
 import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
+import { resolveQuestionMember } from './ask-user-resume.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
@@ -467,6 +468,7 @@ export class LarkBridgeManager {
       resolveCliSessionIdentity: (rawSessionId, extSessionId) =>
         this.facade.resolveCliSessionIdentity(rawSessionId, extSessionId),
       getExecutingTurnContext: (sessionId) => this.inbound.getExecutingTurnContext(sessionId),
+      resolveQuestionMember: (sessionId, turn) => resolveQuestionMember(store, sessionId, turn),
       resolveAutomationSessionContext: (sessionId) =>
         this.reminders?.getReminderIdentityContext(sessionId) ??
         this.schedules?.getScheduleIdentityContext(sessionId) ??
@@ -475,41 +477,33 @@ export class LarkBridgeManager {
         const bot = this.store.getBot(botId)
         return bot ? { botName: bot.name, adminUsers: bot.adminUsers } : undefined
       },
-      resolveUserUnionId: async (botId, openId) => {
+      resolveUserUnionId: async (botId, openId, expectedAppId, request) => {
         const bot = this.store.getBot(botId)
         if (!bot) return undefined
-        const transport = this.connections.getTransport(bot.id) ?? this.connections.transportFor(bot)
+        const active = this.connections.transports.get(botId)
+        if (expectedAppId) {
+          // A new transport would bypass backoff on the connection that received this answer.
+          if (!request || bot.larkAppId !== expectedAppId || active?.config.larkAppId !== expectedAppId) {
+            throw new Error('提问所属应用连接不可用，无法核对成员身份')
+          }
+          const verified = await active.transport.verifyUserIdentity(openId, expectedAppId, request)
+          if (this.connections.transports.get(botId) !== active || this.store.getBot(botId)?.larkAppId !== expectedAppId) {
+            throw new Error('核对成员身份期间提问应用已切换')
+          }
+          return verified
+        }
+        const transport = active?.transport ?? this.connections.transportFor(bot)
         const cached = transport.getCachedUserProfile?.(openId)
-        if (cached?.unionId?.trim()) {
-          this.store.upsertSenderProfile?.({
-            botId: bot.id,
-            openId,
-            unionId: cached.unionId.trim(),
-            ...(cached.name?.trim() ? { name: cached.name.trim() } : {}),
-            ...(cached.avatarUrl ? { avatarUrl: cached.avatarUrl } : {}),
-            senderType: 'user',
-          })
-          return {
-            unionId: cached.unionId.trim(),
-            ...(cached.name?.trim() ? { displayName: cached.name.trim() } : {}),
-          }
-        }
-        const summary = await transport.resolveUserSummary?.(openId).catch(() => undefined)
-        if (summary?.unionId?.trim()) {
-          this.store.upsertSenderProfile?.({
-            botId: bot.id,
-            openId,
-            unionId: summary.unionId.trim(),
-            ...(summary.name?.trim() ? { name: summary.name.trim() } : {}),
-            ...(summary.avatarUrl ? { avatarUrl: summary.avatarUrl } : {}),
-            senderType: 'user',
-          })
-          return {
-            unionId: summary.unionId.trim(),
-            ...(summary.name?.trim() ? { displayName: summary.name.trim() } : {}),
-          }
-        }
-        return undefined
+        const profile = cached?.unionId?.trim() ? cached : await transport.resolveUserSummary?.(openId)
+        const unionId = profile?.unionId?.trim()
+        if (!profile || !unionId) return undefined
+        this.store.upsertSenderProfile?.({
+          botId, openId, unionId,
+          ...(profile.name?.trim() ? { name: profile.name.trim() } : {}),
+          ...(profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
+          senderType: 'user',
+        })
+        return { unionId, ...(profile.name?.trim() ? { displayName: profile.name.trim() } : {}) }
       },
       resolveLarkAppCredentials: (botId) => {
         const bot =

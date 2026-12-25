@@ -149,6 +149,7 @@ export {
   type LarkSdkErrorRecord,
   type LarkSdkLoggerAdapter,
 } from './lark-logger.js'
+export type { LarkContactRequest } from './lark-contact-request.js'
 export {
   LarkBotTransport,
   MAX_SDK_ERRORS,

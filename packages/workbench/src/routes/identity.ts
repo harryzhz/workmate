@@ -100,6 +100,7 @@ export const identityRoutes: readonly LarkRouteDefinition[] = [
     policy: 'owner_or_cli',
     handler: async ({ manager, request }) => {
       const inspection = await manager.identity.inspectSessionIdentity({
+        ...(request.signal ? { signal: request.signal } : {}),
         ...(request.sessionId ? { sessionId: request.sessionId } : {}),
         ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
       })

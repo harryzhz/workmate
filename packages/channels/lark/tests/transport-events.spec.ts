@@ -155,7 +155,7 @@ describe('lark-transport-events', () => {
 
     const cardAction = normalizeCardAction(
       {
-        operator: { open_id: 'ou_user_001' },
+        operator: { open_id: 'ou_user_001', union_id: 'on_member' },
         action: {
           value: { kind: 'approve' },
           options: ['a', 123, 'b'],
@@ -170,6 +170,7 @@ describe('lark-transport-events', () => {
       botId: 'bot-alpha',
       larkAppId: 'cli_alpha_001',
       operatorOpenId: 'ou_user_001',
+      operatorUnionId: 'on_member',
       actionValue: { kind: 'approve' },
       options: ['a', 'b'],
       tag: 'button',
@@ -201,7 +202,7 @@ describe('lark-transport-events', () => {
     }
 
     internals.client.contact.user.get = vi.fn(async ({ path }: { path: { user_id: string } }) => ({
-      data: { user: { name: `User ${path.user_id}` } },
+      code: 0, data: { user: { open_id: path.user_id, name: `User ${path.user_id}` } },
     }))
     for (let i = 0; i < 2005; i += 1) {
       await internals.lookupUserDetail(`ou_user_${i}`)

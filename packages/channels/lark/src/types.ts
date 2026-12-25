@@ -1160,6 +1160,16 @@ export interface LarkMention {
 export interface InboundLarkMessage {
   /** Internal continuation of a question that was never associated with the current topic. */
   readonly skipTopicTracking?: boolean
+  /** Internal only. Verified self-answer for member tools, never a new sender or peer origin. */
+  readonly questionMember?: {
+    readonly openId: string
+    /** Set once when confirmed. The sandbox's temporary open-id key is never a union ID. */
+    unionId?: string
+    conflicted?: true
+    readonly delegated?: boolean
+  }
+  /** Initiator verified in the sending LocalBus turn, before any thread history fallback. */
+  readonly localBusHumanUnionId?: string
   /** Only for ordinary follow-up questions on an internal reply, never an actor or approval grant. */
   readonly questionRequester?: {
     readonly sessionId: string

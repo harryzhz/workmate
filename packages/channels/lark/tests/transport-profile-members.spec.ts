@@ -1,3 +1,5 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -17,6 +19,10 @@ function createBot() {
     larkAppSecret: 'sec_alpha_001',
     defaultWorkingDir: '~',
   })
+}
+
+function contactRequest() {
+  return { signal: new AbortController().signal, deadlineMs: Date.now() + 10_000 }
 }
 
 describe('LarkBotTransport profile description sync & member/bot avatar resolution', () => {
@@ -142,6 +148,124 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
     expect(transport.getCardCallbackStatus()?.status).toBe('ready')
   })
 
+  it.each([
+    { code: 41050, data: { user: { open_id: 'ou_peer', union_id: 'on_other' } } },
+    { data: { user: { open_id: 'ou_peer' } } },
+    { code: 0, data: {} },
+    { code: 0, data: { user: { union_id: 'on_other' } } },
+    { code: 0, data: { user: { open_id: 'ou_other', union_id: 'on_other' } } },
+    { code: 0, data: { user: { open_id: 'ou_peer', union_id: ' ' } } },
+    { code: 0, data: { user: { open_id: 'ou_peer', union_id: 'open:ou_other' } } },
+  ])('keeps invalid contact results out of the cache and backs off until retry %#', async response => {
+    const bot = createBot()
+    const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    const get = vi.spyOn(client.contact.user, 'get').mockResolvedValueOnce(response)
+      .mockResolvedValue({ code: 0, data: { user: { open_id: 'ou_peer', union_id: 'on_peer' } } })
+    const verify = () => transport.verifyUserIdentity('ou_peer', bot.larkAppId, contactRequest())
+    vi.useFakeTimers()
+    try {
+      expect(await transport.resolveUserSummary('ou_peer', 'Peer')).toEqual({ openId: 'ou_peer', name: 'Peer' })
+      expect(transport.getCachedUserProfile('ou_peer')).toBeUndefined()
+      await expect(verify()).rejects.toThrow('退避')
+      expect(get).toHaveBeenCalledOnce()
+      vi.advanceTimersByTime(5 * 60_000)
+      expect(await verify()).toEqual({ openId: 'ou_peer', unionId: 'on_peer' })
+      expect(get).toHaveBeenCalledTimes(2)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['contact', 'credential'])('aborts the SDK %s connection without cancelling another lookup', async phase => {
+    const bot = createBot()
+    const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    const received = Promise.withResolvers<string>()
+    const closed = Promise.withResolvers<void>()
+    let calls = 0
+    const server = createServer((req, res) => {
+      req.resume()
+      if (++calls === 1) {
+        res.once('close', () => closed.resolve())
+        received.resolve(req.url!)
+        return
+      }
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ code: 0, data: { user: { open_id: 'ou_peer' } } }))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing test listener')
+    // The SDK interprets a port in the contact URL as a path placeholder.
+    client.domain = 'http://127.0.0.1'
+    const base = `http://127.0.0.1:${address.port}`
+    client.tokenManager.domain = base
+    const sendHttp = client.httpInstance.request
+    client.httpInstance.request = options =>
+      sendHttp({ ...options, url: base + new URL(options.url!).pathname })
+    client.disableTokenCache = phase === 'contact'
+    const network = phase === 'contact'
+      ? vi.spyOn(lark.defaultHttpInstance, 'request')
+      : vi.spyOn(lark.defaultHttpInstance, 'post')
+    const controller = new AbortController()
+    const send = (signal: AbortSignal) =>
+      transport.verifyUserIdentity('ou_peer', bot.larkAppId, { signal, deadlineMs: Date.now() + 10_000 })
+    try {
+      const pending = send(controller.signal)
+      expect(await Promise.race([received.promise, pending])).toBe(phase === 'contact'
+        ? '/open-apis/contact/v3/users/ou_peer?user_id_type=open_id'
+        : '/open-apis/auth/v3/tenant_access_token/internal')
+      const options = network.mock.calls[0]!.at(-1) as { signal: AbortSignal; timeout: number }
+      expect(options.signal).toBe(controller.signal)
+      expect(options.timeout).toBeGreaterThan(0)
+      expect(options.timeout).toBeLessThanOrEqual(10_000)
+      client.disableTokenCache = true
+      const concurrent = send(new AbortController().signal)
+      controller.abort()
+      await expect(pending).rejects.toThrow()
+      await closed.promise
+      expect(await concurrent).toEqual({ openId: 'ou_peer' })
+      expect(await send(new AbortController().signal)).toEqual({ openId: 'ou_peer' })
+      expect(calls).toBe(3)
+    } finally {
+      controller.abort()
+      network.mockRestore()
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('does not let an outstanding request clear backoff after a concurrent failure', async () => {
+    const bot = createBot()
+    const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    const earlier = Promise.withResolvers<Awaited<ReturnType<typeof client.contact.user.get>>>()
+    const get = vi.spyOn(client.contact.user, 'get').mockReturnValueOnce(earlier.promise)
+      .mockRejectedValue(new Error('offline'))
+    const verify = () => transport.verifyUserIdentity('ou_peer', bot.larkAppId, contactRequest())
+    const pending = verify()
+    await expect(verify()).rejects.toThrow('offline')
+    earlier.resolve({ code: 0, data: { user: { open_id: 'ou_peer' } } })
+    await expect(pending).rejects.toThrow('退避')
+    await expect(verify()).rejects.toThrow('退避')
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('never attests an identity from a display cache or another app', async () => {
+    const bot = createBot()
+    const transport = new LarkBotTransport(bot, { onMessage: () => {} })
+    const client = (transport as unknown as { client: lark.Client }).client
+    const get = vi.spyOn(client.contact.user, 'get')
+      .mockResolvedValueOnce({ code: 0, data: { user: { open_id: 'ou_peer', union_id: 'on_peer' } } })
+      .mockRejectedValue(new Error('offline'))
+    expect((await transport.resolveUserSummary('ou_peer'))?.unionId).toBe('on_peer')
+    await expect(transport.verifyUserIdentity('ou_peer', 'cli_other', contactRequest())).rejects.toThrow('应用')
+    expect(get).toHaveBeenCalledOnce()
+    await expect(transport.verifyUserIdentity('ou_peer', bot.larkAppId, contactRequest())).rejects.toThrow('offline')
+    await expect(transport.verifyUserIdentity('ou_peer', bot.larkAppId, contactRequest())).rejects.toThrow('退避')
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
   it('classifies is_agent=true as bot, enriches 41050 human avatars via directory lookup, and resolves peer bot avatars', async () => {
     const transport = new LarkBotTransport(createBot(), { onMessage: () => {} })
     const internalClient = (
@@ -211,8 +335,10 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
     internalClient.contact.user.get = vi.fn(async ({ path }: { path: { user_id: string } }) => {
       if (path.user_id === 'ou_owner') {
         return {
+          code: 0,
           data: {
             user: {
+              open_id: 'ou_owner',
               name: 'Owner',
               avatar: { avatar_72: 'https://cdn.example.com/owner.png' },
             },
@@ -270,6 +396,11 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
         avatarUrl: 'https://cdn.example.com/peer-bot.png',
       },
     ])
+    expect(await transport.resolveUserSummary('ou_colleague')).toEqual({
+      openId: 'ou_colleague', name: 'Colleague', avatarUrl: 'https://cdn.example.com/colleague.png',
+    })
+    await expect(transport.verifyUserIdentity('ou_colleague', createBot().larkAppId, contactRequest())).rejects.toThrow('退避')
+    expect(internalClient.contact.user.get).toHaveBeenCalledTimes(2)
   })
 
   it('refuses blank/invisible-only sendReply payloads, ACKs inbound events without blocking on onMessage, and prevents WSClient leaks on concurrent start/stop', async () => {
