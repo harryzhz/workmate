@@ -648,7 +648,7 @@ export function normalizeAcpPermissionRequest(params: unknown): AcpPermissionReq
     options.push({
       optionId,
       name: asString(opt.name) ?? optionId,
-      kind: asString(opt.kind) ?? 'allow_once',
+      kind: asString(opt.kind),
     })
   }
 

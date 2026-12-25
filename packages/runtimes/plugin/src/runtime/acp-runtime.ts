@@ -1,19 +1,13 @@
+import { bridgeAcpPermission } from './acp-permission.js'
 import { createQuestionWait, QUESTION_PENDING_NOTICE } from './question-wait.js'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { brandString } from '@deepseek-ai/dsh-brand'
-import type { TokenUsage, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
+import type { TokenUsage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import {
   AcpRuntimeClient,
-  pickAllowAlwaysOptionId,
-  pickAllowOnceOptionId,
-  pickDefaultAllowOptionId,
   type AcpElicitationOutcome,
   type AcpElicitationRequest,
-  type AcpPermissionOutcome,
-  type AcpPermissionRequest,
   type AcpPromptBlock,
   type AcpRuntimeOptions,
   type AcpSessionHandle,
@@ -29,7 +23,6 @@ import type {
   ExternalTurnEvent,
   ExternalTurnRequest,
   ExternalTurnRunResult,
-  WorkmateApprovalScopeService,
 } from '../types.js'
 import {
   claimAcpPoolFromHotReload,
@@ -110,45 +103,6 @@ async function extractAcpPromptBlocks(
   return blocks.length > 0 ? blocks : [{ type: 'text', text: '' }]
 }
 
-async function bridgeAcpPermission(
-  ctx: Context,
-  agent: ExternalAgent,
-  request: AcpPermissionRequest,
-  signal: AbortSignal,
-): Promise<AcpPermissionOutcome> {
-  const approval = ctx.get('approval') as ApprovalService | undefined
-  if (!approval) {
-    const defaultAllow = pickDefaultAllowOptionId(request.options)
-    return defaultAllow ? { outcome: 'selected', optionId: defaultAllow } : { outcome: 'cancelled' }
-  }
-  const outcome = await approval.request({
-    agent,
-    toolName: request.toolName,
-    ...(request.callId ? { callId: brandString<ToolCallId>(request.callId) } : {}),
-    reason: request.reason,
-    signal,
-  })
-  if (outcome === 'allowed-once') {
-    const scopeSvc = ctx.get('workmateApprovalScope') as WorkmateApprovalScopeService | undefined
-    const grantScope = scopeSvc?.consumeGrantScope(
-      String(agent.session.id),
-      request.toolName,
-      request.callId,
-    )
-    const optionId =
-      grantScope === 'session'
-        ? pickAllowAlwaysOptionId(request.options)
-        : pickAllowOnceOptionId(request.options)
-    if (optionId) {
-      return { outcome: 'selected', optionId }
-    }
-  }
-  const rejectOpt = request.options.find(
-    (o) => o.kind === 'reject_once' || o.kind === 'reject_always' || o.optionId.includes('reject'),
-  )
-  return rejectOpt ? { outcome: 'selected', optionId: rejectOpt.optionId } : { outcome: 'cancelled' }
-}
-
 async function bridgeAcpElicitation(
   ctx: Context,
   agent: ExternalAgent,
@@ -215,7 +169,7 @@ export interface TurnUsageReconcileContext {
 export async function executeAcpHandleTurn(
   ctx: Context,
   agent: ExternalAgent,
-  handle: Pick<AcpSessionHandle, 'setModel' | 'setThoughtLevel' | 'runTurn'>,
+  handle: Pick<AcpSessionHandle, 'setModel' | 'setThoughtLevel' | 'runTurn'> & { readonly sessionId?: string },
   request: ExternalTurnRequest,
   onEvent: (event: ExternalTurnEvent) => void,
   signal: AbortSignal,
@@ -262,7 +216,7 @@ export async function executeAcpHandleTurn(
           }
           onEvent(event)
         },
-        onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig),
+        onPermission: (req, sig) => bridgeAcpPermission(ctx, agent, req, sig, handle.sessionId),
         onElicitation: (req, sig) =>
           wait.request<AcpElicitationOutcome>(() => bridgeAcpElicitation(ctx, agent, req, sig), { action: 'cancel' }),
       },

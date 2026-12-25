@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  normalizeAcpPermissionRequest,
   pickAllowAlwaysOptionId,
   pickAllowOnceOptionId,
   pickDefaultAllowOptionId,
@@ -12,6 +13,12 @@ describe('ACP permission option selectors', () => {
     { optionId: 'opt_allow_once', name: 'Allow once', kind: 'allow_once' },
     { optionId: 'opt_allow_always', name: 'Allow always', kind: 'allow_always' },
   ]
+
+  it('leaves an absent wire kind unknown even when the id looks like a grant', () => {
+    const request = normalizeAcpPermissionRequest({ options: [{ optionId: 'allow_once' }] })
+    expect(request.options).toHaveLength(1)
+    expect(request.options[0]?.kind).toBeUndefined()
+  })
 
   it('distinguishes allow_once vs allow_always option IDs', () => {
     expect(pickAllowOnceOptionId(fullOptions)).toBe('opt_allow_once')

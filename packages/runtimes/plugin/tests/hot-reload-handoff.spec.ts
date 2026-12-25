@@ -465,7 +465,7 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
     await registry.dispose()
   })
 
-  it('gracefully retires a legacy pre-steer AcpRuntimePool across hot-reload without interrupting active turns, then recycles the adopted agent so subsequent sessions spawn the new pool', async () => {
+  it.each([undefined, 10])('finishes the active turn before recycling an agent with legacy ACP protocol %s', async (version) => {
     const host = createRealCordisHost()
     const scopeKey = '/tmp/workmate-legacy-pool-upgrade-test'
     const agySpec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
@@ -511,6 +511,7 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
           },
           openSession: async (opts) => {
             const h = await base.client.openSession(opts)
+            if (version !== undefined) return h
             // Simulate a <= v0.1.44 AcpSessionHandle that has no `steerTurn` method.
             return {
               sessionId: h.sessionId,
@@ -530,8 +531,8 @@ describe('ExternalRuntime cross-hot-reload handoff & double-turn-end resilience'
         }
       },
     })
-    // Simulate a <= v0.1.44 pool instance that predates `protocolVersion`.
-    delete (legacyPool as { protocolVersion?: number }).protocolVersion
+    if (version === undefined) delete (legacyPool as { protocolVersion?: number }).protocolVersion
+    else Object.assign(legacyPool, { protocolVersion: version })
 
     const registryV1 = new ExternalRuntimeRegistry()
     registryV1.register(createAcpRuntime(agySpec, { pool: legacyPool }))

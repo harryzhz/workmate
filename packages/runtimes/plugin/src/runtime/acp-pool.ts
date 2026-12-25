@@ -76,10 +76,11 @@ const LICENSE_DENIAL_PREFIX =
  * systemPrompt negotiation, per-turn idle timeout overrides, `available_commands_update`
  * caching, and `model_usage` subagent token aggregation; v10 advertises ACP
  * `clientCapabilities.elicitation.form` and bridges `elicitation/create` interactive
- * form questions into WorkMate `userQuestions`)
+ * form questions into WorkMate `userQuestions`; v11 retires drivers holding the old
+ * permission bridge and clients that synthesized missing option kinds)
  * so older pools drain gracefully instead of pinning stale code or stale PATH.
  */
-export const ACP_POOL_PROTOCOL_VERSION = 10
+export const ACP_POOL_PROTOCOL_VERSION = 11
 
 /**
  * Detect fatal Antigravity ACP executor and license errors that upstream emits as plain
