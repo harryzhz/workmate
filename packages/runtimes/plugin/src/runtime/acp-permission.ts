@@ -82,23 +82,51 @@ function isAgyTaskRequest(request: AcpPermissionRequest, externalId: string | un
   return tool.args === undefined || tool.rawInput === undefined || isDeepStrictEqual(tool.args, tool.rawInput)
 }
 
-function explicitAllowOnce(request: AcpPermissionRequest): string | undefined {
+const PERMISSION_KINDS = new Set(['allow_once', 'allow_always', 'reject_once', 'reject_always'])
+
+interface PermissionChoices {
+  readonly once?: string
+  readonly always?: string
+  readonly reject?: string
+  readonly autoOnce?: string
+}
+
+function readPermissionChoices(request: AcpPermissionRequest): PermissionChoices | undefined {
   const raw = asRecord(request.rawParams)?.options
   if (!Array.isArray(raw) || raw.length !== request.options.length) return undefined
-  let once: string | undefined
-  // Hot-reloaded ACP clients can still supply a synthetic kind for incomplete options.
-  for (const option of raw) {
+
+  const ids = new Set<string>()
+  const byKind = new Map<string, string>()
+  let valid = true
+  let simpleOptions = true
+  for (const [index, option] of raw.entries()) {
     const entry = asRecord(option)
-    if (!entry || !onlyKeys(entry, ['kind', 'optionId', 'name'])) return undefined
-    if (!nonBlank(entry.kind) || !nonBlank(entry.optionId) || !nonBlank(entry.name)) return undefined
+    if (!entry || !nonBlank(entry.optionId)) return undefined
     const { kind, optionId } = entry
-    if (!['allow_once', 'allow_always', 'reject_once', 'reject_always'].includes(kind)) return undefined
-    if (kind !== 'allow_once') continue
-    // Only the wire ids for a one-shot AGY grant are understood here.
-    if (once || (optionId !== 'allow' && optionId !== 'allow_once')) return undefined
-    once = optionId
+    const normalized = request.options[index]
+    // An ambiguous id can turn even a rejection into a grant on the wire.
+    if (optionId !== optionId.trim() || ids.has(optionId) || normalized?.optionId !== optionId) return undefined
+    ids.add(optionId)
+
+    // A borrowed v10 client may have invented allow_once. Only the original kind can grant access.
+    if (
+      typeof kind !== 'string' || !PERMISSION_KINDS.has(kind) || kind !== normalized.kind ||
+      (PERMISSION_KINDS.has(optionId) && optionId !== kind)
+    ) {
+      valid = false
+      continue
+    }
+    if (byKind.has(kind)) return undefined
+    byKind.set(kind, optionId)
+    if (!onlyKeys(entry, ['kind', 'optionId', 'name']) || !nonBlank(entry.name)) simpleOptions = false
   }
-  return once
+
+  const reject = byKind.get('reject_once') ?? byKind.get('reject_always')
+  if (reject && /^(?:allow(?:_once|_always)?|approve|yes)$/i.test(reject)) return undefined
+  if (!valid) return { reject }
+  const once = byKind.get('allow_once')
+  const autoOnce = simpleOptions && (once === 'allow' || once === 'allow_once') ? once : undefined
+  return { once, always: byKind.get('allow_always'), reject, autoOnce }
 }
 
 export async function bridgeAcpPermission(
@@ -114,19 +142,19 @@ export async function bridgeAcpPermission(
     return { outcome: 'cancelled' }
   }
 
-  // A duplicate id can turn even a rejection into a grant on the wire.
-  const ids = new Set<string>()
-  for (const { optionId } of request.options) {
-    if (!optionId || optionId !== optionId.trim() || ids.has(optionId)) return { outcome: 'cancelled' }
-    ids.add(optionId)
-  }
+  const choices = readPermissionChoices(request)
+  if (!choices) return { outcome: 'cancelled' }
+  const refusal: AcpPermissionOutcome = choices.reject
+    ? { outcome: 'selected', optionId: choices.reject }
+    : { outcome: 'cancelled' }
+  if (!choices.once && !choices.always) return refusal
 
   const runtime = agent.runtime
-  if ((runtime?.parentRuntimeId ?? runtime?.id) === 'agy' && isAgyTaskRequest(request, externalId)) {
-    const optionId = explicitAllowOnce(request)
-    if (optionId && hasFullAccess(ctx, agent.session, approval) && !signal.aborted) {
-      return { outcome: 'selected', optionId }
-    }
+  if (
+    choices.autoOnce && (runtime?.parentRuntimeId ?? runtime?.id) === 'agy' &&
+    isAgyTaskRequest(request, externalId) && hasFullAccess(ctx, agent.session, approval) && !signal.aborted
+  ) {
+    return { outcome: 'selected', optionId: choices.autoOnce }
   }
   if (signal.aborted) return { outcome: 'cancelled' }
   const outcome = await approval.request({
@@ -141,11 +169,8 @@ export async function bridgeAcpPermission(
     const scope = ctx.get('workmateApprovalScope')?.consumeGrantScope(
       String(agent.session.id), request.toolName, request.callId,
     )
-    const always = scope === 'session' && request.options.find((o) => o.kind === 'allow_always')
-    const grant = always || request.options.find((o) => o.kind === 'allow_once')
-    if (grant) return { outcome: 'selected', optionId: grant.optionId }
+    const optionId = scope === 'session' ? choices.always ?? choices.once : choices.once
+    if (optionId) return { outcome: 'selected', optionId }
   }
-  const reject = request.options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always')
-  if (!reject || /^(?:allow(?:_once|_always)?|approve|yes)$/i.test(reject.optionId)) return { outcome: 'cancelled' }
-  return { outcome: 'selected', optionId: reject.optionId }
+  return refusal
 }

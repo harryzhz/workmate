@@ -28,7 +28,16 @@ const steps = tool('update_steps', { steps: [{ title: 'Check changes', status: '
 const timer = tool('schedule', { Prompt: 'Resume', DurationSeconds: 1 })
 const request = { sessionId, toolCall: list, options }
 
-function fixture() {
+// A v10 handle can still serve requests while its pool is draining.
+function normalizeLegacyRequest(raw: unknown) {
+  const request = normalizeAcpPermissionRequest(raw)
+  return {
+    ...request,
+    options: request.options.map((option) => ({ ...option, kind: option.kind ?? 'allow_once' })),
+  }
+}
+
+function fixture(normalize = normalizeAcpPermissionRequest) {
   const session = { id: 'host-test' }
   const agent = { session, runtime: { id: 'agy' } } as unknown as ExternalAgent
   const presets = PermissionPresetService.Config({}).presets
@@ -50,7 +59,7 @@ function fixture() {
       sessionId, setModel: vi.fn(), setThoughtLevel: vi.fn(),
       runTurn: async (_prompt: unknown, handlers?: AcpTurnHandlers) => {
         await check((raw, signal = new AbortController().signal) =>
-          handlers!.onPermission!(normalizeAcpPermissionRequest(raw), signal))
+          handlers!.onPermission!(normalize(raw), signal))
         return { text: 'done', stopReason: 'end_turn' }
       },
     }
@@ -87,6 +96,57 @@ describe('ACP session/request_permission through an external turn', () => {
       expect(await send(request)).toEqual(allowed)
       expect(f.ask).toHaveBeenCalledTimes(3)
     })
+  })
+
+  it.each([
+    { client: 'borrowed v10', normalize: normalizeLegacyRequest },
+    { client: 'current', normalize: normalizeAcpPermissionRequest },
+  ])(
+    'checks the original wire choices for ordinary approvals via the $client client',
+    async ({ normalize }) => {
+      const f = fixture(normalize)
+      f.current.mockReturnValue('workspace-write')
+      f.overrideOf.mockReturnValue('ask')
+      f.ask.mockResolvedValue('allowed-once')
+      const opaque = { name: 'Allow', optionId: 'opaque-option' }
+      const single = { ...opaque, kind: 'allow_once' }
+      const persistent = { ...always, optionId: 'opaque-session' }
+      await f.turn(async (send) => {
+        const choose = (options: unknown[]) => send({ ...request, options })
+        f.consume.mockReturnValue('once')
+        expect(await choose([opaque, reject])).toEqual(denied)
+        expect(await choose([{ ...opaque, optionId: 'allow_once' }, reject])).toEqual(denied)
+        expect(await choose([{ ...single, optionId: 'allow_always' }, reject])).toEqual(denied)
+        expect(await choose([persistent, reject])).toEqual(denied)
+        expect(await choose([persistent, single, reject])).toEqual({ outcome: 'selected', optionId: single.optionId })
+        expect(await choose([single, { ...reject, optionId: single.optionId }])).toEqual(cancelled)
+        f.consume.mockReturnValue('session')
+        expect(await choose([opaque, reject])).toEqual(denied)
+        expect(await choose([single, persistent, reject])).toEqual({ outcome: 'selected', optionId: persistent.optionId })
+        expect(await choose([single, reject])).toEqual({ outcome: 'selected', optionId: single.optionId })
+        f.ask.mockResolvedValue('rejected')
+        expect(await choose([single, persistent, reject])).toEqual(denied)
+      })
+    },
+  )
+
+  it('never selects a grant if the client changed a wire id or its scope', async () => {
+    for (const change of [{ kind: 'allow_once' }, { optionId: 'another-id' }]) {
+      const f = fixture((raw) => {
+        const request = normalizeAcpPermissionRequest(raw)
+        return {
+          ...request,
+          options: request.options.map((option) => option.kind === 'allow_always' ? { ...option, ...change } : option),
+        }
+      })
+      f.current.mockReturnValue('workspace-write')
+      f.overrideOf.mockReturnValue('ask')
+      f.ask.mockResolvedValue('allowed-once')
+      f.consume.mockReturnValue(change.kind ? 'once' : 'session')
+      await f.turn(async (send) => {
+        expect([denied, cancelled]).toContainEqual(await send({ ...request, options: [always, reject] }))
+      })
+    }
   })
 
   it('binds the nested subject to an AGY profile and accepts a single explicit input', async () => {
