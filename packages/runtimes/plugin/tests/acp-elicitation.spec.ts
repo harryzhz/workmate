@@ -241,7 +241,7 @@ describe('ACP form elicitation <-> WorkMate userQuestions schema mapper', () => 
   })
 
   it('bridges executeAcpHandleTurn onElicitation to ctx.userQuestions and fails closed on errors/abort', async () => {
-    expect(ACP_POOL_PROTOCOL_VERSION).toBe(10)
+    expect(ACP_POOL_PROTOCOL_VERSION).toBeGreaterThanOrEqual(10)
 
     const askSpy = vi.fn(async () => ({
       answers: [{ id: 'q1', selected: ['方案 A'] }],

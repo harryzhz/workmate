@@ -198,7 +198,8 @@ export type AcpTurnEvent =
 export interface AcpPermissionOption {
   readonly optionId: string
   readonly name: string
-  readonly kind: string
+  /** Absent on malformed input. Never invent a grant from the option id or display name. */
+  readonly kind?: string
 }
 
 export interface AcpPermissionRequest {
