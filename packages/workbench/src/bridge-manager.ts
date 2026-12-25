@@ -477,41 +477,29 @@ export class LarkBridgeManager {
         const bot = this.store.getBot(botId)
         return bot ? { botName: bot.name, adminUsers: bot.adminUsers } : undefined
       },
-      resolveUserUnionId: async (botId, openId) => {
+      resolveUserUnionId: async (botId, openId, expectedAppId) => {
         const bot = this.store.getBot(botId)
         if (!bot) return undefined
-        const transport = this.connections.getTransport(bot.id) ?? this.connections.transportFor(bot)
+        const active = this.connections.transports.get(botId)
+        if (expectedAppId && (bot.larkAppId !== expectedAppId || (active && active.config.larkAppId !== expectedAppId))) {
+          throw new Error('提问所属应用已切换，无法核对成员身份')
+        }
+        const transport = active?.transport ?? this.connections.transportFor(bot)
         const cached = transport.getCachedUserProfile?.(openId)
-        if (cached?.unionId?.trim()) {
+        const profile = cached?.unionId?.trim() ? cached : await transport.resolveUserSummary?.(openId)
+        const unionId = profile?.unionId?.trim()
+        if (!profile || !unionId) return undefined
+        if (expectedAppId && profile.openId !== openId) throw new Error('提问成员与查询结果不一致')
+        // A question lookup must not overwrite a conflicting profile learned while awaiting the directory.
+        if (!expectedAppId) {
           this.store.upsertSenderProfile?.({
-            botId: bot.id,
-            openId,
-            unionId: cached.unionId.trim(),
-            ...(cached.name?.trim() ? { name: cached.name.trim() } : {}),
-            ...(cached.avatarUrl ? { avatarUrl: cached.avatarUrl } : {}),
+            botId, openId, unionId,
+            ...(profile.name?.trim() ? { name: profile.name.trim() } : {}),
+            ...(profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
             senderType: 'user',
           })
-          return {
-            unionId: cached.unionId.trim(),
-            ...(cached.name?.trim() ? { displayName: cached.name.trim() } : {}),
-          }
         }
-        const summary = await transport.resolveUserSummary?.(openId).catch(() => undefined)
-        if (summary?.unionId?.trim()) {
-          this.store.upsertSenderProfile?.({
-            botId: bot.id,
-            openId,
-            unionId: summary.unionId.trim(),
-            ...(summary.name?.trim() ? { name: summary.name.trim() } : {}),
-            ...(summary.avatarUrl ? { avatarUrl: summary.avatarUrl } : {}),
-            senderType: 'user',
-          })
-          return {
-            unionId: summary.unionId.trim(),
-            ...(summary.name?.trim() ? { displayName: summary.name.trim() } : {}),
-          }
-        }
-        return undefined
+        return { unionId, ...(profile.name?.trim() ? { displayName: profile.name.trim() } : {}) }
       },
       resolveLarkAppCredentials: (botId) => {
         const bot =

@@ -423,8 +423,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       sourceExecCtx.larkAppId === sourceBot.larkAppId && sourceExecCtx.chatId === msg.chatId &&
       sourceExecCtx === inbound.getExecutingTurnContext(input.sessionId)
       ? interactiveQuestionMember(this.host.store, sourceExecCtx) : undefined
-    const verifiedHandoff = initiator && originHuman?.openId && originHuman.unionId === initiator.unionId &&
-      !initiator.unionId.startsWith('open:')
+    const verifiedHandoff = initiator?.unionId && originHuman?.openId && originHuman.unionId === initiator.unionId
 
     // Synchronously persist `peer_collab_events` BEFORE dispatching async `inbound.handleInbound`
     // so target bot's `acquireAgent` backfill by `(chat_id, to_bot_id, trigger_message_id)` is race-free.

@@ -18,7 +18,7 @@ import {
   buildExecutingTurnContext, extractOriginHumanFromExecutingContext, taintExecutingTurnContextForSteer,
   type ExecutingTurnContext,
 } from '../src/inbound/turn-execution-envelope.js'
-import { MemberIdentityService } from '../src/identity/identity-service.js'
+import { MemberIdentityService, type MemberIdentityServiceHost } from '../src/identity/identity-service.js'
 import { resolveCreatorIdentityFromTurn } from '../src/reminders/origin-resolver.js'
 import { evaluateAdminCliAccess } from '../src/routes/admin-cli-guard.js'
 import { prepareQuestionRetry } from '../src/question-admission.js'
@@ -591,7 +591,7 @@ function memberQuestion(overrides: Partial<ExecutingTurnContext> = {}) {
     replyMode: 'reply', replyInThread: true, senderType: 'user', batchAllHuman: true,
     senderOpenId: 'ou_peer', senderUnionId: 'on_peer', ...overrides,
   }
-  const getExecutingTurnContext = () => turn
+  const getExecutingTurnContext = vi.fn(() => turn)
   Object.assign(host, { getExecutingTurnContext })
   host.resumeQuestion.mockImplementation(() => true)
   const wait = async () => {
@@ -613,25 +613,166 @@ function memberQuestion(overrides: Partial<ExecutingTurnContext> = {}) {
   return { ...fixture, wait, resume, getExecutingTurnContext }
 }
 
-it('restores a queued self-answer, rechecks member grants and keeps admin, approval and delegation separate', async () => {
-  const { host, binding, input, service, wait, resume, getExecutingTurnContext } = memberQuestion()
-  const { store } = host
-  const { sessionId } = input
-  store.upsertBot({ ...store.getBot(binding.botId)!, adminUsers: ['ou_peer'], adminCliControlEnabled: true })
+function questionSandbox(
+  fixture: ReturnType<typeof memberQuestion>,
+  lookup?: MemberIdentityServiceHost['resolveUserUnionId'],
+) {
+  const { host: { store }, input: { sessionId }, getExecutingTurnContext } = fixture
   const dataDir = dirname(store.db.dbPath)
   const identity = new MemberIdentityService({
     db: store.db, dataDir, endpointFile: join(dataDir, 'test-endpoint.json'), baseEnv: {},
     resolveCliSessionIdentity: () => ({ provided: true, unresolved: false, canonicalSessionId: sessionId }),
     getExecutingTurnContext, resolveQuestionMember: (sid, turn) => resolveQuestionMember(store, sid, turn),
+    resolveUserUnionId: lookup,
   })
-  const manager = { store, inbound: { getExecutingTurnContext } } as unknown as LarkBridgeManager
   const toolName = 'color-cli'
-  const execute = () => identity.resolveForExecution({ sessionId, toolName })
+  identity.updateConfig({ enabled: true })
+  identity.upsertTool({ name: toolName, mode: 'isolated-home', requireAuth: true, enabled: true })
+  const authorize = (unionId: string) => {
+    identity.ensureMember({ unionId })
+    identity.markGrantAuthorized({ unionIdOrSlug: unionId, toolName })
+  }
+  return {
+    identity, toolName, authorize,
+    execute: () => identity.resolveForExecution({ sessionId, toolName }),
+    inspect: () => identity.inspectSessionIdentity({ sessionId }),
+    dispose: () => { identity.dispose(); fixture.service.dispose() },
+  }
+}
+
+it.each([
+  'known', 'live-control', 'callback', 'profile', 'queued', 'after-reply',
+  'live', 'live-denied', 'conflict', 'other-app',
+] as const)('checks the actual member and current grant when identity arrives via %s', async scenario => {
+  const fixture = memberQuestion({ senderUnionId: scenario === 'known' ? 'on_peer' : undefined })
+  const { binding, host, service, wait, resume } = fixture
+  const learn = (botId = binding.botId, unionId = 'on_peer') =>
+    host.store.upsertSenderProfile({ botId, openId: 'ou_peer', unionId, senderType: 'user' })
+  const live = vi.fn(async () => {
+    if (scenario === 'live-control') learn()
+    return scenario.startsWith('live') ? { unionId: 'on_peer' } : undefined
+  })
+  const sandbox = questionSandbox(fixture, live)
   try {
-    identity.updateConfig({ enabled: true })
-    identity.upsertTool({ name: toolName, mode: 'isolated-home', requireAuth: true, enabled: true })
-    identity.ensureMember({ unionId: 'on_peer' })
-    identity.markGrantAuthorized({ unionIdOrSlug: 'on_peer', toolName })
+    // Never grant both keys. In the denied case only the obsolete key has access.
+    sandbox.authorize(scenario === 'live-denied' ? 'open:ou_peer' : 'on_peer')
+    if (scenario === 'live-control') {
+      expect(await sandbox.execute()).toMatchObject({ allowed: true, source: 'human_turn', member: { unionId: 'on_peer' } })
+    }
+    const action = await wait()
+    if (scenario === 'profile' || scenario === 'conflict') learn()
+    if (scenario === 'other-app') learn('bot_other')
+    const operatorUnionId = scenario === 'callback' ? 'on_peer' : scenario === 'conflict' ? 'on_other' : undefined
+    const click = { ...action, operatorUnionId }
+    await Promise.all([service.handleCardAction(click), service.handleCardAction(click)])
+    if (scenario === 'queued') learn()
+    resume()
+    if (scenario === 'after-reply') learn()
+    expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    expect(service.listRecent()).toMatchObject([{ status: 'answered' }])
+    if (scenario === 'conflict') {
+      sandbox.identity.updateConfig({ allowNonHumanServiceIdentity: true, serviceIdentityUnionId: 'on_peer' })
+      expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
+      expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+      return
+    }
+    const unionId = scenario === 'other-app' ? 'open:ou_peer' : 'on_peer'
+    const expected = { source: 'question_reply', member: { unionId } }
+    if (scenario === 'live') {
+      expect(await sandbox.inspect()).toMatchObject({ resolved: true, unionId })
+    }
+    const allowed = scenario !== 'live-denied' && scenario !== 'other-app'
+    expect(await sandbox.execute()).toMatchObject({ ...expected, allowed, ...(!allowed ? { code: 'auth_required' } : {}) })
+    expect(await sandbox.inspect()).toMatchObject({ resolved: true, source: 'question_reply', unionId })
+    if (scenario === 'live' || scenario === 'live-denied') {
+      expect(live).toHaveBeenCalledExactlyOnceWith(binding.botId, 'ou_peer', binding.larkAppId)
+    }
+    if (scenario === 'other-app') return
+    learn(binding.botId, 'on_other')
+    expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+    expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
+  } finally { sandbox.dispose() }
+})
+
+it.each(['replacement', 'rebind', 'cancel', 'conflict', 'revoked'] as const)(
+  'revalidates a late answer after an in-flight directory lookup (%s)', async change => {
+    const controller = new AbortController()
+    const fixture = memberQuestion({ senderUnionId: undefined })
+    const { service, host, binding, wait, resume } = fixture
+    const lookup = Promise.withResolvers<{ unionId: string }>()
+    const started = Promise.withResolvers<void>()
+    const sandbox = questionSandbox(fixture, () => { started.resolve(); return lookup.promise })
+    try {
+      sandbox.authorize('on_peer')
+      sandbox.identity.updateConfig({ allowNonHumanServiceIdentity: true, serviceIdentityUnionId: 'on_peer' })
+      const action = await wait()
+      await service.handleCardAction(action)
+      const turn = resume()
+      const current = { ...turn, cancelSignal: controller.signal }
+      fixture.getExecutingTurnContext.mockReturnValue(current)
+      const pending = sandbox.execute()
+      await started.promise
+      if (change === 'replacement') fixture.getExecutingTurnContext.mockReturnValue({ ...current, executionId: 'new' })
+      if (change === 'rebind') host.store.upsertBinding({ ...binding, sessionId: 'replacement' })
+      if (change === 'cancel') controller.abort()
+      if (change === 'conflict') {
+        host.store.upsertSenderProfile({ botId: binding.botId, openId: 'ou_peer', unionId: 'on_other', senderType: 'user' })
+      }
+      if (change === 'revoked') sandbox.identity.resetMember('on_peer', sandbox.toolName)
+      lookup.resolve({ unionId: 'on_peer' })
+      expect(await pending).toMatchObject({ allowed: false, code: change === 'revoked' ? 'auth_required' : 'non_human_turn_denied' })
+      if (change === 'conflict' || change === 'rebind' || change === 'cancel') {
+        expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+      }
+      expect(host.resumeQuestion).toHaveBeenCalledOnce()
+    } finally { sandbox.dispose() }
+  },
+)
+
+it('does not reuse a temporary grant if a scoped lookup fails or returns a synthetic key', async () => {
+  const fixture = memberQuestion({ senderUnionId: undefined })
+  const live = vi.fn().mockRejectedValueOnce(new Error('directory unavailable')).mockResolvedValue({ unionId: 'open:ou_other' })
+  const sandbox = questionSandbox(fixture, live)
+  try {
+    sandbox.authorize('open:ou_peer')
+    await fixture.service.handleCardAction(await fixture.wait())
+    fixture.resume()
+    expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'missing_sender_identity' })
+    expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+    expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
+  } finally { sandbox.dispose() }
+})
+
+it('keeps the first same-app mapping across a queued restart instead of adopting a replacement', async () => {
+  const fixture = memberQuestion({ senderUnionId: undefined })
+  const { host, service, binding, wait, resume } = fixture
+  const sandbox = questionSandbox(fixture)
+  try {
+    sandbox.authorize('on_other')
+    const action = await wait()
+    const profile = { botId: binding.botId, openId: action.operatorOpenId, senderType: 'user' as const }
+    host.store.upsertSenderProfile({ ...profile, unionId: 'on_peer' })
+    await service.handleCardAction(action)
+    service.dispose()
+    host.store.upsertSenderProfile({ ...profile, unionId: 'on_other' })
+    service.start()
+    service.resumeQueued()
+    resume()
+    expect(await sandbox.execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
+    expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+    expect(service.listRecent()).toHaveLength(1)
+  } finally { sandbox.dispose() }
+})
+
+it('restores a queued self-answer, rechecks member grants and keeps admin, approval and delegation separate', async () => {
+  const fixture = memberQuestion()
+  const { host, binding, input: { sessionId }, service, wait, resume, getExecutingTurnContext } = fixture
+  const { store } = host
+  store.upsertBot({ ...store.getBot(binding.botId)!, adminUsers: ['ou_peer'], adminCliControlEnabled: true })
+  const manager = { store, inbound: { getExecutingTurnContext } } as unknown as LarkBridgeManager
+  const { identity, toolName, authorize, execute, dispose } = questionSandbox(fixture)
+  try {
+    authorize('on_peer')
     expect(evaluateAdminCliAccess(manager, { sessionId }).ok).toBe(true)
     const click = await wait()
     await service.handleCardAction(click)
@@ -659,10 +800,7 @@ it('restores a queued self-answer, rechecks member grants and keeps admin, appro
     store.upsertBinding({ ...binding, sessionId: 'replacement' })
     expect(await identity.inspectSessionIdentity({ sessionId })).toMatchObject({ resolved: false })
     expect(await execute()).toMatchObject({ allowed: false, code: 'non_human_turn_denied' })
-  } finally {
-    identity.dispose()
-    service.dispose()
-  }
+  } finally { dispose() }
 })
 
 it.each(['admin', 'console', 'skip', 'conflict', 'legacy', 'retry'] as const)(
@@ -720,19 +858,21 @@ it.each([
 })
 
 it('uses the private sender on the original app and rejects loss of private access', async () => {
-  const { host, binding, service, wait, resume } = memberQuestion({
-    trigger: 'p2p', chatType: 'p2p', senderUnionId: undefined, replyInThread: false,
-  })
+  const fixture = memberQuestion({ trigger: 'p2p', chatType: 'p2p', senderUnionId: undefined, replyInThread: false })
+  const { host, binding, service, wait, resume } = fixture
   const { store } = host
   store.upsertBinding({ ...binding, chatType: 'p2p', trigger: 'p2p', userOpenId: 'ou_peer' })
   store.upsertBot({ ...store.getBot(binding.botId)!, p2pEnabled: true, allowedUsers: ['ou_peer'] })
   store.upsertSenderProfile({ botId: 'other', openId: 'ou_peer', unionId: 'on_other', senderType: 'user' })
   await service.handleCardAction(await wait())
-  const turn = resume()
-  expect(resolveQuestionMember(store, 's1', turn)?.unionId).toBe('open:ou_peer')
-  store.upsertBot({ ...store.getBot(binding.botId)!, allowedUsers: ['ou_someone'] })
-  expect(resolveQuestionMember(store, 's1', turn)).toBeUndefined()
-  service.dispose()
+  resume()
+  const sandbox = questionSandbox(fixture)
+  try {
+    sandbox.authorize('open:ou_peer')
+    expect(await sandbox.execute()).toMatchObject({ allowed: true, member: { unionId: 'open:ou_peer' } })
+    store.upsertBot({ ...store.getBot(binding.botId)!, allowedUsers: ['ou_someone'] })
+    expect(await sandbox.inspect()).toMatchObject({ resolved: false })
+  } finally { sandbox.dispose() }
 })
 
 it('refuses wrong apps and cards, empty answers and conflicting target-app profiles', async () => {

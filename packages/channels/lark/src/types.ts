@@ -1163,7 +1163,9 @@ export interface InboundLarkMessage {
   /** Internal only. Verified self-answer for member tools, never a new sender or peer origin. */
   readonly questionMember?: {
     readonly openId: string
-    readonly unionId: string
+    /** Set once when confirmed. The sandbox's temporary open-id key is never a union ID. */
+    unionId?: string
+    conflicted?: true
     readonly delegated?: boolean
   }
   /** Initiator verified in the sending LocalBus turn, before any thread history fallback. */

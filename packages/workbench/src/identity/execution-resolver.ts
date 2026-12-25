@@ -3,6 +3,7 @@ import type { ExecutingTurnContext } from '../inbound/turn-state-registry.js'
 import type { IdentityAdapterRegistry } from './adapter-registry.js'
 import type { IdentityRepo } from './identity-repo.js'
 import type { IdentityPluginManifest, PluginToolDriver } from './plugin-protocol.js'
+import { pinQuestionUnionId, type QuestionMember } from './question-member.js'
 import { ensureMemberSandboxDirs } from './sandbox-fs.js'
 import { classifyExecutingTurnActor } from './turn-actor.js'
 import type {
@@ -55,7 +56,7 @@ export interface IdentityExecutionResolverHost {
     externalSessionId?: string,
   ): ResolvedCliSessionIdentity
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined
-  resolveQuestionMember?(sessionId: string, turn: ExecutingTurnContext): { readonly unionId: string } | undefined
+  resolveQuestionMember?(sessionId: string, turn: ExecutingTurnContext): QuestionMember | undefined
   resolveAutomationSessionContext?(sessionId: string): AutomationSessionIdentityContext | undefined
   getBotAdminUsers?(
     botId: string,
@@ -63,6 +64,7 @@ export interface IdentityExecutionResolverHost {
   resolveUserUnionId?(
     botId: string,
     openId: string,
+    expectedAppId?: string,
   ): Promise<{ readonly unionId?: string; readonly displayName?: string } | undefined>
 }
 
@@ -170,10 +172,12 @@ export class IdentityExecutionResolver {
       return this.buildSessionInspectionResult(config, tools)
     }
 
-    const match =
-      (await this.resolveInspectSessionActor(sessionId)) ??
-      this.resolveConfiguredServiceIdentity(config)
-    return this.buildSessionInspectionResult(config, tools, match)
+    const turn = this.host.getExecutingTurnContext(sessionId)
+    const match = turn
+      ? await this.resolveInspectTurnActor(sessionId, turn)
+      : await this.resolveInspectAutomationActor(sessionId)
+    const effective = match ?? (turn?.questionMember ? undefined : this.resolveConfiguredServiceIdentity(config))
+    return this.buildSessionInspectionResult(config, tools, effective)
   }
 
   isGhToolAuthorized(unionId: string, config: IdentitySandboxConfig): boolean {
@@ -270,7 +274,22 @@ export class IdentityExecutionResolver {
     const actor = classifyExecutingTurnActor(turn)
     if (actor.kind === 'non_human' && turn.questionMember) {
       const member = this.host.resolveQuestionMember?.(sessionId, turn)
-      if (member) return { kind: 'member', source: 'question_reply', unionId: member.unionId, displayName: undefined } as const
+      if (!member) return actor
+      if (!member.unionId && this.host.resolveUserUnionId) {
+        // The general canonical lookup also searches other bots. Only query this card's app.
+        let live
+        try {
+          live = await this.host.resolveUserUnionId(turn.botId, member.openId, turn.larkAppId)
+        } catch {
+          // An unavailable directory cannot confirm that the temporary key is still appropriate.
+          return { kind: 'question_lookup_failed' } as const
+        }
+        if (this.host.getExecutingTurnContext(sessionId) !== turn ||
+            this.host.resolveQuestionMember?.(sessionId, turn) !== member ||
+            !pinQuestionUnionId(member, live?.unionId)) return actor
+      }
+      const unionId = member.unionId ?? `open:${member.openId}`
+      return { kind: 'member', source: 'question_reply', unionId, displayName: undefined } as const
     }
     if (actor.kind !== 'human') return actor
     const resolved = await this.resolveCanonicalMemberIdAsync({
@@ -313,6 +332,15 @@ export class IdentityExecutionResolver {
       })
     }
 
+    if (classified.kind === 'question_lookup_failed' || (classified.kind === 'non_human' && executingTurn.questionMember)) {
+      const lookupFailed = classified.kind === 'question_lookup_failed'
+      return this.denyAndAudit({
+        toolName: tool.name, code: lookupFailed ? 'missing_sender_identity' : 'non_human_turn_denied',
+        sessionId, botId: executingTurn.botId, chatId: executingTurn.chatId,
+        message: lookupFailed ? '当前应用的成员身份查询失败，已拒绝执行工具。' : '提问所属会话或成员身份已失效，已拒绝执行工具。',
+      })
+    }
+
     if (classified.kind === 'non_human') {
       return this.resolveNonHumanTurn({
         config,
@@ -350,13 +378,9 @@ export class IdentityExecutionResolver {
     })
   }
 
-  private async resolveInspectSessionActor(
+  private async resolveInspectAutomationActor(
     sessionId: string,
   ): Promise<{ readonly source: IdentityResolutionSource; readonly unionId: string } | undefined> {
-    const executingTurn = this.host.getExecutingTurnContext(sessionId)
-    if (executingTurn) {
-      return this.resolveInspectTurnActor(sessionId, executingTurn)
-    }
     const automation = this.host.resolveAutomationSessionContext?.(sessionId)
     if (!automation) return undefined
     const picked = await this.pickAutomationMemberCandidate(automation)

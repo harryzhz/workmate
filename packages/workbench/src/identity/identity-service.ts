@@ -106,10 +106,7 @@ export interface MemberIdentityServiceHost {
   getBotAdminUsers?(
     botId: string,
   ): { readonly botName?: string; readonly adminUsers: readonly string[] } | undefined
-  resolveUserUnionId?(
-    botId: string,
-    openId: string,
-  ): Promise<{ readonly unionId?: string; readonly displayName?: string } | undefined>
+  readonly resolveUserUnionId?: IdentityExecutionResolverHost['resolveUserUnionId']
   resolveLarkAppCredentials?(botId?: string): LarkAppBootstrapCredentials | undefined
 }
 
@@ -199,12 +196,7 @@ export class MemberIdentityService {
       ...(host.getBotAdminUsers
         ? { getBotAdminUsers: (botId: string) => host.getBotAdminUsers!(botId) }
         : {}),
-      ...(host.resolveUserUnionId
-        ? {
-            resolveUserUnionId: (botId: string, openId: string) =>
-              host.resolveUserUnionId!(botId, openId),
-          }
-        : {}),
+      resolveUserUnionId: host.resolveUserUnionId?.bind(host),
     })
   }
 

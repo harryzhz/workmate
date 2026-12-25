@@ -32,7 +32,8 @@ import {
 } from './ask-user-model.js'
 
 import {
-  captureQuestionTarget, isQuestionCurrent, questionReplyId, resolveQuestionOrigin, type QuestionSubmission, type WaitingQuestion,
+  captureQuestionTarget, isQuestionCurrent, questionReplyId, resolveQuestionOrigin, selfAnsweredMember,
+  type QuestionSubmission, type WaitingQuestion,
 } from './ask-user-resume.js'
 import {
   loadWaitingQuestions, MAX_WAITING_QUESTIONS, removeWaitingQuestion, saveWaitingQuestion,
@@ -868,9 +869,10 @@ export class FeishuAskUserService {
       if (canSubmit() && this.tryNative(record, submission)) {
         return record.submission === submission ? queued : retry
       }
+      const answeringMember = canSubmit() ? selfAnsweredMember(this.host.store, record, submission) : undefined
       this.persist(record)
       if (this.host.resumeQuestion?.({
-        view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, ...submission,
+        view, origin: record.origin, target, waitCallId, cardMessageId: record.cardMessageId, answeringMember, ...submission,
         previous: record.previous, canSubmit,
         onDispatched: (messageId) => {
           if (!canSubmit()) throw new Error('原提问已失效')
