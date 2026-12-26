@@ -205,6 +205,41 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     expect(message.create).not.toHaveBeenCalled()
   })
 
+  it.each(['chat', 'reply'] as const)('rebuilds %s content before each confirmed retry', async replyMode => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const request = vi.fn()
+      .mockResolvedValueOnce({ code: 99991400 })
+      .mockRejectedValueOnce(Object.assign(new Error('limited'), { response: { status: 429 } }))
+      .mockResolvedValue({ code: 0, data: { message_id: 'om_sent' } })
+    internals.client.im.message[replyMode === 'chat' ? 'create' : 'reply'] = request
+    const refresh = vi.fn().mockReturnValueOnce({ text: 'second' }).mockReturnValueOnce({ text: 'third' })
+    const pending = transport.sendReply({
+      chatId: 'oc_team', replyMode, replyToMessageId: 'om_msg', text: 'first', resolveRetryContent: refresh,
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(await pending).toEqual({ messageId: 'om_sent' })
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls.map(([req]) => ['first', 'second', 'third'].find(label => req.data.content.includes(label))))
+      .toEqual(['first', 'second', 'third'])
+  })
+
+  it('skips an obsolete retry without falling through to create or returning a receipt', async () => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const message = internals.client.im.message
+    message.reply = vi.fn().mockResolvedValueOnce({ code: 99991403 }).mockResolvedValue({ code: 0 })
+    message.create = vi.fn()
+    const pending = transport.sendReply({
+      chatId: 'oc_team', replyMode: 'reply', replyToMessageId: 'om_msg', text: 'first',
+      resolveRetryContent: () => undefined,
+    })
+    await vi.advanceTimersByTimeAsync(900)
+    expect(await pending).toEqual({ retrySkipped: true })
+    expect(message.reply).toHaveBeenCalledOnce()
+    expect(message.create).not.toHaveBeenCalled()
+  })
+
   it('gives up after 2 retries when rate-limited persistently and does NOT retry non-rate-limit errors', async () => {
     vi.useFakeTimers()
     vi.spyOn(Math, 'random').mockReturnValue(0)

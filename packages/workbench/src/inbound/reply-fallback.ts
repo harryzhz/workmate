@@ -1,6 +1,8 @@
-import { describeLarkApiError, isLarkRateLimitError, type SendLarkReplyResult } from '@workmate/channel-lark'
+import {
+  describeLarkApiError, isLarkCardFallbackError, isLarkRateLimitError, splitLarkPostMarkdownChunks,
+  type LarkBotTransport, type SendLarkReplyOptions, type SendLarkReplyResult,
+} from '@workmate/channel-lark'
 import type { PendingQuestionDelivery } from '../ask-user-model.js'
-import type { AgentDecision } from '../session-coordinator.js'
 import { PartialReplyError } from '../turn-stream-collector.js'
 
 /** Created only for the standalone notice appended by reconcileAskUserNotice. */
@@ -11,21 +13,27 @@ export interface ReplyNotice {
   readonly interruption: () => 'stopped' | 'cancelled' | undefined
 }
 
-export interface ReplyTransmission {
+interface ReplyTransmission {
   readonly text: string
   readonly sent?: SendLarkReplyResult
   readonly noticeAcknowledged: boolean
   readonly cancelled?: boolean
 }
 
-interface FallbackInput {
-  readonly chunks: readonly string[]
-  readonly onInterruptedError: (error: unknown) => void
+type ReplyContent = Pick<SendLarkReplyOptions, 'text' | 'card' | 'post'>
+
+interface ReplyInput {
+  readonly botId: string
+  readonly transport: Pick<LarkBotTransport, 'sendReply'>
+  readonly chatId: string
+  readonly replyToMessageId: string
+  readonly replyMode: SendLarkReplyOptions['replyMode']
   readonly text: string
   readonly notice?: ReplyNotice
-  readonly replyMode: AgentDecision['replyMode']
-  readonly replyToMessageId: string
-  readonly send: (text: string, anchor: string, withFooter: boolean) => Promise<SendLarkReplyResult | undefined>
+  readonly render: (markdown: string) => ReplyContent
+  readonly buildFallbackPost: (chunk: string, withFooter: boolean) => Record<string, unknown>
+  readonly record: (messageId: string | undefined) => void
+  readonly warn: (message: string) => void
 }
 
 function updateNotice(text: string, original: string, current: string | undefined): string {
@@ -33,6 +41,17 @@ function updateNotice(text: string, original: string, current: string | undefine
   // The small notice is always the last, unsplit paragraph. Never search the preceding prose.
   const body = text.slice(0, -original.length).trimEnd()
   return current ? [body, current].filter(Boolean).join('\n\n') : body
+}
+
+/** Always start from the original paragraph, even if an earlier attempt already replaced it. */
+function refreshNotice(text: string, chunk: string, notice: ReplyNotice) {
+  const latest = notice.current()
+  const current = latest?.delivered === false ? latest.notice : undefined
+  const reply = updateNotice(text, notice.text, current)
+  return {
+    text: reply, chunk: updateNotice(chunk, notice.text, current), carriesNotice: !!current,
+    cancelled: !reply && !latest?.delivered,
+  }
 }
 
 // Only an explicit rejection makes the attempted post safe to include in the terminal reply.
@@ -44,8 +63,57 @@ function wasPostRejected(err: unknown): boolean {
   return /\b(?:rejected|refused)\b|拒收|拒绝/i.test(message)
 }
 
-export async function sendFallbackPosts(input: FallbackInput): Promise<ReplyTransmission> {
-  const { chunks, notice, replyMode, replyToMessageId, send } = input
+export async function sendReplyWithCardFallback(input: ReplyInput): Promise<ReplyTransmission> {
+  const { botId, transport, chatId, replyToMessageId, replyMode, text, notice, render } = input
+  const initial = render(text)
+  let retry: ReturnType<typeof refreshNotice> | undefined
+  const resolveRetryContent = notice ? () => {
+    retry = notice.interruption() ? undefined : refreshNotice(text, text, notice)
+    return retry?.text ? render(retry.text) : undefined
+  } : undefined
+
+  let sent: SendLarkReplyResult | undefined
+  try {
+    sent = await transport.sendReply({
+      chatId, replyToMessageId, replyMode, ...initial,
+      ...(resolveRetryContent ? { resolveRetryContent } : {}),
+    })
+  } catch (err) {
+    if (notice?.interruption()) {
+      input.warn(`[workmate] interrupted reply failed: ${describeLarkApiError(err).message}`)
+      return { text: '', noticeAcknowledged: false, cancelled: true }
+    }
+    if (!initial.card || !isLarkCardFallbackError(err)) {
+      // The collector must not replay an uncertain standalone send as part of the final reply.
+      if (retry && notice?.phase === 'intermediate' && !wasPostRejected(err)) throw new PartialReplyError('', err)
+      throw err
+    }
+    const detail = describeLarkApiError(err)
+    const cardBytes = Buffer.byteLength(JSON.stringify(initial.card), 'utf8')
+    const chunks = splitLarkPostMarkdownChunks(text)
+    input.warn(
+      `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
+    )
+    return sendFallbackPosts(input, chunks.length ? chunks : [text])
+  }
+  if (sent?.retrySkipped) {
+    // A withdrawn notice can mean that the original card itself is now the reply.
+    return { text: '', noticeAcknowledged: false, cancelled: retry?.cancelled ?? true }
+  }
+  input.record(sent?.messageId)
+  const acknowledged = !!sent?.messageId?.trim()
+  const reason = notice?.interruption()
+  if (reason && !(reason === 'stopped' && acknowledged)) {
+    return { text: '', noticeAcknowledged: false, cancelled: true }
+  }
+  return {
+    text: retry?.text ?? text, sent, cancelled: !!reason,
+    noticeAcknowledged: (retry?.carriesNotice ?? !!notice) && acknowledged,
+  }
+}
+
+async function sendFallbackPosts(input: ReplyInput, chunks: readonly string[]): Promise<ReplyTransmission> {
+  const { notice, replyMode, replyToMessageId, transport, chatId } = input
   let text = input.text
   const last = chunks.length - 1
   // A standalone notice may disappear while the body is in flight. Keep the footer on the last body post.
@@ -66,40 +134,47 @@ export async function sendFallbackPosts(input: FallbackInput): Promise<ReplyTran
   for (let i = 0; i <= last; i++) {
     const interrupted = interruption()
     if (interrupted) return interrupted
-    let chunk = chunks[i]!
-    let carriesNotice = false
-    if (notice && i === last && (chunk === notice.text || chunk.endsWith(`\n\n${notice.text}`))) {
-      const latest = notice.current()
-      const current = latest?.delivered === false ? latest.notice : undefined
-      chunk = updateNotice(chunk, notice.text, current)
-      text = updateNotice(text, notice.text, current)
-      if (!chunk) {
-        if (!text && !latest?.delivered) return { text, noticeAcknowledged, cancelled: true }
-        break
-      }
-      carriesNotice = !!current
-    }
+    const source = chunks[i]!
     const anchor = i > 0 && replyMode === 'new-topic'
       ? firstSent?.rootId || firstSent?.messageId || replyToMessageId : replyToMessageId
+    const render = (chunk: string) => ({ text: chunk, post: input.buildFallbackPost(chunk, i === footer) })
+    let part = { text, chunk: source, carriesNotice: false, cancelled: false }
+    const refresh = notice && i === last && (source === notice.text || source.endsWith(`\n\n${notice.text}`))
+      ? () => {
+          part = refreshNotice(input.text, source, notice)
+          return part.chunk ? render(part.chunk) : undefined
+        }
+      : undefined
+    const payload = refresh ? refresh() : render(source)
     let sent: SendLarkReplyResult | undefined
     try {
-      sent = await send(chunk, anchor, i === footer)
+      if (payload) {
+        sent = await transport.sendReply({
+          chatId, replyToMessageId: anchor, replyMode, ...payload,
+          ...(notice ? { resolveRetryTarget: () => notice.interruption() ? undefined : anchor } : {}),
+          ...(refresh ? { resolveRetryContent: refresh } : {}),
+        })
+      }
     } catch (err) {
       const interrupted = interruption()
       if (interrupted) {
-        input.onInterruptedError(err)
+        input.warn(`[workmate] interrupted fallback post failed: ${describeLarkApiError(err).message}`)
         return interrupted
       }
       if (notice?.phase !== 'intermediate') throw err
       const unsent = chunks.slice(i + 1)
-      if (wasPostRejected(err)) unsent.unshift(chunk)
+      if (wasPostRejected(err)) unsent.unshift(part.chunk)
       throw new PartialReplyError(unsent.join('\n\n'), err)
     }
+    text = part.text
+    if (part.cancelled) return { text: '', noticeAcknowledged: false, cancelled: true }
+    if (!payload || sent?.retrySkipped) break
+    input.record(sent?.messageId)
     const acknowledged = !!sent?.messageId?.trim()
-    if (carriesNotice) noticeAcknowledged = acknowledged
+    if (part.carriesNotice) noticeAcknowledged = acknowledged
     if (notice && acknowledged) {
       firstConfirmed ??= sent
-      confirmed.push(chunk)
+      confirmed.push(part.chunk)
     }
     if (!acknowledged) allAcknowledged = false
     if (i === 0) firstSent = sent

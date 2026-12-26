@@ -4,15 +4,12 @@ import {
   buildReplyCard,
   buildReplyPost,
   buildRouteKey,
-  describeLarkApiError,
   extractRouteScope,
-  isLarkCardFallbackError,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
   reconcileAskUserNotice,
   resolveEffectiveCardBot,
-  splitLarkPostMarkdownChunks,
   type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
@@ -38,7 +35,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import { sendFallbackPosts, type ReplyNotice, type ReplyTransmission } from './reply-fallback.js'
+import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
 import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
 import {
   canSilenceTurnBatch,
@@ -468,7 +465,9 @@ export class TurnReplyDelivery {
             this.registry.getTurnDisabledScope(turn.botId, item)) return 'cancelled'
         if (this.registry.isTurnUserCancelled(item) ||
             (options.batchItems && this.registry.isBatchUserCancelled(options.batchItems))) return 'stopped'
-        if (options.isSuppressed?.() || item.cancelController.signal.aborted) return 'cancelled'
+        const execution = this.registry.getExecutingTurnContext(sessionId)
+        if (execution?.executionId !== notice.executionId || execution.cancelSignal?.aborted ||
+            options.isSuppressed?.() || item.cancelController.signal.aborted) return 'cancelled'
         return undefined
       },
     }
@@ -1556,19 +1555,8 @@ export class TurnReplyDelivery {
     readonly threadId?: string
   }> {
     if (!text) return { sent: false, routeKey: decision.routeKey }
-    const card = decision.useCard
-      ? buildReplyCard({
-          markdown: text,
-          bot: {
-            ...bot,
-            dshSessionLinkInCard: false,
-            replyFooterEnabled: false,
-            replyFooterTopicTitle: false,
-          },
-        })
-      : undefined
     const sid = collabMeta?.sessionId ?? (session?.id as string | undefined)
-    const transmission = await this.sendReplyWithCardFallback({
+    const transmission = await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       botId: bot.id,
       transport,
@@ -1576,10 +1564,14 @@ export class TurnReplyDelivery {
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       text,
-      ...(card ? { card } : {}),
-      buildFallbackPost: (chunk) => buildLarkPostPayload(chunk),
-      ...(sid ? { sessionId: sid } : {}),
-      ...(session ? { session } : {}),
+      render: markdown => decision.useCard ? {
+        card: buildReplyCard({
+          markdown, bot: { ...bot, dshSessionLinkInCard: false, replyFooterEnabled: false, replyFooterTopicTitle: false },
+        }),
+      } : { text: markdown },
+      buildFallbackPost: chunk => buildLarkPostPayload(chunk),
+      record: id => this.hydrator.recordSentLarkMessage(sid, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
     })
     if (!transmission.text) return { sent: false, routeKey: decision.routeKey }
     const { sent, noticeAcknowledged } = transmission
@@ -1677,25 +1669,8 @@ export class TurnReplyDelivery {
         ? collabMeta?.preparedModelLabel ?? await this.formatReplyModelLabel(decision)
         : ''
     const sessionUrl = this.host.sessionWebUrl(sessionId)
-    const card = decision.useCard
-      ? buildReplyCard({
-          markdown: text,
-          bot: cardBot,
-          ...(topicTitle ? { topicTitle } : {}),
-          modelLabel,
-          sessionUrl,
-        })
-      : undefined
-    const post = !decision.useCard
-      ? buildReplyPost({
-          markdown: text,
-          bot: cardBot,
-          ...(topicTitle ? { topicTitle } : {}),
-          modelLabel,
-          sessionUrl,
-        })
-      : undefined
-    const transmission = await this.sendReplyWithCardFallback({
+    const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
+    const transmission = await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       botId: bot.id,
       transport,
@@ -1703,20 +1678,13 @@ export class TurnReplyDelivery {
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       text,
-      ...(card ? { card } : {}),
-      ...(post ? { post } : {}),
-      buildFallbackPost: (chunk, withFooter) =>
-        withFooter
-          ? buildReplyPost({
-              markdown: chunk,
-              bot: cardBot,
-              ...(topicTitle ? { topicTitle } : {}),
-              modelLabel,
-              sessionUrl,
-            })
-          : buildLarkPostPayload(chunk),
-      sessionId,
-      ...(session ? { session } : {}),
+      render: markdown => decision.useCard
+        ? { card: buildReplyCard({ markdown, ...footer }) }
+        : { text: markdown, post: buildReplyPost({ markdown, ...footer }) },
+      buildFallbackPost: (markdown, withFooter) =>
+        withFooter ? buildReplyPost({ markdown, ...footer }) : buildLarkPostPayload(markdown),
+      record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
     })
     if (!transmission.text) {
       return { routeKey: decision.routeKey, revisedText: '', cancelled: transmission.cancelled }
@@ -1775,57 +1743,6 @@ export class TurnReplyDelivery {
         )
       })
     return result
-  }
-
-  private async sendReplyWithCardFallback(input: {
-    readonly notice?: ReplyNotice
-    readonly botId: string
-    readonly transport: LarkBotTransport
-    readonly chatId: string
-    readonly replyToMessageId: string
-    readonly replyMode: AgentDecision['replyMode']
-    readonly text: string
-    readonly card?: Record<string, unknown>
-    readonly post?: Record<string, unknown>
-    readonly buildFallbackPost: (chunk: string, withFooter: boolean) => Record<string, unknown>
-    readonly sessionId?: string
-    readonly session?: Session
-  }): Promise<ReplyTransmission> {
-    const { botId, transport, chatId, replyToMessageId, replyMode, text, card, post, notice } = input
-    const record = (sent: SendLarkReplyResult | undefined) =>
-      this.hydrator.recordSentLarkMessage(input.sessionId, input.session, sent?.messageId)
-    try {
-      const sent = await transport.sendReply({
-        chatId, replyToMessageId, replyMode,
-        ...(card ? { card } : { text, ...(post ? { post } : {}) }),
-      })
-      record(sent)
-      return { text, sent, noticeAcknowledged: !!notice && !!sent?.messageId?.trim() }
-    } catch (err) {
-      if (!card || !isLarkCardFallbackError(err)) throw err
-      const detail = describeLarkApiError(err)
-      const cardBytes = Buffer.byteLength(JSON.stringify(card), 'utf8')
-      const rawChunks = splitLarkPostMarkdownChunks(text)
-      const chunks = rawChunks.length > 0 ? rawChunks : [text]
-      this.host.ctx.logger.warn(
-        `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
-      )
-      return sendFallbackPosts({
-        text, chunks, notice, replyMode, replyToMessageId,
-        onInterruptedError: error => this.host.ctx.logger.warn(
-          `[workmate] interrupted fallback post failed: ${describeLarkApiError(error).message}`,
-        ),
-        send: async (chunk, anchor, withFooter) => {
-          const sent = await transport.sendReply({
-            chatId, replyToMessageId: anchor, replyMode, text: chunk,
-            ...(notice ? { resolveRetryTarget: () => notice.interruption() ? undefined : anchor } : {}),
-            post: input.buildFallbackPost(chunk, withFooter),
-          })
-          record(sent)
-          return sent
-        },
-      })
-    }
   }
 
   private syncCollabTaskOnReplyDelivery(input: {

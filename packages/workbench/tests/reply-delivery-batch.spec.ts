@@ -2,11 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { normalizeReplyText } from '@workmate/channel-lark'
+import { LarkBotConfigSchema, LarkBotTransport, normalizeReplyText } from '@workmate/channel-lark'
 import type {
   InboundLarkMessage,
   LarkBotConfig,
-  LarkBotTransport,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionCoordinator } from '../src/session-coordinator.js'
@@ -390,6 +389,252 @@ async function startStoppableQuestion(trigger: 'listener' | 'mention') {
   const replies = () => h.mocks.recordEvent.mock.calls.map(([event]) => event).filter(event => event.kind === 'reply')
   return { ...h, stop, cleanup, archiveSession, replies, send: vi.mocked(h.transport.sendReply) }
 }
+
+type WireRequest = { data: { msg_type: string; content: string }; path?: { message_id: string } }
+const LIMITED = { code: 99991400, msg: 'frequency limit exceeded' }
+const INVALID_CARD = { code: 230099, msg: 'invalid card' }
+const ACCEPTED = { code: 0, data: { message_id: 'om_confirmed', root_id: 'om_part_root' } }
+
+function useRateLimitedTransport(
+  h: Awaited<ReturnType<typeof startQuestionTurn>>,
+  respond: (request: WireRequest) => unknown,
+) {
+  const transport = new LarkBotTransport(
+    LarkBotConfigSchema.parse({ ...h.bot, defaultWorkingDir: h.dir }),
+    { onMessage: () => {}, logger: () => {} },
+  )
+  const wire = vi.fn(async (request: WireRequest) => respond(request))
+  const sdk = transport as unknown as { client: { im: { message: { reply: typeof wire; create: typeof wire } } } }
+  Object.assign(sdk.client.im.message, { reply: wire, create: wire })
+  vi.mocked(h.transport.sendReply).mockImplementation(transport.sendReply.bind(transport))
+  return wire
+}
+
+describe.each([1, 2])('question delivery during rate limit wait %i', attempts => {
+  // First retry is after 500–749ms. A second delay adds at least 1500ms.
+  const enterWait = () => vi.advanceTimersByTimeAsync(attempts === 1 ? 0 : 850)
+
+  it.each(['card', 'post', 'chat', 'fallback'] as const)('does not retry %s after stop', async mode => {
+    const h = await startStoppableQuestion('listener')
+    Object.assign(h.latestItem.decision, { useCard: mode === 'card' || mode === 'fallback' })
+    if (mode === 'chat') Object.assign(h.latestItem.decision, { replyMode: 'chat' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (mode === 'fallback' && data.msg_type === 'interactive') return INVALID_CARD
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(PROGRESS)
+    await enterWait()
+    expect(count).toBe(attempts)
+    expect(wire.mock.calls[0]![0].data.content).toContain(FAILED_NOTICE)
+    await h.stop()
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(count).toBe(attempts)
+    expect(h.replies()).toEqual([])
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+    expect(await h.cleanup()).toEqual({ dispose: true, archive: true })
+  })
+
+  it.each(['recall', 'other-execution'] as const)('aborts the pending card on %s', async reason => {
+    const h = await startStoppableQuestion('mention')
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count <= attempts ? LIMITED : ACCEPTED)
+    const pending = h.settle(PROGRESS)
+    await enterWait()
+    if (reason === 'recall') h.latestItem.activeTurn.cancelledByRecall = true
+    else onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, {
+      ...h.envelope.executingTurnCtx, executionId: 'replacement',
+    }))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(attempts)
+    expect(h.replies()).toEqual([])
+    await h.cleanup()
+  })
+
+  describe.each(['card', 'post', 'chat', 'fallback'] as const)('%s', mode => {
+    it.each(['arrived', 'failed', 'unchanged'] as const)('sends and records the latest mixed body (%s)', async status => {
+      const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+      Object.assign(h.bot, { dshSessionLinkInCard: true })
+      Object.assign(h.latestItem.decision, { useCard: mode === 'card' || mode === 'fallback' })
+      if (mode === 'chat') Object.assign(h.latestItem.decision, { replyMode: 'chat' })
+      let count = 0
+      const wire = useRateLimitedTransport(h, ({ data }) => {
+        if (mode === 'fallback' && data.msg_type === 'interactive') return INVALID_CARD
+        return ++count <= attempts ? LIMITED : ACCEPTED
+      })
+      const pending = h.settle(PROGRESS)
+      await enterWait()
+      expect(count).toBe(attempts)
+      expect(wire.mock.calls.at(-1)![0].data.content).toContain(UNCONFIRMED_NOTICE)
+      if (status === 'arrived') h.receipt.resolve({ messageId: 'om_question' })
+      if (status === 'failed') h.receipt.reject(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(3000)
+      await pending
+      const request = wire.mock.calls.at(-1)![0]
+      expect(count).toBe(attempts + 1)
+      expect(!!request.path).toBe(mode !== 'chat')
+      expect(request.data.content).toContain(PROGRESS)
+      expect(request.data.content).toContain('/sessions/sess_1')
+      expect(request.data.content.split(UNCONFIRMED_NOTICE)).toHaveLength(status === 'unchanged' ? 2 : 1)
+      expect(request.data.content.split(FAILED_NOTICE)).toHaveLength(status === 'failed' ? 2 : 1)
+      const notice = status === 'failed' ? FAILED_NOTICE : status === 'unchanged' ? UNCONFIRMED_NOTICE : ''
+      const text = notice ? `${PROGRESS}\n\n${notice}` : PROGRESS
+      expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(text)
+      expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'reply', summary: expect.stringContaining(`已回复 ${text.length} 字`),
+      }))
+    })
+  })
+
+  it.each(['card', 'post', 'fallback', 'prefix'] as const)('skips the stale notice-only %s request', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: mode !== 'post' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (data.msg_type === 'interactive' && (mode === 'fallback' || mode === 'prefix')) return INVALID_CARD
+      if (mode === 'prefix' && data.content.includes('甲甲甲')) return ACCEPTED
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(mode === 'prefix' ? PROGRESS_PARTS[0]! : '')
+    await enterWait()
+    expect(count).toBe(attempts)
+    const before = wire.mock.calls.length
+    h.receipt.resolve({ messageId: 'om_question' })
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(before)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(mode === 'prefix' ? PROGRESS_PARTS[0] : undefined)
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining(mode === 'prefix' ? '3999 字' : '提问卡片已送达'),
+    }))
+  })
+
+  it('retains acknowledged progress but stops all further posts and handoff', async () => {
+    const h = await startStoppableQuestion('listener')
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (data.msg_type === 'interactive') return INVALID_CARD
+      if (data.content.includes('甲甲甲')) return ACCEPTED
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(LONG_PROGRESS)
+    await enterWait()
+    expect(count).toBe(attempts)
+    await h.stop()
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2 + attempts)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+    expect(h.replies()).toHaveLength(1)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+  })
+
+  it.each(['standalone', 'intermediate'] as const)('deduplicates the updated %s notice by its actual receipt', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count <= attempts ? LIMITED : ACCEPTED)
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, phase)
+    await enterWait()
+    expect(count).toBe(attempts)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    const sent = wire.mock.calls.slice(attempts).map(([request]) => request.data.content)
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toContain(PROGRESS)
+    expect(sent[0]).toContain(FAILED_NOTICE)
+    expect(sent[1]).toContain(CONCLUSION)
+    expect(sent[1]).not.toContain(FAILED_NOTICE)
+    expect(sent.join('')).not.toContain(UNCONFIRMED_NOTICE)
+  })
+})
+
+describe('settling a retried question message', () => {
+  it.each([true, false])('settles only a confirmed in-flight retry if stopped after dispatch (receipt %s)', async ack => {
+    const h = await startStoppableQuestion('listener')
+    const response = Promise.withResolvers<unknown>()
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count === 1 ? LIMITED : response.promise)
+    const pending = h.settle(PROGRESS)
+    await vi.advanceTimersByTimeAsync(850)
+    expect(wire).toHaveBeenCalledTimes(2)
+    await h.stop()
+    response.resolve(ack ? ACCEPTED : { code: 0, data: {} })
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2)
+    expect(h.replies()).toHaveLength(ack ? 1 : 0)
+    if (ack) expect(h.replies()[0].summary).toContain('停止')
+    expect(await h.cleanup()).toEqual({ dispose: !ack, archive: !ack })
+  })
+
+  it('refreshes the fallback post even after a retried card is rejected', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.bot, { dshSessionLinkInCard: true })
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => [LIMITED, INVALID_CARD, LIMITED, ACCEPTED][count++])
+    const pending = h.settle(PROGRESS)
+    await vi.advanceTimersByTimeAsync(800)
+    expect(wire).toHaveBeenCalledTimes(3)
+    h.receipt.resolve({ messageId: 'om_arrived' })
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    const requests = wire.mock.calls.map(([request]) => request.data)
+    expect(requests.map(req => req.msg_type)).toEqual(['interactive', 'interactive', 'post', 'post'])
+    expect(requests[2]!.content).toContain(UNCONFIRMED_NOTICE)
+    expect(requests[3]!.content).not.toContain(UNCONFIRMED_NOTICE)
+    expect(requests[3]!.content).toContain(PROGRESS)
+    expect(requests[3]!.content).toContain('/sessions/sess_1')
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS)
+  })
+
+  it.each(['intermediate', 'standalone'] as const)('does not replay %s progress after a retry times out', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) return LIMITED
+      if (count === 2) throw Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' })
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, phase)
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(3)
+    const final = wire.mock.calls[2]![0].data.content
+    expect(final).toContain(CONCLUSION)
+    expect(final).not.toContain(PROGRESS)
+    expect(final.split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+  })
+
+  it('keeps the original receipt semantics when the retry succeeds without a message id', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => [LIMITED, { code: 0, data: {} }, ACCEPTED][count++])
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, 'intermediate')
+    await vi.advanceTimersByTimeAsync(0)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(3)
+    expect(wire.mock.calls[2]![0].data.content).toContain(FAILED_NOTICE)
+    expect(wire.mock.calls[2]![0].data.content).not.toContain(PROGRESS)
+  })
+})
 
 describe('settling interrupted question fallback posts', () => {
   it.each(['listener', 'mention'] as const)('keeps the actual %s binding after a confirmed prefix and stop', async trigger => {

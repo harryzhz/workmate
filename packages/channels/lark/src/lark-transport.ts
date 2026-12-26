@@ -176,17 +176,32 @@ export interface LarkTransportCallbacks {
   readonly logger?: (level: 'info' | 'warn' | 'error', message: string) => void
 }
 
-export interface SendLarkReplyOptions {
+interface LarkReplyContent {
+  readonly text?: string
+  readonly post?: Record<string, unknown>
+  readonly card?: Record<string, unknown>
+}
+
+function serializeReplyContent(payload: LarkReplyContent | undefined) {
+  if (!payload) return
+  const { card, post, text } = payload
+  if (!card && !post && !hasVisibleText(text ?? '')) return
+  return {
+    msgType: card ? 'interactive' as const : 'post' as const,
+    content: JSON.stringify(card ?? post ?? buildLarkPostPayload(text ?? '')),
+  }
+}
+
+export interface SendLarkReplyOptions extends LarkReplyContent {
   /** Cancels pending attempts, including the rate-limit wait. Does not revoke an in-flight request. */
   readonly signal?: AbortSignal
   /** Recheck the destination after a confirmed rate limit. No target cancels the retry. */
   readonly resolveRetryTarget?: () => string | undefined
+  /** Rebuild the payload just before each rate-limit retry. No content skips that retry. */
+  readonly resolveRetryContent?: () => LarkReplyContent | undefined
   readonly chatId: string
   readonly replyToMessageId?: string
   readonly replyMode: 'new-topic' | 'reply' | 'chat'
-  readonly text?: string
-  readonly post?: Record<string, unknown>
-  readonly card?: Record<string, unknown>
 }
 
 export interface SendLarkProactiveOptions {
@@ -199,6 +214,8 @@ export interface SendLarkProactiveOptions {
 }
 
 export interface SendLarkReplyResult {
+  /** The previous request was explicitly rejected and the caller withdrew its retry. */
+  readonly retrySkipped?: true
   readonly messageId?: string
   readonly rootId?: string
   readonly threadId?: string
@@ -1236,7 +1253,8 @@ export class LarkBotTransport {
   }
 
   async sendReply(options: SendLarkReplyOptions): Promise<SendLarkReplyResult> {
-    if (!options.card && !options.post && !hasVisibleText(options.text ?? '')) {
+    const initial = serializeReplyContent(options)
+    if (!initial) {
       this.log(
         'warn',
         `Refused to send blank reply to chat ${options.chatId} (replyTo=${options.replyToMessageId ?? '-'})`,
@@ -1244,17 +1262,16 @@ export class LarkBotTransport {
       return {}
     }
 
-    const msgType = options.card ? 'interactive' : 'post'
-    const content = options.card
-      ? JSON.stringify(options.card)
-      : JSON.stringify(options.post ?? buildLarkPostPayload(options.text ?? ''))
-
     const performSend = async (attempt: number): Promise<SendLarkReplyResult> => {
       let replyToMessageId = options.replyToMessageId
       if (attempt > 0 && options.resolveRetryTarget) {
         replyToMessageId = options.resolveRetryTarget()
         if (!replyToMessageId) throw new DOMException('Reply target cancelled', 'AbortError')
       }
+      const payload = attempt > 0 && options.resolveRetryContent
+        ? serializeReplyContent(options.resolveRetryContent()) : initial
+      if (!payload) return { retrySkipped: true }
+      const { msgType, content } = payload
       if (replyToMessageId && options.replyMode !== 'chat') {
         const res = await this.client.im.message.reply({
           path: { message_id: replyToMessageId },
