@@ -214,6 +214,8 @@ function buildSkipAndLinkFooter(
   return out
 }
 
+const ORDINARY_QUESTION_GUIDE = '在这张卡片上回答即可，稍后也能提交。'
+
 function renderAskUserCard(options: AskUserCardOptions): Record<string, unknown> {
   const { questionId, questions } = options
   const first = questions[0]
@@ -243,7 +245,7 @@ function renderAskUserCard(options: AskUserCardOptions): Record<string, unknown>
     metaParts.push(`**发起成员**：${cardText(sanitizeAskUserTextForCard(options.requesterName, 40))}`)
   }
   if (questions.every((q) => !q.intent)) {
-    metaParts.push('可稍后在原卡回复，提交后继续原任务')
+    metaParts.push(ORDINARY_QUESTION_GUIDE)
   } else if (options.timeoutMinutes && options.timeoutMinutes > 0) {
     metaParts.push(`*建议在 ${options.timeoutMinutes} 分钟内回复*`)
   }
@@ -409,6 +411,7 @@ export function buildAskUserPresentation(options: AskUserCardOptions): {
   if (fitsCard(compact)) return { card: compact, attachment }
 
   // A large batch can exceed the budget even with only dropdown controls.
+  const guidance = questions.every(q => !q.intent) ? ORDINARY_QUESTION_GUIDE : ' 可稍后提交。'
   const fields = questions.flatMap((q, i) => [
     { tag: 'markdown', content: `第 ${i + 1} 题 ${buildQuestionBadges(q)}` },
     ...(q.options?.length ? [{
@@ -426,7 +429,7 @@ export function buildAskUserPresentation(options: AskUserCardOptions): {
   }
   return {
     card: { ...compact, body: { elements: [
-      { tag: 'markdown', content: notice + ' 可稍后提交。' }, form, ...buildSkipAndLinkFooter(questionId, true, options.sessionUrl),
+      { tag: 'markdown', content: notice + guidance }, form, ...buildSkipAndLinkFooter(questionId, true, options.sessionUrl),
     ] } }, attachment,
   }
 }

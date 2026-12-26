@@ -1,5 +1,5 @@
 import { bridgeAcpPermission } from './acp-permission.js'
-import { createQuestionWait, QUESTION_PENDING_NOTICE } from './question-wait.js'
+import { createQuestionWait } from './question-wait.js'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { TokenUsage, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -253,7 +253,6 @@ export async function executeAcpHandleTurn(
     }
   }
 
-  if (wait.deferred) onEvent({ type: 'text-delta', text: QUESTION_PENDING_NOTICE })
   const interrupted = (res.stopReason === 'cancelled' && !wait.deferred) || signal.aborted
   if (!interrupted) {
     const executorError = detectAcpExecutorError(lastStepText)

@@ -125,6 +125,40 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     })
   })
 
+  it.each([
+    [new Error('card request failed, code: 230099'), false],
+    [Object.assign(new Error('refused'), { response: { status: 502 } }), false],
+    [Object.assign(new Error('invalid'), { response: { data: { code: 230001 } } }), true],
+    [Object.assign(new Error('invalid'), { code: 230001 }), true],
+  ] as const)('preserves the SDK error %s and reports only confirmed rejections (%s)', async (error, rejected) => {
+    const { transport, internals } = createTransport()
+    const onAttemptState = vi.fn()
+    internals.client.im.message.create = vi.fn().mockRejectedValue(error)
+    await expect(transport.sendReply({
+      chatId: 'oc_team', replyMode: 'chat', text: 'test', onAttemptState,
+    })).rejects.toBe(error)
+    expect(onAttemptState.mock.calls.flat()).toEqual(rejected ? ['attempted', 'rejected'] : ['attempted'])
+  })
+
+  it('does not count rendering failures as SDK attempts, including on retry', async () => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const onAttemptState = vi.fn()
+    const reply = vi.fn().mockResolvedValue({ code: 99991400 })
+    internals.client.im.message.reply = reply
+    const target = { chatId: 'oc_team', replyToMessageId: 'om_input', replyMode: 'reply', onAttemptState } as const
+    const error = new Error('offline')
+    const card = { toJSON: () => { throw error } }
+    await expect(transport.sendReply({ ...target, card })).rejects.toBe(error)
+    expect(onAttemptState).not.toHaveBeenCalled()
+    const pending = transport.sendReply({ ...target, text: 'first', resolveRetryContent: () => ({ card }) })
+    const failed = expect(pending).rejects.toBe(error)
+    await vi.advanceTimersByTimeAsync(900)
+    await failed
+    expect(reply).toHaveBeenCalledOnce()
+    expect(onAttemptState.mock.calls.flat()).toEqual(['attempted', 'rejected'])
+  })
+
   it('retries up to 2 times with exponential backoff on HTTP 429 / 99991400 / 99991403 and succeeds on 3rd try', async () => {
     vi.useFakeTimers()
     vi.spyOn(Math, 'random').mockReturnValue(0.2)
@@ -202,6 +236,41 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     await vi.advanceTimersByTimeAsync(800)
     await cancelled
     expect(message.reply).toHaveBeenCalledTimes(1)
+    expect(message.create).not.toHaveBeenCalled()
+  })
+
+  it.each(['chat', 'reply'] as const)('rebuilds %s content before each confirmed retry', async replyMode => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const request = vi.fn()
+      .mockResolvedValueOnce({ code: 99991400 })
+      .mockRejectedValueOnce(Object.assign(new Error('limited'), { response: { status: 429 } }))
+      .mockResolvedValue({ code: 0, data: { message_id: 'om_sent' } })
+    internals.client.im.message[replyMode === 'chat' ? 'create' : 'reply'] = request
+    const refresh = vi.fn().mockReturnValueOnce({ text: 'second' }).mockReturnValueOnce({ text: 'third' })
+    const pending = transport.sendReply({
+      chatId: 'oc_team', replyMode, replyToMessageId: 'om_msg', text: 'first', resolveRetryContent: refresh,
+    })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(await pending).toEqual({ messageId: 'om_sent' })
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls.map(([req]) => ['first', 'second', 'third'].find(label => req.data.content.includes(label))))
+      .toEqual(['first', 'second', 'third'])
+  })
+
+  it('skips an obsolete retry without falling through to create or returning a receipt', async () => {
+    vi.useFakeTimers()
+    const { transport, internals } = createTransport()
+    const message = internals.client.im.message
+    message.reply = vi.fn().mockResolvedValueOnce({ code: 99991403 }).mockResolvedValue({ code: 0 })
+    message.create = vi.fn()
+    const pending = transport.sendReply({
+      chatId: 'oc_team', replyMode: 'reply', replyToMessageId: 'om_msg', text: 'first',
+      resolveRetryContent: () => undefined,
+    })
+    await vi.advanceTimersByTimeAsync(900)
+    expect(await pending).toEqual({ retrySkipped: true })
+    expect(message.reply).toHaveBeenCalledOnce()
     expect(message.create).not.toHaveBeenCalled()
   })
 

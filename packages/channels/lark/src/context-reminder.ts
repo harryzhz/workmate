@@ -219,7 +219,7 @@ function formatQuotedMessageLines(input: LarkConversationContextInput): string[]
 function resolveReplyConstraintLine(input: LarkConversationContextInput): string | undefined {
   if (input.finalCollabRound) return undefined
   if (input.trigger === 'mention' && input.allowSilentEmptyReply !== true) {
-    return `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`
+    return `回复约束：用户已显式 @ 提及你，本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`（本轮已送达的普通提问卡按 pending 提示收尾）；若问题超出角色职责范围，请用一句话简短礼貌说明职责边界并拒答。`
   }
   if (input.trigger === 'active-thread') {
     if (input.includeFullGuide === false) {
@@ -237,10 +237,13 @@ function resolveReplyConstraintLine(input: LarkConversationContextInput): string
     input.allowSilentEmptyReply === false &&
     (input.trigger === 'p2p' || input.trigger === 'substitute' || input.trigger === 'listener')
   ) {
-    return `回复约束：本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`；若问题超出角色职责范围或暂无法处理，请用一句话简短直接说明原因。`
+    return `回复约束：本轮禁止静默、调用 \`workmate silence\` 或输出 \`${SILENT_REPLY_SENTINEL}\`（本轮已送达的普通提问卡按 pending 提示收尾）；若问题超出角色职责范围或暂无法处理，请用一句话简短直接说明原因。`
   }
   return undefined
 }
+
+const ORDINARY_QUESTION_NOTE =
+  '日常提问省略 `--timeout`，仅按用户明确要求或专项测试另设，勿用几秒超时提前结束。本轮普通提问卡已送达就算已回复，不再另发等待提醒或复述问题和选项。无其他输入或新信息时按 pending 提示收尾。保留新进展、风险和最终答复。'
 
 export function composeLarkContextReminder(input: LarkConversationContextInput): string {
   const attrs = buildLarkContextAttrs(input)
@@ -274,9 +277,13 @@ export function composeLarkContextReminder(input: LarkConversationContextInput):
   if (input.includeFullGuide !== false) {
     bodyLines.push(
       '飞书工具：发送本地图片/文件/卡片、长等待（如 `schedule`）前中途阶段播报、读取群或话题历史、查询本群成员 `open_id`（`<at id="ou_xxx">姓名</at>`）及管理提醒/定时任务，使用 `workmate` CLI（见 `workmate` 技能）；未开启过程消息时，默认仅将本轮最终回复发往飞书，请确保最终回复自包含完整结论。',
-      '交互确认：需要用户做单选/多选确认、一次性确认多个问题或补充自定义选项时，优先调用交互提问工具（`ask_question` / `AskUserQuestion` / `ask_user_question` 或 `workmate ask`）发送飞书交互卡片，避免只发纯文字选项让用户打字（简单是非追问除外）。普通提问返回 pending、ASK_PENDING 或等待超时时，原卡仍有效。停止依赖该决定的操作，结束本轮，不猜答案、不重问、不轮询。收到原卡回答后按实际选择续办，跳过不代表授权。',
+      '交互确认：需要用户做单选/多选确认、一次性确认多个问题或补充自定义选项时，优先调用交互提问工具（`ask_question` / `AskUserQuestion` / `ask_user_question` 或 `workmate ask`）发送飞书交互卡片，避免只发纯文字选项让用户打字（简单是非追问除外）。普通提问返回 pending、ASK_PENDING 或等待超时时，停止依赖答案的操作并结束本轮，不猜答案、不重问、不轮询。未确认送达时按工具提示说明可用入口。收到回答后按实际选择续办，跳过不代表授权。',
       FEISHU_PII_COMPLIANCE_NOTE,
     )
+  }
+
+  if (input.includeFullGuide !== false || (input.trigger && input.trigger !== 'peer-ask')) {
+    bodyLines.push(ORDINARY_QUESTION_NOTE)
   }
 
   if (bodyLines.length === 0) {

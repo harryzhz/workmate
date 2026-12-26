@@ -93,6 +93,7 @@ export {
   type LarkAskUserQuestionItem,
   type LarkAskUserResolutionStatus,
 } from './ask-user-cards.js'
+export { ASK_USER_DELIVERY_NOTICE, reconcileAskUserNotice } from './ask-user-feedback.js'
 export { DEFAULT_ASK_USER_TIMEOUT_MS, resolveAskUserTimeoutMs } from './ask-user-timeout.js'
 export {
   COT_MAX_EVENTS_PER_BATCH,

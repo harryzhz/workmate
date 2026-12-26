@@ -8,6 +8,11 @@ import type { FeishuApprovalServiceHost } from './approval-policy.js'
 const MAX_QUESTIONS_PER_BATCH = 16
 const MAX_OPTIONS_PER_QUESTION = 20
 
+export type PendingQuestionDelivery = { readonly executionId: string } & (
+  | { readonly delivered: true; readonly canSkipEmptyReply: boolean; readonly unconfirmedAtTimeout: boolean }
+  | { readonly delivered: false; readonly notice: string }
+)
+
 export interface PendingUserQuestionView {
   readonly id: string
   readonly sessionId: string
