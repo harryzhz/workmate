@@ -1,0 +1,47 @@
+import { readFile } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isTopLevelDocumentNavigation, matchesAnyAllowedAuthority, sendHtml, sendPlainText } from '../http-navigation-guard.js'
+import type { LiveService } from '../live/service.js'
+
+export const LIVE_PAGE = '/workmate-live'
+
+// Isolated from /api/workmate and the Owner session. GET only serves a static shell.
+// A handle opens one immutable answer. Page-local actions never write back.
+export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
+  options: {
+    origins: string[]
+    service: LiveService
+    read: (req: IncomingMessage, limit: number) => Promise<unknown>
+  }) {
+  const { origins, service } = options
+  const deny = () => sendPlainText(res, 403, 'Forbidden')
+  if (!matchesAnyAllowedAuthority(req.headers.host, origins)) return deny()
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.url === LIVE_PAGE + '?client') {
+      const script = await readFile(new URL('./live-page.js', import.meta.url))
+      res.writeHead(200, { 'content-type': 'application/javascript', 'cache-control': 'no-store',
+        'cross-origin-resource-policy': 'same-origin', 'x-content-type-options': 'nosniff' })
+      return res.end(req.method === 'HEAD' ? undefined : script)
+    }
+    if (!isTopLevelDocumentNavigation(req)) return deny()
+    return sendHtml(res, req.method, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate Live</title></head>
+      <body><main></main><script src="/workmate-live?client"></script></body></html>`, 200, {
+      contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    })
+  }
+  if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||
+      !origins.some(origin => origin && req.headers.origin === new URL(origin).origin &&
+        new URL(origin).host === req.headers.host)) return deny()
+  let body: unknown
+  try {
+    body = await options.read(req, 2048)
+  } catch {
+    return sendPlainText(res, 400, 'Invalid request')
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return deny()
+  const result = await service.sidebar(body as Record<string, unknown>)
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' })
+  res.end(JSON.stringify(result))
+}

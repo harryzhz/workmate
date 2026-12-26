@@ -51,6 +51,8 @@
     "dist/index.js",
     "dist/runtimes.js",
     "dist/client.js",
+    "dist/live-worker.cjs",
+    "dist/live-page.js",
     "dist/workmate.mjs",
     "skills/workmate/",
     "cordis.patch.yml",

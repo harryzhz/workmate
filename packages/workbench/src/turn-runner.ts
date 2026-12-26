@@ -31,6 +31,7 @@ const DEFAULT_REATTACH_IDLE_GRACE_MS = 1_500
 const DEFAULT_REATTACH_UNBOUND_TIMEOUT_MS = 5_000
 
 export interface RunTurnOptions {
+  readonly onLive?: (proposal: import('./turn-stream-collector.js').LiveProposal) => void
   readonly onIntermediate?: (text: string) => void | Promise<void>
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
@@ -132,7 +133,8 @@ export function runTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: ({ replyText }) => {
+      onComplete: ({ replyText, live }) => {
+        if (live) options.onLive?.(live)
         stopAdmission?.()
         resolve(replyText)
       },
@@ -282,14 +284,16 @@ export function reattachTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: (payload) =>
+      onComplete: (payload) => {
+        if (payload.live) options.onLive?.(payload.live)
         resolve({
           outcome: 'completed',
           replyText: payload.replyText,
           turn: payload.turn,
           silencedByTool: payload.silencedByTool,
           ...(payload.silenceReason ? { silenceReason: payload.silenceReason } : {}),
-        }),
+        })
+      },
       onError: reject,
     })
 

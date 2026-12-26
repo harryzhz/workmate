@@ -605,7 +605,7 @@ describe('PR-4A Module 3: SQLite slimming (3d retention, Migration 033 EXPLAIN Q
     const dataDir = makeTempDir('wm-pr4a-mig033-')
     const store = new LarkBridgeStore(dataDir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(41)
+      expect(store.getStorageStats().schemaVersion).toBe(42)
 
       const explainDetail = (sql: string, ...params: unknown[]): string => {
         const rows = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as never[])) as Array<{

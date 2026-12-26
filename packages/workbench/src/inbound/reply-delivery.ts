@@ -1,3 +1,5 @@
+import { directLive } from '../live.js'
+import { deliverLive, LiveDeliveryError } from '../live/delivery.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -112,6 +114,7 @@ interface PreparedNotice {
 
 interface BatchReplyOutcome {
   readonly notice?: PreparedNotice
+  readonly pendingQuestion: boolean
   readonly cardAlreadyDelivered: boolean
   readonly silencedItem: QueuedWorkerTurnItem | undefined
   readonly interceptedSilentSentinel: boolean
@@ -171,6 +174,7 @@ function resolveBatchReplyOutcome(
   const isSilentSkip = allowSilentTurn && !cardAlreadyDelivered && !hasFinalText && intermediateSentCount === 0
   return {
     notice,
+    pendingQuestion: !!pending,
     cardAlreadyDelivered,
     silencedItem,
     interceptedSilentSentinel,
@@ -913,6 +917,7 @@ export class TurnReplyDelivery {
         {
           startedMs,
           preparedModelLabel: input.preparedModelLabel,
+          pendingQuestion: outcome.pendingQuestion,
           notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem, { batchItems }),
           ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
           ...(explicitOriginHuman || deliveryItem.originHuman
@@ -944,6 +949,25 @@ export class TurnReplyDelivery {
       }
     } catch (err) {
       this.clearBatchPendingHandoffs(batchItems)
+      // Settlement already claimed the batch. A second claim in general error
+      // handling would drop this audit and a generic retry could duplicate text.
+      if (err instanceof LiveDeliveryError) {
+        const durationMs = Date.now() - startedMs
+        const target = { botId: bot.id, chatId: deliveryItem.msg.chatId, sessionId: acquired.sessionId }
+        this.host.store.recordEvent({
+          ...target, traceId: deliveryItem.traceId, routeKey: effectiveDecision.routeKey, durationMs,
+          kind: err.retired ? 'lifecycle' : 'error', summary: err.message,
+        })
+        if (!err.retired) this.host.store.recordMetric({
+          ...target, chatType: deliveryItem.msg.chatType, trigger: effectiveDecision.trigger,
+          agentPreset: effectiveDecision.agentPreset, latencyMs: durationMs, kind: 'error',
+          errorSummary: err.message, errorCode: inferErrorCodeFromSummary(err.message),
+        })
+        const settlement = err.retired
+          ? this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey)
+          : this.computePostSettleDisposition(acquired, effectiveDecision, false)
+        return { cancelled: true, settlement }
+      }
       if (!isLarkMessageRecalledError(err)) throw err
       deliveryItem.activeTurn.reactionRemoved = true
       this.host.store.recordEvent({
@@ -1620,6 +1644,7 @@ export class TurnReplyDelivery {
     collabMeta?: {
       readonly notice?: ReplyNotice
       readonly preparedModelLabel?: string
+      readonly pendingQuestion?: boolean
       readonly startedMs?: number
       readonly senderName?: string
       readonly originHuman?: PeerCollabOriginHuman
@@ -1668,9 +1693,19 @@ export class TurnReplyDelivery {
       cardBot.replyFooterEnabled && cardBot.replyFooterModel
         ? collabMeta?.preparedModelLabel ?? await this.formatReplyModelLabel(decision)
         : ''
+    const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
+    const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision, this.host.store)
+    const live = item && item.msg === msg && request && (item.activeTurn.live || request !== 'auto')
     const sessionUrl = this.host.sessionWebUrl(sessionId)
     const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
-    const transmission = await sendReplyWithCardFallback({
+    const transmission = live ? await deliverLive({
+      service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
+      transport, replyMode: decision.replyMode, text, empty: request === 'empty',
+      signal: AbortSignal.any([item.cancelController.signal, this.host.shutdownSignal]),
+      cancelled: () => this.registry.isTurnRecalled(bot.id, item),
+      record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
+    }) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       botId: bot.id,
       transport,

@@ -59,6 +59,19 @@ export async function buildWorkmateRootBundle() {
 
   mkdirSync(distDir, { recursive: true })
 
+  // The guest compiler and VM never load into the host process or the browser.
+  await build({
+    entryPoints: [resolve(repoRoot, 'packages/workbench/src/live/worker.ts')],
+    outfile: resolve(distDir, 'live-worker.cjs'),
+    bundle: true, format: 'cjs', platform: 'node', target: ['node22'],
+  })
+  await build({
+    entryPoints: [resolve(repoRoot, 'packages/ui/src/live/page.tsx')],
+    outfile: resolve(distDir, 'live-page.js'),
+    bundle: true, format: 'iife', platform: 'browser', target: ['es2022'],
+    minify: true, jsx: 'automatic', plugins: [workspaceAliasPlugin],
+  })
+
   // 1. Bundle Host plugin (`@workmate/workbench` + `@workmate/brand` + `@workmate/channel-lark`)
   await build({
     entryPoints: [workbenchEntry],

@@ -16,9 +16,12 @@
     }
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
     "@workmate/brand": "workspace:*",
     "@workmate/channel-lark": "workspace:*",
-    "@workmate/live": "workspace:*"
+    "@workmate/live": "workspace:*",
+    "quickjs-emscripten-core": "0.32.0",
+    "sucrase": "3.35.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0 || ^4.2.0-alpha.2",

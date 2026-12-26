@@ -259,7 +259,7 @@ export function GroupConfigDialog({
     runtimes, models, profileRevision,
   )
 
-  if (!target || !draft) return null
+  if (!target || !draft || draft.botId !== target.botId || draft.chatId !== target.chatId) return null
   const patch = (p: Partial<GroupConfig>) => setDraft((prev) => (prev ? { ...prev, ...p } : prev))
   const profileViewRuntime = profileView ? runtimes.find((r) => r.id === profileView.runtimeId) : undefined
   const inheritedSummary = bot
@@ -532,7 +532,15 @@ export function GroupConfigDialog({
         />
       )}
 
-      {section === 'experimental' && (
+      {section === 'experimental' && <>
+        <GroupTitle>交互式回答</GroupTitle>
+        <SettingRow title="WorkMate Live" desc="仅影响这位数字伙伴在本群的交互式回答。关闭后，已有回答保留文字。">
+          <SelectMenu
+            value={draft.liveEnabled ?? 'inherit'}
+            options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.live ? 'on' : 'off')}
+            onChange={(liveEnabled) => patch({ liveEnabled })}
+          />
+        </SettingRow>
         <GroupCollabSection
           bot={bot}
           value={draft.collab}
@@ -583,7 +591,7 @@ export function GroupConfigDialog({
             patch({ collab })
           }}
         />
-      )}
+      </>}
     </ConfigDialog>
   )
 }

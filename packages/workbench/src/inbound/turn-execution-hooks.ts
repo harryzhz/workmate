@@ -119,6 +119,9 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
 
   return {
     signal: host.shutdownSignal,
+    onLive: (proposal) => {
+      if (batchItems.length === 1 && !isSuppressed() && !host.isDisposed()) latestItem.activeTurn.live = proposal
+    },
     cancelSignal,
     ...(cotController
       ? {

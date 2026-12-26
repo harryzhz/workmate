@@ -28,6 +28,7 @@ import {
 import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
 import { resolveQuestionMember } from './ask-user-resume.js'
+import { LiveService } from './live/service.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
@@ -143,6 +144,7 @@ export class LarkBridgeManager {
   readonly dreaming: DreamingService
   readonly reminders: ProactiveReminderService
   readonly approvals: FeishuApprovalService
+  readonly liveAnswers: LiveService
   readonly questions: FeishuAskUserService
   readonly platform: LarkPlatformManager
   readonly cliAuth: CliAuthEndpoint
@@ -244,6 +246,10 @@ export class LarkBridgeManager {
     })
     const notifyActivityChange = () => this.drain.notifyWaitersIfQuiescent()
 
+    this.liveAnswers = new LiveService({
+      store, signal: this.shutdownController.signal,
+      origin: () => this.getAdvertisedWebOrigin(),
+    })
     this.connections = new BotConnectionPool({
       ctx,
       store,
@@ -520,6 +526,7 @@ export class LarkBridgeManager {
     })
 
     this.inbound = new InboundPipeline({
+      liveAnswers: this.liveAnswers,
       cancelQuestions: (scope) => this.questions.cancelMatching(scope),
       pendingQuestionForTurn: (sid, turnId) => this.questions.pendingQuestionForTurn(sid, turnId),
       ctx,

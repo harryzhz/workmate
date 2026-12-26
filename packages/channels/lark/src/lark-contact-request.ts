@@ -1,21 +1,24 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { defaultHttpInstance, type HttpInstance } from '@larksuiteoapi/node-sdk'
 
-export interface LarkContactRequest {
+interface RequestBudget {
   readonly signal: AbortSignal
   readonly deadlineMs: number
 }
+export type LarkContactRequest = RequestBudget
 
-// The generated contact.user.get drops extra request options. Scope the SDK's
-// HTTP adapter instead, including its token POST on a cache miss.
+// Generated SDK methods discard extra request options. Scope the HTTP adapter
+// (including a token POST on cache miss) without changing global Axios defaults.
 export const contactRequest = new AsyncLocalStorage<LarkContactRequest>()
+export const replyRequest = new AsyncLocalStorage<RequestBudget>()
 
 function requestOptions() {
-  const request = contactRequest.getStore()
+  const contact = contactRequest.getStore()
+  const request = contact ?? replyRequest.getStore()
   if (!request) return
   request.signal.throwIfAborted()
   const timeout = request.deadlineMs - Date.now()
-  if (timeout <= 0) throw new Error('通讯录身份核验超时')
+  if (timeout <= 0) throw new Error(contact ? '通讯录身份核验超时' : '回复请求超时')
   return { signal: request.signal, timeout }
 }
 

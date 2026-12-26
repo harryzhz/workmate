@@ -3,7 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
-import { publicReplyBlocks } from '@workmate/live'
+import { publicReplyBlocks, readProgram } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnSilenceTracker,
@@ -323,6 +323,8 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
   return ''
 }
 
+export interface LiveProposal { program: string; seq: number }
+
 /**
  * Separates tool-accompanied commentary from standalone non-tool replies and a
  * turn's terminal response:
@@ -338,6 +340,12 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
  *   notes never pollute the final reply.
  */
 export class TurnFinalReplyTracker {
+  private proposal?: LiveProposal
+
+  liveProposal() {
+    return this.retryTexts.length ? undefined : this.proposal
+  }
+
   private pendingFinalText = ''
   private pendingFinalKind: 'none' | 'substantive' | 'wait' = 'none'
   private pendingFinalMirroredToCot = false
@@ -440,6 +448,7 @@ export class TurnFinalReplyTracker {
   }
 
   onEvent(event: SessionEvent): void {
+    if (event.type === 'assistant/message' || event.type === 'tool/call') this.proposal = undefined
     if (event.type === 'tool/result') {
       const callId = extractToolCallIdFromEvent(event)
       if (callId) {
@@ -563,6 +572,9 @@ export class TurnFinalReplyTracker {
       this.setPendingFinal(standaloneText, 'wait', true)
       return
     }
+    const seq = eventSeqOf(event)
+    const program = readProgram(texts.join('\n'))
+    if (program && seq !== undefined) this.proposal = { program, seq }
     this.setPendingFinal(standaloneText, this.onStandaloneReply ? 'none' : 'substantive', false)
   }
 
@@ -624,6 +636,7 @@ export function releaseSessionTurn(sessionId: string, turn: number | undefined):
 export type TurnStreamPhase = 'running' | 'flushing' | 'settled'
 
 export interface TurnStreamCompletedPayload {
+  readonly live?: LiveProposal
   readonly replyText: string
   readonly turn: number
   readonly silencedByTool: boolean
@@ -1248,6 +1261,7 @@ export class TurnStreamCollector {
         this.cleanup()
         this.options.onComplete({
           replyText: finalReply,
+          live: reason.kind === 'completed' ? this.tracker.liveProposal() : undefined,
           turn: completedTurn,
           silencedByTool: this.silenceTracker.silencedByTool,
           ...(this.silenceTracker.silenceReason

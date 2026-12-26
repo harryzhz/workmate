@@ -7,7 +7,7 @@ import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { liveReminder, liveScope } from '../src/live.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 
-const bot = { id: 'test', enabled: true, experimental: { live: true } } as LarkBotConfig
+const bot = { id: 'test', enabled: true, groupAccessMode: 'all_joined', experimental: { live: true } } as LarkBotConfig
 const id = 'test-session'
 
 describe('Live admission and delivery', () => {
@@ -24,8 +24,8 @@ describe('Live admission and delivery', () => {
 
   it('requires Owner access and rechecks the current bot and ownership on every read', async () => {
     const store = {
-      getBindingBySessionId: vi.fn(() => ({ sessionId: id, botId: bot.id })),
-      getManagedSession: vi.fn(() => ({ sessionId: id, botId: bot.id })),
+      getBindingBySessionId: vi.fn(() => ({ sessionId: id, botId: bot.id, chatId: 'room' })),
+      getManagedSession: vi.fn(() => ({ sessionId: id, botId: bot.id, chatId: 'room' })),
       getBot: vi.fn(() => bot),
     }
     const manager = { recordApiTiming: vi.fn(), store } as unknown as LarkBridgeManager
@@ -35,10 +35,10 @@ describe('Live admission and delivery', () => {
     expect((await read('cli')).status).toBe(403)
     expect((await read('lark-viewer')).status).toBe(403)
     expect(store.getBot).not.toHaveBeenCalled()
-    expect((await read('owner')).payload).toEqual({ ok: true, scope: liveScope(bot, id) })
+    expect((await read('owner')).payload).toEqual({ ok: true, scope: liveScope(bot, id, { botId: bot.id, chatId: 'room', chatType: 'group' }) })
     store.getBot.mockReturnValueOnce({ ...bot, enabled: false })
     expect((await read('owner')).payload).toEqual({ ok: true, scope: null })
-    store.getManagedSession.mockReturnValueOnce({ sessionId: id, botId: 'other' })
+    store.getManagedSession.mockReturnValueOnce({ sessionId: id, botId: 'other', chatId: 'room' })
     expect((await read('owner')).payload).toEqual({ ok: true, scope: null })
   })
 

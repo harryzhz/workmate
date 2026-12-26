@@ -1,4 +1,7 @@
 import { verifiedSamples } from './samples.js'
+export * from './program.js'
+export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
+import { PROGRAM_FENCE } from './program.js'
 export const LIVE_FENCE = 'workmate-live'
 export const HISTORY_FENCE = 'workmate-history'
 export const LIMIT = { backlog: 1_000_000_000, rate: 10_000_000, groups: 10_000, minutes: 1440 }
@@ -85,6 +88,8 @@ function splitAnswer(raw: string) {
   let outer: { char: string; size: number; reserved: boolean; header: string; start: number } | undefined
   let keepFrom = 0
   const visible: string[] = []
+  let program = ''
+  let programs = 0
   let base = ''
   let samples = ''
   let plans = 0
@@ -97,6 +102,7 @@ function splitAnswer(raw: string) {
       if (marker[0] !== outer.char || marker.length < outer.size || rest.trim()) continue
       if (outer.reserved) {
         keepFrom = end
+        if (outer.header === '```' + PROGRAM_FENCE) program = raw.slice(outer.start, offset).trim()
         if (end - outer.start <= MAX_BLOCK) {
           if (outer.header === '```' + LIVE_FENCE) base = raw.slice(outer.start, offset)
           if (outer.header === '```' + HISTORY_FENCE) samples = raw.slice(outer.start, offset)
@@ -106,16 +112,24 @@ function splitAnswer(raw: string) {
       continue
     }
     const name = rest.trim().split(/[ \t]/, 1)[0]?.toLowerCase()
-    const reserved = name === LIVE_FENCE || name === HISTORY_FENCE
+    const reserved = name === PROGRAM_FENCE || name === LIVE_FENCE || name === HISTORY_FENCE
     outer = { char: marker[0]!, size: marker.length, reserved, header: line.trim(), start: end }
     if (!reserved) continue
     visible.push(raw.slice(keepFrom, offset))
     keepFrom = raw.length // A truncated private block must never spill into a fallback post.
     if (name === LIVE_FENCE) plans++
+    else if (name === PROGRAM_FENCE) programs++
     else histories++
   }
   visible.push(raw.slice(keepFrom))
-  return { base, samples, plans, histories, text: visible.join('') }
+  return { program, programs, base, samples, plans, histories, text: visible.join('') }
+}
+
+export function readProgram(raw: string): string | undefined {
+  if (raw.length > MAX_LIVE_ANSWER || !raw.includes(PROGRAM_FENCE)) return undefined
+  const { program, programs, plans, histories } = splitAnswer(raw)
+  if (programs === 1 && !plans && !histories && program && program.length <= 16384) return program
+  return undefined
 }
 
 const hasReservedName = (text: string) => /workmate-(?:live|history)/i.test(text)
@@ -143,9 +157,10 @@ export function publicReplyBlocks(texts: string[]): string[] {
 
 export function publicReply(raw: string): string {
   if (!hasReservedName(raw)) return raw
-  const { plans, histories, text } = splitAnswer(raw)
-  if (!plans && !histories) return raw
+  const { plans, histories, programs, text } = splitAnswer(raw)
+  if (!plans && !histories && !programs) return raw
   const summary = trimReplyEdges(text)
+  if (!summary && programs) return 'WorkMate Live · 交互演示'
   if (!summary) return '推演数据不完整，请补充积压、流入和处理速率后重试。'
   // Even a rejected card must fit one ordinary post, including the existing footer.
   return summary.length <= 2000 ? summary : summary.slice(0, 1999).replace(/[\uD800-\uDBFF]$/, '') + '…'

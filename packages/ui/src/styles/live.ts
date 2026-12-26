@@ -68,4 +68,99 @@ export const LIVE_CSS = `
 @media (prefers-reduced-motion: no-preference) {
   .wm-live-flow i { transition: width .32s ease-out; }
 }
+.wm-live.wm-program {
+  --live-ink: var(--dsw-alias-label-primary);
+  --live-tint: color-mix(in srgb, var(--live-ink) 4%, var(--live-paper));
+  --live-action: color-mix(in srgb, var(--dsw-alias-accent-primary, var(--live-accent)) 78%, var(--live-ink));
+  display: grid; gap: 16px; align-content: start; padding-block: 10px; max-width: 800px; margin-inline: auto;
+}
+.wm-program-header { padding-bottom: 14px; border-bottom: 1px solid var(--live-rule); }
+.wm-program-header strong { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--live-ink); }
+.wm-program-header strong::before { content: ''; height: 14px; width: 4px; border-radius: 4px;
+  background: var(--live-action); transform: skew(-18deg); margin-inline: 3px 6px;
+  box-shadow: 6px 0 color-mix(in srgb, var(--live-action) 54%, transparent); }
+.wm-program .wm-program-header button:not(.fb-seg-tab) {
+  color: var(--live-muted); font-size: 12px; min-height: 30px; padding: 3px 12px;
+}
+.wm-program:has(.wm-program-view[aria-busy=true]) .wm-program-header strong::before { opacity: .55; }
+.wm-program-view { overflow: auto; padding: 4px; margin: -4px; }
+.wm-program-view :is(section,div):not(.wm-live-actions) { display: grid; gap: 16px; align-content: start; }
+.wm-program-view h3 { color: var(--live-ink); font-size: clamp(21px, 4cqi, 28px); line-height: 1.25; letter-spacing: -.025em; }
+.wm-program-view p { margin: 0; line-height: 1.6; color: var(--live-muted); }
+.wm-program-view :is(h3,p) + p { margin-top: -8px; }
+.wm-program-view strong { color: var(--live-ink); font-weight: 650; }
+.wm-program-view :is(ul,ol) { margin: 0; padding-inline-start: 1.4em; }
+.wm-program-view svg { display: block; color: var(--live-ink); fill: currentColor; width: 100%;
+  max-height: min(38vh, 290px); height: auto; }
+.wm-program-view svg text { font-family: var(--dsw-font-family); }
+.wm-program-view table { width: 100%; border-collapse: collapse; text-align: start; }
+.wm-program-view :is(th,td) { text-align: start; padding: 8px; border-bottom: 1px solid var(--live-rule); }
+.wm-program-view th { font-size: 12px; color: var(--live-muted); font-weight: 550; }
+.wm-program-view .wm-live-actions { gap: 8px; }
+.wm-program-view .wm-live-grid > div:not(.wm-live-actions) { gap: 6px; }
+.wm-program-view .wm-live-grid > div:not(.wm-live-actions) p { margin: 0; }
+.wm-program-view .wm-live-grid > div:not(.wm-live-cell,.wm-live-actions) {
+  padding: clamp(10px, 3cqi, 18px); border-radius: 12px; background: var(--live-tint);
+}
+.wm-program-view .wm-live-cell {
+  background: color-mix(in srgb, var(--cell-color) 16%, var(--live-paper));
+  color: color-mix(in srgb, var(--cell-color) 55%, var(--live-ink));
+  border-radius: 10px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cell-color) 36%, transparent);
+  line-height: 1.25; font-size: 13px;
+}
+.wm-program-view .wm-live-cell strong { font-size: 18px; }
+.wm-program-view .wm-live-grid > .wm-live-cell:not(.wm-live-actions) { gap: 3px; }
+.wm-program-view .wm-live-actions > :is(.wm-metric,.wm-swatch,.wm-range,.wm-meter,.wm-number) { flex: 1 1 82px; }
+.wm-program-view .wm-live-actions > .wm-range { flex-basis: 175px; }
+.wm-program-view div:is(.wm-metric,.wm-swatch,.wm-meter):not(.wm-live-actions) { gap: 6px; }
+.wm-program-view .wm-metric { align-self: stretch; }
+.wm-metric > span, .wm-swatch .wm-live-row, .wm-meter .wm-live-row { font-size: 13px; color: var(--live-muted); }
+.wm-metric b { font-size: clamp(26px, 5.5cqi, 42px); line-height: 1.12; font-weight: 610; letter-spacing: -.03em; }
+.wm-metric b small { margin-inline-start: 5px; font-size: .47em; letter-spacing: normal; font-weight: 500; }
+.wm-program-view .wm-live-actions:has(> .wm-metric) {
+  padding: clamp(12px, 3cqi, 20px); background: var(--live-tint); border-radius: 16px;
+}
+.wm-program-view .wm-live-actions .wm-metric b { font-size: clamp(22px, 4.2cqi, 32px); }
+.wm-program-view .wm-swatch > span:first-child { display: block; min-height: 84px; height: clamp(105px, 30cqi, 188px);
+  border-radius: 16px; box-shadow: inset 0 0 0 1px var(--live-rule); }
+.wm-swatch .wm-live-row { flex-wrap: wrap; gap: 4px 8px; }
+.wm-swatch code { background: none; color: var(--live-ink); padding: 0; font-size: 13px; }
+.wm-program-view progress { appearance: none; display: block; width: 100%; height: 7px; border: 0;
+  border-radius: 5px; overflow: hidden; background: var(--live-rule); accent-color: var(--live-action); }
+.wm-program-view progress::-webkit-progress-bar { background: transparent; }
+.wm-program-view progress::-webkit-progress-value { background: var(--live-action); border-radius: 5px; }
+.wm-program-view progress::-moz-progress-bar { background: var(--live-action); }
+.wm-program-view :is(.wm-number,.wm-range) { display: grid; align-items: center; gap: 2px; font-weight: 530; }
+.wm-program-view .wm-number { grid-template-columns: 1fr minmax(68px, 110px) auto; gap: 8px; }
+.wm-program-view .wm-number input { text-align: end; padding: 7px 10px; border-radius: 9px; }
+.wm-program-view output { flex: none; max-width: 50%; color: var(--live-action); font-weight: 620; text-align: end; }
+.wm-program-view .wm-range input[type=range] { margin: 0; accent-color: var(--live-action); color: var(--live-action); }
+.wm-range-scale { display: flex; justify-content: space-between; position: relative; font-size: 11px;
+  color: var(--live-muted); font-weight: 450; line-height: 1.1; }
+.wm-range-scale i { width: 1px; height: 4px; position: absolute; background: var(--live-rule); }
+.wm-program button:not(.fb-seg-tab) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; min-height: 36px;
+  font-weight: 540; padding: 6px 14px; }
+.wm-program button.wm-primary:not(.fb-seg-tab) { background: var(--live-ink); border-color: var(--live-ink); color: var(--live-paper); }
+.wm-program button.wm-primary:not(:disabled):hover { background: color-mix(in srgb, var(--live-ink) 85%, var(--live-paper)); }
+.wm-program button[aria-pressed=true]:not(.fb-seg-tab) { background: color-mix(in srgb, var(--live-action) 11%, var(--live-paper));
+  border-color: color-mix(in srgb, var(--live-action) 52%, transparent); color: var(--live-action); }
+.wm-program-view button:not(:disabled):active { transform: scale(.975); }
+.wm-program summary { color: var(--live-muted); font-size: 13px; cursor: pointer; padding-block: 3px; }
+.wm-program details[open] > summary { color: var(--live-ink); margin-bottom: 8px; }
+.wm-program details p { font-size: 13px; margin-block: 0; }
+@container live (max-width: 420px) {
+  .wm-program-view .wm-live-grid { gap: 6px !important; }
+  .wm-program-view .wm-live-grid:has(> label:nth-of-type(2)) { grid-template-columns: minmax(0, 1fr) !important; }
+  .wm-program-view .wm-live-grid > .wm-live-cell { padding: 7px 2px !important; font-size: 12px; }
+  .wm-program-view :is(section,div):not(.wm-live-actions) { gap: 13px; }
+  .wm-program-view .wm-live-actions:has(> .wm-metric) { gap: 12px 4px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wm-program-view button { transition: transform .14s; }
+  .wm-swatch > span:first-child { transition: background-color .18s; }
+  .wm-program-view progress::-webkit-progress-value { transition: width .18s; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wm-program-view button:not(:disabled):active { transform: none; }
+}
 `

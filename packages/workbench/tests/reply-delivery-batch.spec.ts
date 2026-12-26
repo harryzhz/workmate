@@ -246,6 +246,66 @@ function createHarness(options: {
   }
 }
 
+describe('single Live post delivery', () => {
+  it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected'])(
+    'keeps the link out of cards and requires a receipt (%s)', async mode => {
+      const bot = makeBot({ experimental: { live: true } })
+      const h = createHarness({ bot })
+      const item = h.makeItem()
+      Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
+      Object.assign(item.decision, { userText: mode === 'auto' ? '估算' : mode === 'empty' ? '/live' : '/live 估算', useCard: true })
+      item.activeTurn.live = { seq: 9, program: 'private-program' }
+      const delivered = vi.fn(() => true)
+      const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
+        { post: { link: '打开交互' }, delivered, available: () => true })
+      Object.assign(h.host, {
+        liveAnswers: { prepare },
+        pendingQuestionForTurn: () => mode === 'question'
+          ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
+      })
+      Object.assign(h.transport, { state: { cardCallback: { status: 'missing' } } })
+      const send = vi.mocked(h.transport.sendReply)
+      if (mode === 'rejected') send.mockImplementationOnce(async options => {
+        options.onAttemptState?.('rejected')
+        throw Error('rejected')
+      })
+      send.mockImplementation(async () => {
+        if (mode === 'stopped') item.cancelController.abort()
+        return mode === 'unknown' ? {} : { messageId: 'delivered' }
+      })
+      const settle = () => h.delivery.settleBatchReply({
+        bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(), batchItems: [item],
+        effectiveDecision: item.decision, replyText: '公开说明', startedMs: Date.now(),
+      })
+      await settle()
+      await settle()
+      expect(send).toHaveBeenCalledTimes(mode === 'rejected' ? 2 : 1)
+      expect(JSON.stringify(send.mock.calls)).not.toContain('private-program')
+      const payload = send.mock.calls.at(-1)![0]
+      if (mode === 'question') {
+        expect(prepare).not.toHaveBeenCalled()
+        expect(JSON.stringify(payload.card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+        return
+      }
+      expect(payload.card).toBeUndefined()
+      if (mode === 'explicit' || mode === 'auto') {
+        expect(payload.post).toEqual({ link: '打开交互' })
+        expect(delivered).toHaveBeenCalledExactlyOnceWith('delivered')
+      } else {
+        expect(delivered).not.toHaveBeenCalled()
+        if (mode === 'stopped' || mode === 'unknown') {
+          expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+            kind: mode === 'stopped' ? 'lifecycle' : 'error',
+          }))
+          return
+        }
+        expect(JSON.stringify(payload.post)).toContain(mode === 'empty' ? '想探索什么' : '公开说明')
+        expect(JSON.stringify(payload.post)).not.toContain('打开交互')
+      }
+      expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
+    })
+})
+
 async function startQuestionTurn(
   delivery: 'failed' | 'unconfirmed' | 'delivered',
   trigger: 'mention' | 'active-thread' | 'listener',

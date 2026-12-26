@@ -1,14 +1,19 @@
 import { useSyncExternalStore } from 'react'
 import { bridgeApi } from '../api.js'
 
+export interface LiveAccess {
+  scope: string | null
+  legacy?: { scope: string; botId: string; appId: string; chatType: 'group' | 'p2p'; chatId: string }
+}
+
 // Only mounted proposals subscribe. One request per visible session, irrespective of answer count.
 function sessionAccess(id: string) {
-  let current: string | null = null
+  let current: LiveAccess | null = null
   let request: AbortController | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   const listeners = new Set<() => void>()
-  function publish(value: string | null) {
-    if (current === value) return
+  function publish(value: LiveAccess | null) {
+    if (JSON.stringify(current) === JSON.stringify(value)) return
     current = value
     for (const listener of listeners) listener()
   }
@@ -28,7 +33,7 @@ function sessionAccess(id: string) {
     timer = setTimeout(() => controller.abort(), 8000)
     try {
       const value = await bridgeApi.liveScope(id, controller.signal)
-      if (request === controller) publish(controller.signal.aborted ? null : value)
+      if (request === controller) publish(controller.signal.aborted || !value?.scope ? null : value)
     } catch {
       // A denied, disconnected or older host only supports the text answer.
       if (request === controller) publish(null)

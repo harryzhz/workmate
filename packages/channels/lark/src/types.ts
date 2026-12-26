@@ -913,6 +913,7 @@ export const LarkGroupConfigSchema = z.preprocess(
     topicStatusReaction: z.enum(['inherit', 'on', 'off']).default('inherit'),
     topicBoardEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
     topicChatTabEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    liveEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
     signatureMode: z.enum(['inherit', 'custom', 'off']).default('inherit'),
     signature: z.string().default(''),
 
@@ -1402,6 +1403,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveLiveEnabled,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,

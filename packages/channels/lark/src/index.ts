@@ -630,6 +630,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveLiveEnabled,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,
@@ -691,3 +692,5 @@ export {
   type TierRoutingTierConfig,
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
+
+export { livePost } from './live-post.js'

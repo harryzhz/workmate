@@ -39,6 +39,7 @@ import { CHAT_TOPIC_BOARD_PINS_MIGRATION } from './034-chat-topic-board-pins.js'
 import { CHAT_TOPIC_BOARD_SENDER_MIGRATION } from './035-chat-topic-board-sender.js'
 import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
 import { TOPIC_CLOSURE_MIGRATION } from './041-topic-closure.js'
+import { LIVE_ANSWERS_MIGRATION } from './042-live-answers.js'
 
 export type { SqlMigration }
 export {
@@ -79,6 +80,7 @@ export {
   CHAT_TOPIC_BOARD_SENDER_MIGRATION,
   UNVERIFIED_BOARD_APP_MIGRATION,
   TOPIC_CLOSURE_MIGRATION,
+  LIVE_ANSWERS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -119,6 +121,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   CHAT_TOPIC_BOARD_SENDER_MIGRATION,
   UNVERIFIED_BOARD_APP_MIGRATION,
   TOPIC_CLOSURE_MIGRATION,
+  LIVE_ANSWERS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -144,6 +147,7 @@ export const ENTITY_TABLE_NAMES = [
   'chat_topic_boards',
   'chat_topic_board_pins',
   'outbound_card_contents',
+  'live_answers',
 ] as const
 
 export type EntityTableName = (typeof ENTITY_TABLE_NAMES)[number]

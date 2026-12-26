@@ -8,6 +8,7 @@ import {
   EXTERNAL_SESSION_ID_HEADER,
   OPERATOR_TOKEN_HEADER,
 } from './cli-support.js'
+import { LIVE_PAGE, serveLivePage } from './routes/live-page.js'
 import { LARK_CONSOLE_LOGIN_PATH, handleConsoleLogin } from './console-login.js'
 import {
   DEFAULT_MAX_BODY_BYTES,
@@ -173,6 +174,13 @@ async function handlePublicNavigationEndpoint(
     })
     return true
   }
+  if (requestPath === LIVE_PAGE) {
+    await serveLivePage(req, res, {
+      origins: [manager.getLiveWebOrigin(), advertisedOrigin],
+      service: manager.liveAnswers, read: readJsonBody,
+    })
+    return true
+  }
   if (requestPath === WORKMATE_CHAT_BOARD_PATH) {
     if (!manager.topicBoardViewer) {
       sendJson(res, 503, { ok: false, error: 'topic_board_viewer_unavailable' })
@@ -278,6 +286,7 @@ export function createLarkNavigationRequestHandler(
     if (
       requestPath !== LARK_SESSION_OPEN_PATH &&
       requestPath !== LARK_CONSOLE_LOGIN_PATH &&
+      requestPath !== LIVE_PAGE &&
       requestPath !== WORKMATE_CHAT_BOARD_PATH &&
       requestPath !== WORKMATE_PUBLIC_CHAT_BOARD_API_PATH
     ) {
