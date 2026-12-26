@@ -1,4 +1,6 @@
+import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -11,9 +13,8 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { LiveService } from '../src/live/service.js'
-import { LiveStream } from '../src/live/stream.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
-import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
+import { cancelTurnsByUserRequest, createUserCancelAbortError } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
 import { FeishuAskUserService } from '../src/ask-user-service.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
@@ -256,7 +257,7 @@ async function startedPreview(inseparable = false) {
   const bot = makeBot({ experimental: { live: true } })
   const h = createHarness({ bot })
   const item = h.makeItem()
-  const { msg, activeTurn, cancelController, decision } = item
+  const { msg, cancelController, decision } = item
   Object.assign(msg, { botId: bot.id, larkAppId: bot.larkAppId })
   Object.assign(decision, { userText: '/live 估算用时', useCard: true })
   const acquired = makeAcquired()
@@ -273,11 +274,21 @@ async function startedPreview(inseparable = false) {
     transport: () => h.transport }
   const service = new LiveService(host)
   Object.assign(h.host, { liveAnswers: service })
-  const stream = new LiveStream({
-    service, session: acquired.sessionId, signal: cancelController.signal, bot, msg,
-    transport: h.transport, replyMode: decision.replyMode, suppressed: () => activeTurn.cancelledByRecall, warn: vi.fn(),
+  const batchItems = [item]
+  onTestFinished(h.registry.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId,
+    cancelController, { routeKey: decision.routeKey }))
+  const linked = h.registry.createBatchCancelBinding(bot.id, () => batchItems)
+  const { executingTurnCtx } = assembleBatchExecutionEnvelope({
+    bot, batchItems, latestItem: item, effectiveDecision: decision, cancelSignal: linked.signal,
   })
-  activeTurn.liveStream = stream
+  const hooks = createTurnExecutionHooks({
+    ...h, bot, decision, batchItems, latestItem: item, sessionId: acquired.sessionId, executingTurnCtx,
+    cancelSignal: linked.signal, isSilenced: () => false, onRoutePromoted: vi.fn(),
+    isBatchCancelled: () => linked.signal.aborted || !!h.registry.evaluateBatchCancellation(bot.id, batchItems, {
+      createUserCancelError: createUserCancelAbortError, pruneRecalled: false,
+    }).abortedError,
+  })
+  const stream = hooks.liveStream!
   const source = `// live:publish
 function view(s) {
   s.rate ??= 3
@@ -310,7 +321,17 @@ function view(s) {
   expect(JSON.stringify(patch.mock.calls[0]![1])).toContain('需要 3 小时')
   stream.observe({ type: 'end', attemptId: 'attempt',
     outcome: { kind: 'committed', eventType: 'assistant/message', seq } } as never, 9)
-  activeTurn.live = { program: readProgram(raw)!, seq }
+  hooks.onLive!({ program: readProgram(raw)!, seq })
+  // Mirror runBatchTurnWithNativeSwarmGuard's finally, before settleBatchReply.
+  linked.dispose()
+  const stop = async () => {
+    const result = await cancelTurnsByUserRequest(h.host, h.registry, h.delivery, {
+      botId: bot.id, chatId: msg.chatId, chatType: msg.chatType, routeKey: decision.routeKey,
+    })
+    expect(result.cancelledTurns).toBe(1)
+    expect(cancelController.signal.aborted).toBe(true)
+    expect(linked.signal.aborted).toBe(false)
+  }
   const settle = () => h.delivery.settleBatchReply({
     bot, transport: h.transport, groupConfig: undefined, acquired, batchItems: [item], effectiveDecision: decision,
     replyText: raw, startedMs: Date.now(),
@@ -331,7 +352,7 @@ function view(s) {
     const reopened = new LiveService(host)
     expect((await reopened.owner(acquired.sessionId, seq, { op: 'read' })).snapshot).toEqual(snapshot)
   }
-  return { settle, send, patch, click, read, checkSaved, audit, summary, item, service, bot, mocks: h.mocks }
+  return { settle, stop, send, patch, click, read, checkSaved, audit, summary, item, service, bot, mocks: h.mocks }
 }
 
 describe('settlement of a published Live reply', () => {
@@ -463,13 +484,18 @@ describe('settlement of a published Live reply', () => {
   })
 
   describe.each(['text', 'pointer'])('Live %s follow-up', mode => {
-    async function pendingFollowUp() {
+    async function prepareFollowUp() {
       const h = await startedPreview()
       h.item.activeTurn.pendingHandoff = {
         targetOpenId: 'peer', targetName: 'peer', mode: 'local', summary: 'pending',
         artifacts: [], files: [], stagedAtMs: Date.now(),
       }
       h.patch.mockRejectedValueOnce(mode === 'text' ? { code: 230025 } : Error('connection lost'))
+      return h
+    }
+
+    async function pendingFollowUp() {
+      const h = await prepareFollowUp()
       const started = Promise.withResolvers<AbortSignal>()
       const receipt = Promise.withResolvers<{ messageId: string }>()
       h.send.mockImplementationOnce(options => {
@@ -480,11 +506,60 @@ describe('settlement of a published Live reply', () => {
       return { ...h, receipt, started }
     }
 
+    it('closes the SDK socket on /stop after model completion and batch listener cleanup', async () => {
+      const h = await prepareFollowUp()
+      const received = Promise.withResolvers<string>()
+      const disconnected = vi.fn()
+      const server = createServer((req, res) => {
+        req.resume()
+        res.once('close', disconnected)
+        received.resolve(req.url!)
+        // Keep the actual SDK request open until cancellation.
+      })
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw Error('Missing test listener')
+      const real = new LarkBotTransport(h.bot, { onMessage: () => {}, logger: () => {} })
+      const { client } = real as unknown as { client: {
+        domain: string; disableTokenCache: boolean
+        httpInstance: { request(options: { url: string }): Promise<unknown> }
+      } }
+      client.disableTokenCache = true
+      // The SDK treats ports in its URL template as placeholders.
+      client.domain = 'http://127.0.0.1'
+      const request = client.httpInstance.request
+      client.httpInstance.request = options => request({
+        ...options, url: client.domain + ':' + address.port + new URL(options.url).pathname,
+      })
+      h.send.mockImplementationOnce(real.sendReply.bind(real))
+      const settling = h.settle()
+      try {
+        expect(await Promise.race([received.promise, settling])).toMatch(/\/preview\/reply$/)
+        await h.stop()
+        await vi.waitFor(() => {
+          expect(disconnected).toHaveBeenCalledTimes(1)
+          expect(h.mocks.recordEvent).toHaveBeenCalledTimes(1)
+        })
+        await settling
+        h.audit('lifecycle')
+        expect(await h.read()).toBeUndefined()
+        expect(h.send).toHaveBeenCalledTimes(2)
+        expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+        expect(h.item.activeTurn.pendingHandoff).toBeUndefined()
+        expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+      } finally {
+        server.closeAllConnections()
+        server.close()
+        await settling
+      }
+    })
+
     it.each(['stop', 'question recall', 'card recall', 'suppressed'])('ignores success after %s', async reason => {
       const h = await pendingFollowUp()
       const settling = h.settle()
       const signal = await h.started.promise
-      if (reason === 'stop') h.item.cancelController.abort(new TurnAbortedError('user', '停止'))
+      if (reason === 'stop') await h.stop()
       if (reason === 'question recall') h.service.revoke(h.bot.id, h.item.msg.messageId)
       if (reason === 'card recall') h.service.revoke(h.bot.id, 'preview')
       if (reason === 'suppressed') h.item.activeTurn.cancelledByRecall = true

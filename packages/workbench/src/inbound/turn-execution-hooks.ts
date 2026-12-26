@@ -105,7 +105,10 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
     directLive(bot, msg, decision) === 'explicit' && transport.state?.cardCallback?.status !== 'missing'
     ? new LiveStream({
       service: host.liveAnswers, bot, msg, session: sessionId, transport, replyMode: decision.replyMode,
-      signal: cancelSignal, suppressed: () => isSuppressed() || host.isDisposed(),
+      // Batch listeners end with generation. The original message remains
+      // registered for /stop until this single answer finishes delivery.
+      signal: AbortSignal.any([cancelSignal, latestItem.cancelController.signal]),
+      suppressed: () => isSuppressed() || host.isDisposed(),
       warn: message => host.ctx.logger.info('[workmate] ' + message),
     }) : undefined
   if (liveStream) latestItem.activeTurn.liveStream = liveStream
