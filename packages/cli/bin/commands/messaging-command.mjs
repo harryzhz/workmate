@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { resolveAskUserTimeoutMs } from '@workmate/channel-lark'
 
 function parsePositiveTimeoutMs(rawTimeout) {
   if (rawTimeout === undefined) return undefined
@@ -325,7 +326,7 @@ export async function handleAskCommand({
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     },
     undefined,
-    { retryOnReload: false, timeoutMs: Math.min(1_800_000, Math.max(5_000, timeoutMs ?? 600_000)) + 30_000 },
+    { retryOnReload: false, timeoutMs: resolveAskUserTimeoutMs(questions, timeoutMs) + 30_000 },
   )
   printJson(data)
   if (data.status === 'pending') {

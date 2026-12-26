@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { handleAskCommand } from '../../cli/bin/commands/messaging-command.mjs'
 import { ensureCliAuthEndpoint, ensureOperatorAuth } from '../src/cli-support.js'
 import { createLarkHttpHandler, type ConnectionAdmitter } from '../src/http-api.js'
 import { ProactiveReminderService } from '../src/reminder-service.js'
@@ -229,6 +230,10 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
 
     expect(res.exitCode, `command: workmate ${args.join(' ')} stderr=${res.stderr}`).toBe(0)
     expect(res.stdout).toContain(expectContains)
+    if (args[0] === 'ask') {
+      expect(res.stdout).toMatch(/--timeout <秒>.*3600.*5.*43200/)
+      expect(res.stdout).toContain('原卡')
+    }
     expect(res.stdout).not.toContain('WorkMate CLI — 数字伙伴与宿主控制台命令行工具')
     expect(res.stdout.split(/\r?\n/).length).toBeLessThan(50)
   })
@@ -797,6 +802,32 @@ describe('CLI UX, declarative flag spec, offline help, and compact outputs', () 
     } finally {
       await srv.close()
     }
+  })
+
+  it.each([
+    [undefined, undefined, 3_630_000], ['1', undefined, 35_000], ['5', undefined, 35_000],
+    ['2700', undefined, 2_730_000], ['43200', undefined, 43_230_000], ['43201', undefined, 43_230_000],
+    [undefined, 'approval', 630_000], ['43200', 'approval', 1_830_000],
+    [undefined, 'plan-review', 630_000], ['43200', 'plan-review', 1_830_000],
+  ] as const)('waits for ask --timeout %s with intent %s plus 30 seconds without retry', async (timeout, kind, httpMs) => {
+    const apiRequest = vi.fn(async () => ({ status: 'answered' }))
+    const questions = [{ id: 'q1', question: '继续？', ...(kind ? { intent: { kind, approve: '是', reject: '否' } } : {}) }]
+    await handleAskCommand({
+      positionals: ['ask'], sessionId: 's1', apiRequest, printJson: vi.fn(),
+      flags: { timeout, ...(kind ? { 'questions-json': JSON.stringify(questions) } : { question: '继续？' }) },
+    })
+    expect(apiRequest).toHaveBeenCalledExactlyOnceWith(undefined, 'POST', '/agent/ask-user', {
+      sessionId: 's1', questions, ...(timeout ? { timeoutMs: Number(timeout) * 1000 } : {}),
+    }, undefined, { retryOnReload: false, timeoutMs: httpMs })
+  })
+
+  it('rejects invalid ask timeouts before sending', async () => {
+    const apiRequest = vi.fn()
+    for (const timeout of ['0', '-1', 'abc']) {
+      await expect(handleAskCommand({ positionals: ['ask'], flags: { question: '继续？', timeout }, apiRequest }))
+        .rejects.toThrow('--timeout 必须是大于 0 的秒数')
+    }
+    expect(apiRequest).not.toHaveBeenCalled()
   })
 
   it('supports `workmate ask --questions-file -` via stdin heredoc and `--required` single-question flag', async () => {

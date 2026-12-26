@@ -551,7 +551,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
   })
 })
 
-function lateFixture() {
+function lateFixture(defaultTimeoutMs?: number) {
   const store = createTestStore()
   const fake = createFakeContext()
   const routeKey = 'cli_test_alpha:oc_team:om_root'
@@ -564,7 +564,7 @@ function lateFixture() {
   const host = {
     ctx: fake.ctx, store, sessionWebUrl: () => undefined, getExecutingTurnContext: () => undefined,
     sendOriginCard: vi.fn(async () => ({ messageId: 'om_ask' })), patchOriginCard: vi.fn(async () => {}),
-    onHumanWaitChanged: vi.fn(), onInteractionSettled: vi.fn(), defaultTimeoutMs: 5000,
+    onHumanWaitChanged: vi.fn(), onInteractionSettled: vi.fn(), defaultTimeoutMs,
     resumeQuestion: vi.fn((job: import('../src/ask-user-resume.js').QuestionResume) => {
       job.onAccepted()
       return true
@@ -1129,6 +1129,76 @@ it('does not infer a private target over an explicit group when sending a questi
   service.dispose()
 })
 
+it.each([
+  [undefined, 3_600_000], [1_000, 5_000], [5_000, 5_000], [2_700_000, 2_700_000],
+  [43_200_000, 43_200_000], [43_200_001, 43_200_000],
+] as const)('keeps ordinary CLI questions blocking until the deadline for %s ms, then resumes once', async (timeoutMs, waitMs) => {
+  const { service, input, host, click, resume } = memberQuestion()
+  const result = service.requestForSession({ ...input, timeoutMs })
+  const card = service.listPending()[0]!
+  expect(card.expiresAtMs - card.createdAtMs).toBe(waitMs)
+  await vi.advanceTimersByTimeAsync(waitMs - 1)
+  expect(service.listPending()[0]).toMatchObject({ id: card.id, mode: 'blocking' })
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await result).toMatchObject({ questionId: card.id, status: 'pending' })
+  expect(service.listPending()[0]).toMatchObject({ id: card.id, mode: 'continued', cardMessageId: 'om_ask' })
+  const action = { ...click(card.id), operatorOpenId: 'ou_peer' }
+  await Promise.all([service.handleCardAction(action), service.handleCardAction(action)])
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  expect(resume().questionMember?.openId).toBe('ou_peer')
+  expect(service.listPending()).toHaveLength(0)
+  service.dispose()
+})
+
+it('accepts a native ordinary answer just before the one-hour deadline', async () => {
+  vi.useFakeTimers()
+  const { service, fake, input, click, host } = lateFixture()
+  const result = fake.dispatchWaterfall('user-questions/request', {
+    agent: { session: { id: input.sessionId } }, questions: input.questions,
+  }, async () => ({ answers: [] }))
+  const card = service.listPending()[0]!
+  expect(card.expiresAtMs - card.createdAtMs).toBe(3_600_000)
+  await vi.advanceTimersByTimeAsync(3_599_999)
+  await service.handleCardAction(click(card.id))
+  expect(await result).toMatchObject({ answers: [{ id: 'q', selected: ['青色'] }] })
+  await vi.advanceTimersByTimeAsync(1)
+  expect(service.listPending()).toHaveLength(0)
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it('prefers an explicit ordinary wait over the host default and respects early cancellation', async () => {
+  vi.useFakeTimers()
+  const { service, input, host } = lateFixture(8_000)
+  const controller = new AbortController()
+  const waiting = [undefined, 9_000].map(timeoutMs =>
+    service.requestForSession({ ...input, timeoutMs, signal: controller.signal }))
+  expect(service.listPending().map(q => q.expiresAtMs - q.createdAtMs)).toEqual([8_000, 9_000])
+  controller.abort()
+  expect((await Promise.all(waiting)).map(r => r.status)).toEqual(['cancelled', 'cancelled'])
+  expect(service.listPending()).toHaveLength(0)
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
+it.each(['approval', 'plan-review'] as const)('keeps %s at 10 minutes by default and at most 30 minutes without late answers', async kind => {
+  vi.useFakeTimers()
+  const { service, input, host } = lateFixture()
+  for (const [timeoutMs, waitMs] of [[undefined, 600_000], [43_200_000, 1_800_000]] as const) {
+    const result = service.requestForSession({ ...input, timeoutMs, questions: [{
+      ...input.questions[0]!, intent: { kind, approve: '允许', reject: '拒绝' },
+    }] })
+    const card = service.listPending()[0]!
+    expect(card.expiresAtMs - card.createdAtMs).toBe(waitMs)
+    await vi.advanceTimersByTimeAsync(waitMs)
+    expect(await result).toMatchObject({ status: 'timed_out', answers: kind === 'approval' ? [{ selected: ['拒绝'] }] : [] })
+    expect(service.listPending()).toHaveLength(0)
+    expect(service.answerFromOwnerWeb(card.id, { skip: true }).ok).toBe(false)
+  }
+  expect(host.resumeQuestion).not.toHaveBeenCalled()
+  service.dispose()
+})
+
 it('releases CLI wait once, leaves the original card alone and resumes the same task once beyond 30 minutes', async () => {
   vi.useFakeTimers()
   const { service, host, input, click } = lateFixture()
@@ -1227,7 +1297,7 @@ it('keeps a queued claim until followup admission, retries on rejection, cancels
 
 it('retains untimed waterfall questions after driver cleanup, but closes explicit aborts and timed authorization requests', async () => {
   vi.useFakeTimers()
-  const { service, host, fake, input, click } = lateFixture()
+  const { service, host, fake, input, click } = lateFixture(5000)
   const controller = new AbortController()
   const res = fake.dispatchWaterfall('user-questions/request', {
     agent: { session: { id: 's1' } }, questions: input.questions, signal: controller.signal,
@@ -1286,7 +1356,7 @@ it('restores a queued answer on hot reload and refuses a revoked responder befor
 
 it('does not steer the next task when the same agent is now running a different execution', async () => {
   vi.useFakeTimers()
-  const { service, host, fake, input, click } = lateFixture()
+  const { service, host, fake, input, click } = lateFixture(5000)
   const answer = vi.fn(() => true)
   fake.services.set('userQuestions', { answer })
   let executionId = 'first'
@@ -1493,7 +1563,7 @@ it.each(['before', 'after', 'live', 'legacy'] as const)('reconciles a dispatched
 it.each(['sync', 'discard', 'restart', 'cancel'] as const)(
   'records a timed native reply before steering and settles only on receipt (%s)', async (when) => {
     vi.useFakeTimers()
-    const { service, host, fake, input, click, binding } = lateFixture()
+    const { service, host, fake, input, click, binding } = lateFixture(5000)
     const agent = { session: { id: input.sessionId }, status: 'running' }
     Object.assign(host, { getExecutingTurnContext: () => ({
       ...binding, executionId: 'native', replyInThread: false, messageId: 'om_root',
