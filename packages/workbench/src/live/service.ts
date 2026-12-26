@@ -1,10 +1,11 @@
-import { randomBytes, randomInt } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { classifyLarkCardPatchError, isGroupEnabled, liveCard,
   type CardActionEvent, type CardActionResult, type InboundLarkMessage,
   type LarkBotTransport } from '@workmate/channel-lark'
 import { controlsOf, validInput, type LiveAction, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 import type { LarkBridgeStore } from '../store.js'
 import { AnswerRepository, type Answer } from './repository.js'
+import { LiveTrials } from './trials.js'
 import { evaluateLive } from './sandbox.js'
 
 interface Host {
@@ -14,8 +15,6 @@ interface Host {
   signal: AbortSignal
 }
 
-interface Pairing { code: string; expires: number; attempts: number }
-type Grant = { key: string; expires: number }
 const key = () => randomBytes(24).toString('base64url')
 const expired = '交互已失效，请重新发起 /live。'
 const stale = '内容已更新，请在最新版本上操作。'
@@ -27,18 +26,12 @@ function snapshot({ revision, tree, summary, locked }: Answer): LiveSnapshot {
   return { revision, tree, summary, locked }
 }
 
-function boundedSet<T>(map: Map<string, T>, id: string, value: T) {
-  map.delete(id)
-  map.set(id, value)
-  if (map.size > 512) map.delete(map.keys().next().value!)
-}
-
 export class LiveService {
   private readonly repo: AnswerRepository
   private readonly writes = new Map<string, Promise<LiveResponse>>()
   private readonly followUps = new Map<string, AbortController>()
-  private readonly codes = new Map<string, Pairing>()
-  private readonly grants = new Map<string, Grant>()
+  private readonly trials = new LiveTrials()
+  private computing = 0
 
   constructor(private readonly host: Host) {
     this.repo = new AnswerRepository(host.store.db)
@@ -46,6 +39,7 @@ export class LiveService {
 
   revoke(bot: string, message: string) {
     for (const { id } of this.repo.revoke(bot, message)) {
+      this.trials.clear(String(id))
       this.followUps.get(String(id))?.abort()
     }
   }
@@ -105,22 +99,68 @@ export class LiveService {
     }
   }
 
+  private authorized(a: Answer | undefined, event: CardActionEvent): a is Answer {
+    return this.active(a) && event.botId === a.bot && event.larkAppId === a.app &&
+      event.chatId === a.chat && event.messageId === a.message && event.operatorOpenId === a.author
+  }
+
+  private project(a: Answer, review?: ReturnType<LiveTrials['review']>) {
+    return liveCard(this.host.origin(), a.id, a.separateSummary ? { ...a, summary: expandHint } : a, review)
+  }
+
+  private reply(a: Answer, event: CardActionEvent, toast: string, toastType: CardActionResult['toastType'],
+    review?: ReturnType<LiveTrials['review']>): CardActionResult {
+    // The SDK may collect this after another click, the final paragraph or a recall.
+    // Resolve once at dispatch, never echo the event's old card over a pending write.
+    const current = () => {
+      const latest = this.repo.read(a.id)
+      if (!this.authorized(latest, event) || latest.locked) return
+      if (review && latest.revision === a.revision && this.trials.reviewed(latest, review.ticket)) {
+        return this.project(latest, review)
+      }
+      return this.project(latest)
+    }
+    return { toast, toastType, get card() { return current() } }
+  }
+
   async onCard(event: CardActionEvent): Promise<CardActionResult | undefined> {
     const { id, kind, action, revision, value } = event.actionValue
     if (kind !== 'live_answer') return undefined
     const a = typeof id === 'string' ? await this.settled(id) : undefined
-    if (!this.active(a) || event.botId !== a.bot || event.larkAppId !== a.app ||
-        event.chatId !== a.chat || event.messageId !== a.message || event.operatorOpenId !== a.author) {
-      return { toast: '仅原提问人可在有效原卡上操作。', toastType: 'warning' }
+    if (!this.authorized(a, event)) return { toast: '仅原提问人可在有效原卡上操作。', toastType: 'warning' }
+    if (a.locked) return { toast: uncertain, toastType: 'warning' }
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 || revision > a.revision) {
+      return { toast: stale, toastType: 'warning' }
     }
-    if (a.locked || revision !== a.revision) return { toast: a.locked ? uncertain : stale, toastType: 'warning' }
-    if (action === '$pair') {
-      const code = String(randomInt(10000000, 100000000))
-      boundedSet(this.codes, a.id, { code, expires: Date.now() + 90000, attempts: 3 })
-      return { toast: '编辑码 ' + code + '，90 秒内有效，请勿转发。', toastType: 'info' }
+    if (revision < a.revision || action === '$pair') {
+      return this.reply(a, event, '已刷新原卡，未重复操作。', 'warning')
     }
-    const result = await this.change(a, { id: action, value })
-    return result.error ? { toast: result.error, toastType: 'warning' } : { toast: '已更新', toastType: 'success' }
+    if (action === '$review') {
+      const review = this.trials.review(a)
+      if (review) {
+        try {
+          this.project(a, review)
+        } catch {
+          this.trials.take(a, review.ticket)
+          return this.reply(a, event, '无法完整展示试算结果，请直接在原卡操作。', 'warning')
+        }
+      }
+      return this.reply(a, event, review ? '请核对试算，确认后才会同步。' : '暂无待确认的试算。', 'info', review)
+    }
+    const decision = typeof action === 'string' && /^\$(apply|reject):([\w-]{32})$/.exec(action)
+    let result: LiveResponse
+    if (decision) {
+      const trial = this.trials.take(a, decision[2]!)
+      if (!trial) return this.reply(a, event, '试算已失效，请重新查看。', 'warning')
+      if (decision[1] === 'reject') return this.reply(a, event, '已放弃试算。', 'info')
+      result = await this.publish(a.id, a.revision, { ...trial, revision: a.revision + 1 })
+    } else {
+      const computed = await this.compute(a, a, action, value)
+      if ('error' in computed) return { toast: computed.error, toastType: 'warning' }
+      result = await this.publish(a.id, a.revision, { ...computed.result, revision: a.revision + 1 })
+    }
+    if (result.error && result.error !== stale) return { toast: result.error, toastType: 'warning' }
+    return this.reply(a, event, result.error ?? '已更新', result.error ? 'warning' : 'success')
   }
 
   private async settled(id: string) {
@@ -140,44 +180,49 @@ export class LiveService {
 
   private async request(a: Answer | undefined, body: Record<string, unknown>): Promise<LiveResponse> {
     if (!this.active(a)) return { error: expired }
-    if (body.op === 'read') return { snapshot: snapshot(a) }
-    if (a.locked) a = await this.settled(a.id)
-    if (!this.active(a)) return { error: expired }
-    if (a.locked) return { error: uncertain }
-    if (body.op === 'pair') {
-      const pair = this.codes.get(a.id)
-      if (!pair || pair.expires <= Date.now() || --pair.attempts < 0 || body.code !== pair.code) {
-        return { error: '编辑码错误或已失效，请在原卡重新获取。' }
-      }
-      this.codes.delete(a.id)
-      const grant = key()
-      boundedSet(this.grants, a.id, { key: grant, expires: Date.now() + 30 * 60000 })
-      return { grant, snapshot: snapshot(a) }
+    const base = this.trials.find(a, body.draft)
+    const shared = snapshot(a)
+    if (body.op === 'read') return { snapshot: shared, ...(base && this.trials.view(base)) }
+    if (a.locked) return { error: uncertain, snapshot: shared }
+    if (body.revision !== a.revision) return { error: stale, snapshot: shared }
+    if (body.draft !== undefined && !base) return { error: '试算已失效。', snapshot: shared }
+    if (base && body.op === 'discard') {
+      this.trials.discard(base)
+      return { snapshot: shared }
     }
-    const grant = this.grants.get(a.id)
-    if (body.op !== 'act' || !grant || grant.expires <= Date.now() || grant.key !== body.grant) {
-      return { error: '请先在原卡获取编辑码。' }
+    if (base && body.op === 'submit') {
+      return { snapshot: shared, ...this.trials.submit(base) }
     }
-    if (body.revision !== a.revision) return { error: stale, snapshot: snapshot(a) }
-    return this.change(a, { id: body.action, value: body.value })
+    if (body.op !== 'preview' || base?.submission) return { error: '请在飞书原卡核对并确认试算。' }
+    if (base && base.steps.length >= 24) return { error: '已试算 24 步，请先提交或恢复原卡。' }
+    if (this.computing >= 2 || !this.trials.allowCompute(a.id)) return { error: '试算繁忙，请稍后再试。' }
+    this.computing++
+    try {
+      const computed = await this.compute(a, base ?? a, body.action, body.value)
+      if ('error' in computed) return computed
+      const latest = this.repo.read(a.id)
+      if (!this.active(latest)) return { error: expired }
+      if (latest.locked || latest.revision !== a.revision) return { error: stale, snapshot: snapshot(latest) }
+      return { snapshot: snapshot(latest), ...this.trials.save(latest, base, computed.step, computed.result) }
+    } finally {
+      this.computing--
+    }
   }
 
-  private async change(a: Answer, input: { id: unknown; value: unknown }): Promise<LiveResponse> {
-    const control = controlsOf(a.tree).find(c => c.id === input.id)
-    if (!control || control.disabled ||
-        (control.kind === 'button' ? input.value !== undefined : !validInput(control, input.value))) {
+  private async compute(a: Answer, base: Pick<Answer, 'state' | 'tree'>, id: unknown, value: unknown) {
+    const control = controlsOf(base.tree).find(c => c.id === id)
+    if (!control || control.disabled || (control.kind === 'button' ? value !== undefined : !validInput(control, value))) {
       return { error: '操作或参数无效。' }
     }
-    const action: LiveAction = { id: control.id, value: input.value as number | undefined }
-    let next: Answer
+    const action: LiveAction = { id: control.id, value: value as number | undefined }
+    const label = control.label.replace(/\s+/g, ' ').trim()
+    const step = control.kind === 'button' ? label : label + ' ' + control.value + ' → ' + value
     try {
-      const result = await evaluateLive(a.program, a.state, action, this.host.signal)
-      next = { ...a, ...result, revision: a.revision + 1 }
+      const result = await evaluateLive(a.program, base.state, action, this.host.signal)
+      return { result, step }
     } catch {
-      // Invalid guest output cannot alter the previously committed view.
       return { error: '交互计算失败，已保留上次结果。' }
     }
-    return this.publish(a.id, a.revision, { state: next.state, tree: next.tree, revision: next.revision })
   }
 
   async complete(id: string, seq: number, summary: string, cancelled = () => false) {
@@ -215,7 +260,7 @@ export class LiveService {
     if (!transport) return { error: expired }
     let card
     try {
-      card = liveCard(this.host.origin(), a.id, next.separateSummary ? { ...next, summary: expandHint } : next)
+      card = this.project(next)
     } catch {
       return { error: '交互内容超出飞书卡片限制。' }
     }
@@ -244,6 +289,7 @@ export class LiveService {
     }
     if (!this.available(a.id)) return { error: expired }
     this.repo.commit(next, a.revision)
+    if (next.revision !== a.revision) this.trials.clear(a.id)
     return { snapshot: snapshot(next) }
   }
 }

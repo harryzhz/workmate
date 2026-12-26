@@ -8,9 +8,9 @@ export const LIVE_CSS = `
 .wm-program-view table { width: 100%; border-collapse: collapse; text-align: start; }
 .wm-program-view :is(th,td) { text-align: start; padding: 8px; border-bottom: 1px solid var(--live-rule); }
 .wm-program-view button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-.wm-program form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
-.wm-program form label { flex: 1 1 200px; color: var(--live-muted); }
-.wm-program form input { display: block; margin-top: 8px; }
+.wm-program-trial { display: grid; gap: 10px; border-top: 1px solid var(--live-rule); padding-top: 12px; }
+.wm-program-trial summary { color: var(--live-muted); font-size: 13px; cursor: pointer; }
+.wm-program-trial .wm-live-actions button:first-child:not(:only-child) { color: var(--live-accent); }
 @container live (max-width: 420px) {
   .wm-program-view [style] { grid-template-columns: minmax(0, 1fr) !important; }
 }

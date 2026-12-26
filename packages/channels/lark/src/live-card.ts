@@ -1,4 +1,4 @@
-import type { Control, LiveNode, LiveSnapshot } from '@workmate/live'
+import { describeLive, type Control, type LiveNode, type LiveSnapshot } from '@workmate/live'
 import { formatMarkdownForLarkCard } from './markdown.js'
 
 const plain = (content: string) => ({ tag: 'plain_text', content })
@@ -32,7 +32,8 @@ function row(elements: Element[]): Element {
   })) }
 }
 
-export function liveCard(origin: string, id: string, snapshot: LiveSnapshot) {
+export function liveCard(origin: string, id: string, snapshot: LiveSnapshot,
+  review?: { ticket: string; steps: readonly string[]; tree: LiveNode; submission: number }) {
   const url = new URL('/workmate-live', origin)
   url.hash = id
   const pc = new URL('https://applink.feishu.cn/client/web_url/open')
@@ -81,11 +82,20 @@ export function liveCard(origin: string, id: string, snapshot: LiveSnapshot) {
     return items
   }
   elements.push({ tag: 'hr' }, ...project(snapshot.tree))
+  if (review) {
+    const result = describeLive(review.tree).trim()
+    if (!result) throw Error('Live trial has no reviewable result')
+    elements.push({ tag: 'hr' },
+      text('试算 ' + review.submission + ' · 尚未同步\n任何链接访问者都能提交试算，请核对操作和结果。'),
+      text('操作 · ' + review.steps.join(' → ')), text('试算结果\n' + result),
+      row([callback('确认同步', '$apply:' + review.ticket), callback('放弃试算', '$reject:' + review.ticket)]))
+  }
   elements.push(row([{
     tag: 'button', type: 'primary', size: 'small', text: plain('展开交互'),
     behaviors: [{ type: 'open_url', default_url: url.href, pc_url: pc.href,
       ios_url: url.href, android_url: url.href }],
-  }, callback('获取编辑码', '$pair')]))
+  }, callback('查看试算', '$review')]))
+  if (review && (bytes(card) > maxBytes || elements.length > maxElements)) throw Error('Live review too large')
   fitCard(card, required)
   return card
 }

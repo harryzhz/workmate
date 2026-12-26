@@ -1,5 +1,5 @@
 import { createElement, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { validInput, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
+import { describeLive, validInput, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 
 type Request = (body: object, signal: AbortSignal) => Promise<LiveResponse>
 type Act = (id: string, value?: number) => void
@@ -8,8 +8,8 @@ function Field({ c, act, disabled }: { c: Exclude<Control, { kind: 'button' }>; 
   const [draft, setDraft] = useState(String(c.value))
   const submit = () => {
     const n = Number(draft)
-    if (!draft || !validInput(c, n)) return setDraft(String(c.value))
-    if (n !== c.value) act(c.id, n)
+    setDraft(String(c.value))
+    if (draft && n !== c.value && validInput(c, n)) act(c.id, n)
   }
   return <label>{c.label} <strong>{draft}</strong>
     <input type={c.kind} disabled={disabled} min={c.min} max={c.max} step={c.step}
@@ -41,14 +41,7 @@ function render(n: LiveNode, act: Act, blocked: boolean, key: string): ReactNode
 }
 
 function downloadResult(view: LiveSnapshot) {
-  function describe(n: LiveNode): string {
-    if (typeof n === 'string') return n
-    if (n.control) return n.control.kind === 'button' ? '' : n.control.label + ' ' + n.control.value
-    if (n.tag === 'bar') return n.attrs.value + '%'
-    const inline = n.children.every(child => typeof child === 'string')
-    return n.children.map(describe).filter(Boolean).join(inline ? '' : n.tag === 'tr' ? ' · ' : '\n')
-  }
-  const body = ['WorkMate Live', describe(view.tree), '', '初始说明', view.summary].join('\n')
+  const body = ['WorkMate Live', describeLive(view.tree), '', '初始说明', view.summary].join('\n')
   const url = URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' }))
   const link = document.createElement('a')
   link.download = 'workmate-live.txt'
@@ -59,51 +52,46 @@ function downloadResult(view: LiveSnapshot) {
 
 export function Program({ request, sidebar }: { request: Request; sidebar?: boolean }) {
   const [view, update] = useState<LiveSnapshot>()
-  const [grant, authorize] = useState('')
-  const [code, enter] = useState('')
+  const [preview, show] = useState<LiveResponse['preview']>()
   const [notice, notify] = useState('')
   const [busy, wait] = useState(false)
-  const [editing, edit] = useState(false)
-  const current = useRef<AbortController | null>(null)
+  const current = useRef<{ controller: AbortController; read: boolean } | null>(null)
   const container = useRef<HTMLElement>(null)
-  const send = useCallback(async (body: object, read = false) => {
+  const draft = preview?.id
+  const send = useCallback(async (op: string, input: object = {}) => {
+    const read = op === 'read'
     if (current.current) {
-      if (read || busy) return
-      current.current.abort()
+      if (read || !current.current.read) return
+      current.current.controller.abort()
     }
-    const active = new AbortController()
-    current.current = active
+    const controller = new AbortController()
+    current.current = { controller, read }
     if (!read) wait(true)
     try {
-      const result = await request(body, AbortSignal.any([active.signal, AbortSignal.timeout(8000)]))
-      if (active.signal.aborted) return
-      if (result.snapshot) {
-        const next = result.snapshot
-        update(old => old && old.revision > next.revision ? old : next)
-        if (read) notify(old => old.startsWith('交互已失效') || old.startsWith('同步失败') ? '' : old)
-      } else if (read && result.error) update(undefined)
-      if (result.grant) {
-        authorize(result.grant)
-        enter('')
-        edit(false)
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
+      const result = await request({ op, draft, revision: view?.revision, ...input }, signal)
+      if (controller.signal.aborted) return
+      if (result.snapshot || read) {
+        update(result.snapshot)
+        show(result.preview)
       }
-      if (result.error?.includes('获取编辑码')) authorize('')
       if (result.error || !read) notify(result.error ?? '')
+      else if (draft && !result.preview) notify('试算已结束，当前显示原卡结果。')
+      else notify(old => old.startsWith('交互已失效') || old.startsWith('同步失败') ? '' : old)
     } catch {
-      if (!active.signal.aborted) notify('同步失败，请刷新查看最新结果。')
+      if (!controller.signal.aborted) notify('同步失败，请刷新查看最新结果。')
     } finally {
-      if (current.current === active) {
+      if (current.current?.controller === controller) {
         current.current = null
         wait(false)
       }
     }
-  }, [request, busy])
+  }, [request, draft, view?.revision])
 
   useEffect(() => {
-    if (busy) return
     const refresh = () => {
       const rect = container.current?.getBoundingClientRect()
-      if (!document.hidden && rect && rect.bottom >= 0 && rect.top < window.innerHeight) void send({ op: 'read' }, true)
+      if (!document.hidden && rect && rect.bottom >= 0 && rect.top < window.innerHeight) void send('read')
     }
     refresh()
     const timer = setInterval(refresh, 4000)
@@ -112,37 +100,40 @@ export function Program({ request, sidebar }: { request: Request; sidebar?: bool
       clearInterval(timer)
       window.removeEventListener('focus', refresh)
     }
-  }, [send, busy])
-  useEffect(() => () => current.current?.abort(), [])
-  const act: Act = (action, value) => {
-    if (!grant) return edit(true)
-    void send({ op: 'act', grant, action, value, revision: view?.revision })
-  }
+  }, [send])
+  useEffect(() => () => current.current?.controller.abort(), [])
+  const act: Act = (action, value) => void send('preview', { action, value })
+  const pending = preview?.submission
+  const status = pending ? '试算 ' + pending + ' · 待确认' : preview ? '个人试算 · 未同步' : '原卡已同步'
   return <section className="wm-live wm-program" ref={container} aria-label="WorkMate Live">
     <div className="wm-live-row"><strong>WorkMate Live</strong>
-      {grant ? <small>{busy ? '正在同步…' : '已连接原卡'}</small> :
-        <button type="button" onClick={() => edit(!editing)} aria-expanded={editing}>验证提问人</button>}
+      {view && <small role="status">{view.locked ? '原卡待核实' : status}</small>}
     </div>
-    {editing && !grant && <form onSubmit={e => {
-      e.preventDefault()
-      void send({ op: 'pair', code })
-    }}>
-      <label>在飞书原卡点「获取编辑码」，仅提问人可修改共享结果。
-        <input value={code} inputMode="numeric" maxLength={8} autoComplete="off"
-          placeholder="8 位编辑码" onChange={e => enter(e.target.value)} /></label>
-      <button type="submit" disabled={busy || code.length !== 8}>确认</button>
-    </form>}
     {view && sidebar && <p><small>初始说明 · </small>{view.summary.replace(/\*\*([^*]+)\*\*/g, '$1')}</p>}
     {view && <div className="wm-program-view" key={view.revision}>
-      {render(view.tree, act, busy || !!view.locked || !grant, 'root')}
+      {render(preview?.tree ?? view.tree, act, busy || !!view.locked || !!pending, 'root')}
+    </div>}
+    {view && !view.locked && <div className="wm-program-trial">
+      {!preview && <small>可直接试算，仅原提问人能在飞书原卡确认同步。</small>}
+      {preview && <>
+        <small>{preview.steps.join(' → ')}</small>
+        {pending && <small>请原提问人在 3 分钟内点飞书原卡的「查看试算」，核对试算 {pending} 后点「确认同步」。</small>}
+        <div className="wm-live-actions">
+          {!pending && <button type="button" disabled={busy} onClick={() => void send('submit')}>提交试算</button>}
+          <button type="button" disabled={busy} onClick={() => void send('discard')}>{pending ? '撤销提交' : '恢复原卡'}</button>
+        </div>
+        <details><summary>原卡已同步结果</summary><p>{describeLive(view.tree)}</p></details>
+      </>}
     </div>}
     {view && !sidebar && <div className="wm-live-actions">
-      <button type="button" disabled={busy || view.locked} onClick={() => downloadResult(view)}>导出当前结果</button>
+      <button type="button" disabled={busy || view.locked} onClick={() => downloadResult(view)}>
+        {preview ? '导出原卡结果' : '导出当前结果'}
+      </button>
     </div>}
     {!view && !notice && <small>正在连接原卡…</small>}
     {(view?.locked || notice) && <div role="status" className="wm-live-row">
       <small>{view?.locked ? '原卡正在同步或更新未确认，暂时无法编辑。' : notice}</small>
-      <button type="button" onClick={() => { notify(''); void send({ op: 'read' }, true) }}>刷新</button>
+      <button type="button" onClick={() => { notify(''); void send('read') }}>刷新</button>
     </div>}
   </section>
 }

@@ -135,7 +135,7 @@ workmate migrate --from ~/.dsh
 
 ## WorkMate Live (experimental, off by default)
 
-Enable **WorkMate Live** in the partner’s experimental settings. Start a direct question with `/live` or `交互演示：` to request a generated interactive answer. Natural questions can also trigger Live. Use the original Feishu card or expand it into the desktop chat sidebar. WorkMate Web shares confirmed results. Only the asker can change the card. To edit in a browser, obtain a single-use code on the original card. The read link is scoped to one answer and expires within seven days.
+Enable **WorkMate Live** in the partner’s experimental settings. Start a direct question with `/live` or `交互演示：` to request a generated interactive answer. Natural questions can also trigger Live. Use the original Feishu card or expand it into the desktop chat sidebar. WorkMate Web shares confirmed results. Only the asker can change the card. An old button refreshes the latest confirmed result without replaying the action. Anyone with the link can try changes privately and submit a proposal. Within three minutes, the original asker can review its number, steps and result on the Feishu card and confirm that specific change. A new card revision invalidates older proposals. The read link is scoped to one answer and expires within seven days.
 
 The model writes JSX and synchronous actions for a fresh, process-isolated QuickJS runtime. Only validated UI data reaches the clients. An explicitly published program may become interactive before the explanation finishes. Later text preserves confirmed choices.
 

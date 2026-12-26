@@ -22,7 +22,7 @@ export interface LiveAction { id: string; value?: number }
 export interface LiveSnapshot { revision: number; tree: LiveNode; summary: string; locked?: boolean }
 export interface LiveResponse {
   snapshot?: LiveSnapshot
-  grant?: string
+  preview?: { id: string; tree: LiveNode; submission?: number; steps: string[] }
   error?: string
 }
 
@@ -35,4 +35,12 @@ export function validInput(c: Control, value: unknown): value is number {
 export function controlsOf(tree: LiveNode): Control[] {
   if (typeof tree === 'string') return []
   return tree.control ? [tree.control] : tree.children.flatMap(controlsOf)
+}
+
+export function describeLive(n: LiveNode): string {
+  if (typeof n === 'string') return n
+  if (n.control) return n.control.kind === 'button' ? '' : n.control.label + ' ' + n.control.value
+  if (n.tag === 'bar') return n.attrs.value + '%'
+  const inline = n.children.every(child => typeof child === 'string')
+  return n.children.map(describeLive).filter(Boolean).join(inline ? '' : n.tag === 'tr' ? ' · ' : '\n')
 }

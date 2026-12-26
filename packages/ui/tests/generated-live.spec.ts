@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest'
 import type { LiveSnapshot } from '@workmate/live'
 import { Program } from '../src/live/Program.js'
 
-it('renders drawing semantics, labels the original text, and exports only the committed result', async () => {
+function setupWindow() {
   const win = createWindow('<html><body><main></main></body></html>')
   vi.stubGlobal('window', win)
   vi.stubGlobal('document', win.document)
@@ -20,6 +20,11 @@ it('renders drawing semantics, labels the original text, and exports only the co
     if (tag === 'a') Object.defineProperty(el, 'click', { value: download })
     return el
   })
+  return { win, download, blob }
+}
+
+it('renders drawing semantics, labels the original text, and exports only the committed result', async () => {
+  const { download, blob } = setupWindow()
   const fill = '#' + '4b82ce'
   const snapshot: LiveSnapshot = {
     summary: '初始长度 **5**', revision: 1,
@@ -47,6 +52,50 @@ it('renders drawing semantics, labels the original text, and exports only the co
     const result = await (blob.mock.calls[0]![0] as Blob).text()
     expect(result).toContain('当前长度 6')
     expect(result).not.toMatch(/grant|function view|session|ticket/)
+  } finally {
+    await act(async () => root.unmount())
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('starts a private trial immediately, submits only its handle and follows the confirmed card on focus', async () => {
+  const { win } = setupWindow()
+  const render = (n: number): LiveSnapshot['tree'] => ({
+    tag: 'section', attrs: {}, style: {}, children: ['数量 ' + n,
+      { tag: 'button', attrs: {}, style: {}, children: [],
+        control: { id: 'add', kind: 'button', label: '加 2', disabled: false } }],
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  let approved = false
+  let submitted = false
+  const request = vi.fn(async (input: object) => {
+    const { op, draft } = input as { op: string; draft?: string }
+    if (op === 'submit') submitted = true
+    const preview = { id: 'private', steps: ['加 2'], tree: render(2), submission: submitted ? 7 : undefined }
+    return { snapshot: { revision: approved ? 1 : 0, tree: render(approved ? 2 : 0), summary: '数量演示' },
+      preview: !approved && (op === 'preview' || draft) ? preview : undefined }
+  })
+  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
+  try {
+    await act(async () => root.render(createElement(Program, { request, sidebar: true })))
+    expect(document.querySelectorAll('form,input')).toHaveLength(0)
+    expect(button('加 2').disabled).toBe(false)
+    await act(async () => button('加 2').click())
+    expect(document.querySelector('.wm-program-view')?.textContent).toContain('数量 2')
+    expect(document.querySelector('details')?.textContent).toContain('数量 0')
+    expect(document.body.textContent).toContain('个人试算 · 未同步')
+    await act(async () => button('提交试算').click())
+    expect(request).toHaveBeenCalledWith({ op: 'submit', draft: 'private', revision: 0 }, expect.anything())
+    expect(document.body.textContent).toContain('试算 7 · 待确认')
+    expect(button('加 2').disabled).toBe(true)
+    approved = true
+    await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+    expect(document.querySelectorAll('details')).toHaveLength(0)
+    expect(button('加 2').disabled).toBe(false)
+    expect(document.body.textContent).toContain('原卡已同步')
+    expect(document.querySelector('.wm-program-view')?.textContent).toContain('数量 2')
   } finally {
     await act(async () => root.unmount())
     vi.restoreAllMocks()

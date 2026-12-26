@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CardActionEvent, InboundLarkMessage } from '@workmate/channel-lark'
+import { LarkBotTransport, type CardActionEvent, type InboundLarkMessage } from '@workmate/channel-lark'
 import { controlsOf, liveRequest, publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { evaluateLive } from '../src/live/sandbox.js'
@@ -22,11 +22,11 @@ const msg = { botId: 'bot', chatId: 'chat', chatType: 'group', messageId: 'sourc
   senderType: 'user', senderOpenId: 'author' } as InboundLarkMessage
 const bot = { id: 'bot', larkAppId: 'app', enabled: true, experimental: { live: true } }
 let db: BridgeDatabase
-afterEach(() => db?.close())
+afterEach(() => { vi.restoreAllMocks(); db?.close() })
 
 async function setup() {
   db = new BridgeDatabase(':memory:')
-  const patchMessageCard = vi.fn(async () => {})
+  const patchMessageCard = vi.fn(async (_message: string, _card: unknown) => {})
   const getBot = vi.fn(() => bot)
   const store = { db, getBot, getEffectiveGroup: () => ({ enabled: true }),
     getBindingBySessionId: () => ({ botId: 'bot', sessionId: 'session', chatId: 'chat' }),
@@ -134,33 +134,120 @@ describe('generated Live answers', () => {
     expect((await service.onCard(event))?.toastType).toBe('warning')
   })
 
-  it('pairs once, rejects invalid inputs and stale concurrent writes, and reopens committed state', async () => {
-    const { service, event, host, patchMessageCard, id } = await setup()
-    const pair = await service.onCard({ ...event, actionValue: { ...event.actionValue, action: '$pair' } })
-    const code = pair?.toast?.match(/\d{8}/)?.[0]
-    expect(code).toBeTruthy()
-    const { grant } = await service.sidebar({ id, op: 'pair', code })
-    expect(grant).toBeTruthy()
-    expect((await service.sidebar({ id, op: 'pair', code })).grant).toBeUndefined()
-    const request = { op: 'act', grant, action: 'stride', revision: 0 }
-    for (const value of [-1, 1.1, 6, '2']) {
-      expect((await service.owner('session', 5, { ...request, value })).error).toBeTruthy()
-    }
-    expect((await service.sidebar({ ...request, value: 3, id })).snapshot?.revision).toBe(1)
-    expect((await service.onCard(event))?.toastType).toBe('warning')
+  it('returns the acknowledged raw card through the SDK and refreshes old controls without a second write', async () => {
+    const { service, event, patchMessageCard, serialized } = await setup()
+    expect(serialized).not.toMatch(/编辑码|\$pair/)
+    const transport = new LarkBotTransport({ ...bot, larkAppSecret: 'fixture' } as never, {
+      onMessage: () => {}, onCardAction: e => service.onCard(e),
+    })
+    const dispatcher = transport['createEventDispatcher'](() => true)
+    const trigger = (operator = 'author', revision: unknown = 0) => dispatcher.invoke({
+      schema: '2.0', header: { event_type: 'card.action.trigger' },
+      event: { operator: { open_id: operator }, context: { open_chat_id: 'chat', open_message_id: 'message' },
+        action: { value: { ...event.actionValue, revision } } },
+    }, { needCheck: false })
+    const first = await trigger()
+    const card = { type: 'raw', data: patchMessageCard.mock.calls[0]![1] }
+    expect(first).toMatchObject({ card, toast: { type: 'success' } })
+    expect(JSON.stringify(first)).toContain('位置 1')
+    expect(await trigger()).toMatchObject({ card, toast: { type: 'warning' } })
+    for (const rev of [-1, 2, '0', null, 0.1]) expect(await trigger('author', rev)).not.toHaveProperty('card')
+    expect(await trigger('other')).not.toHaveProperty('card')
+    expect(patchMessageCard).toHaveBeenCalledOnce()
+  })
+
+  it('resolves a delayed callback against the latest acknowledgement, including same-version text and recall', async () => {
+    const { service, event, patchMessageCard, id } = await setup()
+    const first = await service.onCard(event)
+    const stale = await service.onCard(event)
+    let ack!: () => void
+    patchMessageCard.mockImplementationOnce(() => new Promise<void>(resolve => { ack = resolve }))
+    const final = service.complete(id, 7, '追加说明')
+    expect(first?.card).toBeUndefined()
+    ack()
+    await final
+    expect(JSON.stringify(stale?.card)).toContain('追加说明')
     const next = { ...event, actionValue: { ...event.actionValue, revision: 1 } }
     const replies = await Promise.all([service.onCard(next), service.onCard(next)])
     expect(replies.filter(r => r?.toastType === 'success')).toHaveLength(1)
-    expect(patchMessageCard).toHaveBeenCalledTimes(2)
+    expect(patchMessageCard).toHaveBeenCalledTimes(3)
+    for (const reply of [first, stale, ...replies]) {
+      expect(JSON.stringify(reply?.card)).toContain('位置 2')
+      expect(reply?.card).toEqual(patchMessageCard.mock.calls.at(-1)![1])
+    }
+    service.revoke('bot', 'source')
+    expect(first?.card).toBeUndefined()
+  })
+
+  it('keeps browser trials private until the asker reviews and applies one immutable result', async () => {
+    const { service, event, host, patchMessageCard, id } = await setup()
+    const request = { id, op: 'preview', action: 'stride', revision: 0 }
+    for (const value of [-1, 1.1, 6, '2']) {
+      expect((await service.owner('session', 5, { ...request, value })).error).toBeTruthy()
+    }
+    const step = await service.sidebar({ ...request, value: 3 })
+    const trial = await service.sidebar({ ...request, draft: step.preview!.id, action: 'next' })
+    expect(trial.preview?.steps).toEqual(['步长 1 → 3', '前进'])
+    expect(trial.snapshot?.revision).toBe(0)
+    expect(JSON.stringify(trial.preview)).not.toMatch(/program|state|author|ticket|session|grant/)
+    const draft = trial.preview!.id
+    const submit = { id, op: 'submit', draft, revision: 0, state: { pos: 99 }, tree: '伪造' }
+    expect((await service.sidebar(submit)).preview?.submission).toBe(1)
+    expect((await service.sidebar({ ...request, draft, value: 5 })).error).toBeTruthy()
+    expect((await service.owner('session', 5, { op: 'read' })).preview).toBeUndefined()
+    expect((await service.sidebar({ id, op: 'read' })).preview).toBeUndefined()
+    const click = (action: string, operatorOpenId = 'author') =>
+      service.onCard({ ...event, operatorOpenId, actionValue: { ...event.actionValue, action } })
+    expect((await click('$review', 'other'))?.card).toBeUndefined()
+    expect(JSON.stringify((await click('$apply:' + draft))?.card)).not.toContain('确认同步')
+    const review = JSON.stringify((await click('$review'))?.card)
+    for (const s of ['试算 1', '步长 1 → 3', '前进', '位置 0', '位置 3', '确认同步']) expect(review).toContain(s)
+    expect(review).not.toContain(draft)
+    const action = review.match(/\$apply:[\w-]{32}/)![0]
+    const other = await service.sidebar({ ...request, value: 5 })
+    await service.sidebar({ ...submit, draft: other.preview!.id })
+    expect(JSON.stringify((await click('$review'))?.card)).toBe(review)
+    expect((await click(action, 'other'))?.card).toBeUndefined()
+    for (const op of ['act', 'pair', 'apply']) {
+      const forged = { ...submit, op, action, grant: draft, author: 'author' }
+      expect((await service.owner('session', 5, forged)).error).toBeTruthy()
+      expect((await service.sidebar(forged)).error).toBeTruthy()
+    }
+    expect(patchMessageCard).not.toHaveBeenCalled()
+    const approved = await Promise.all([click(action), click(action)])
+    expect(approved.filter(r => r?.toastType === 'success')).toHaveLength(1)
+    expect(patchMessageCard).toHaveBeenCalledOnce()
+    expect(JSON.stringify((await click(action))?.card)).toContain('位置 3')
     const reopened = new LiveService(host)
     const { snapshot } = await reopened.owner('session', 5, { op: 'read' })
-    expect(snapshot?.revision).toBe(2)
+    expect(snapshot?.revision).toBe(1)
     expect(controlsOf(snapshot!.tree)[0]).toMatchObject({ value: 3 })
     expect(JSON.stringify(snapshot)).toContain('"3"')
     expect((await reopened.sidebar({ id, op: 'read' })).snapshot).toEqual(snapshot)
-    reopened.revoke('bot', 'source')
-    expect((await reopened.sidebar({ id, op: 'read' })).snapshot).toBeUndefined()
+    expect((await service.sidebar({ id, op: 'read', draft })).preview).toBeUndefined()
+    expect(patchMessageCard).toHaveBeenCalledOnce()
   })
+
+  it.each(['discard', 'reject', 'expiry', 'newer', 'recall', 'disabled'])(
+    'never commits a reviewed proposal after %s', async reason => {
+      const { service, event, patchMessageCard, id, getBot } = await setup()
+      const click = (action: string) => service.onCard({ ...event, actionValue: { ...event.actionValue, action } })
+      const trial = await service.sidebar({ id, op: 'preview', revision: 0, action: 'stride', value: 4 })
+      const body = { id, draft: trial.preview!.id, revision: 0 }
+      await service.sidebar({ ...body, op: 'submit' })
+      const review = await click('$review')
+      const apply = JSON.stringify(review?.card).match(/\$apply:[\w-]{32}/)![0]
+      if (reason === 'discard') await service.sidebar({ ...body, op: 'discard' })
+      if (reason === 'reject') await click(apply.replace('$apply', '$reject'))
+      if (reason === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 181000)
+      if (reason === 'newer') await service.onCard(event)
+      if (reason === 'recall') service.revoke('bot', 'message')
+      if (reason === 'disabled') getBot.mockReturnValue({ ...bot, enabled: false })
+      expect((await click(apply))?.toastType).toBe('warning')
+      expect(JSON.stringify(review?.card ?? {})).not.toContain('确认同步')
+      expect(patchMessageCard).toHaveBeenCalledTimes(reason === 'newer' ? 1 : 0)
+    },
+  )
 
   it.each(['before', 'after'])('keeps the selection when a paragraph arrives %s a click', async order => {
     const { service, host, patchMessageCard } = await setup()
@@ -211,7 +298,8 @@ describe('generated Live answers', () => {
     patchMessageCard.mockRejectedValueOnce(Error('remote'))
     expect((await service.onCard(event))?.toast).toContain('未知')
     expect((await service.sidebar({ id, op: 'read' })).snapshot).toMatchObject({ revision: 0, locked: true })
-    await service.onCard(event)
+    expect((await service.onCard(event))?.card).toBeUndefined()
+    expect((await service.sidebar({ id, op: 'preview', revision: 0, action: 'next' })).error).toContain('未知')
     expect(patchMessageCard).toHaveBeenCalledTimes(1)
   })
 })

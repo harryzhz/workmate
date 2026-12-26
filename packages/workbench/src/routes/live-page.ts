@@ -6,7 +6,7 @@ import type { LiveService } from '../live/service.js'
 export const LIVE_PAGE = '/workmate-live'
 
 // Isolated from /api/workmate and the Owner session. GET only serves a static shell.
-// POST requires the random read handle and, for writes, a separate author grant.
+// The answer handle permits reads and private trials. Only the original card can commit.
 export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
   options: {
     origins: string[]

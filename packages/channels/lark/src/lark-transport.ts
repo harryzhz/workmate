@@ -537,11 +537,12 @@ export class LarkBotTransport {
           const event = normalizeCardAction(data, this.getEventScope())
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
-          if (result?.toast || result?.card) {
-            if (result.card && event.messageId) {
+          const card = result?.card
+          if (result && (result.toast || card)) {
+            if (card && event.messageId) {
               this.recordOutboundCardContent(
                 event.messageId,
-                JSON.stringify(result.card),
+                JSON.stringify(card),
                 event.chatId,
               )
             }
@@ -549,7 +550,7 @@ export class LarkBotTransport {
               ...(result.toast
                 ? { toast: { type: result.toastType ?? 'info', content: result.toast } }
                 : {}),
-              ...(result.card ? { card: { type: 'raw', data: result.card } } : {}),
+              ...(card ? { card: { type: 'raw', data: card } } : {}),
             }
           }
           return {}
