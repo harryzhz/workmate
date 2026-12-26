@@ -719,7 +719,8 @@ export const CLI_COMMAND_SPECS = Object.freeze({
   --required                 标记为必选/必填项
   --questions-json <JSON>    多问题 JSON 数组
   --questions-file <路径|->  从 JSON 文件或标准输入（传 "-" 配合 <<'EOF'）读取多问题配置
-  --timeout <秒>             等待超时秒数
+  --timeout <秒>             普通提问默认等待 3600 秒，范围 5 至 43200 秒
+                             超时返回 pending（退出码 3），原卡仍可回答。审批和方案确认不适用。
   --id / --skip / --answers-json / --answers-file  用于 answer 子命令
 `,
     flags: [

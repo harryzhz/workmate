@@ -7,6 +7,7 @@ import {
   buildAskUserPresentation,
   buildAskUserStatusCard,
   parseAskUserFormSubmission,
+  resolveAskUserTimeoutMs,
   sanitizeAskUserTextForCard,
   validateRequiredAskUserAnswers,
   type CardActionEvent,
@@ -46,7 +47,8 @@ export {
   type ResolvedUserQuestionView,
 }
 
-export const DEFAULT_ASK_USER_TIMEOUT_MS = 10 * 60_000
+export { DEFAULT_ASK_USER_TIMEOUT_MS } from '@workmate/channel-lark'
+
 const MAX_RECENT_QUESTIONS = 50
 const ASK_SUBMIT_BUTTON_NAME_RE = /^ask_submit_([a-zA-Z0-9_]+)$/
 
@@ -293,13 +295,7 @@ export class FeishuAskUserService {
       throw createCodedQuestionError('待答卡片已达上限，请先处理已有提问', 'ASK_CAPACITY')
     }
     const nowMs = Date.now()
-    const timeoutMs = Math.max(
-      5_000,
-      Math.min(
-        30 * 60_000,
-        Math.round(input.timeoutMs ?? this.host.defaultTimeoutMs ?? DEFAULT_ASK_USER_TIMEOUT_MS),
-      ),
-    )
+    const timeoutMs = resolveAskUserTimeoutMs(input.questions, input.timeoutMs ?? this.host.defaultTimeoutMs)
     const questionId = `ask_${randomUUID().replace(/-/g, '').slice(0, 12)}`
     const sessionUrl = this.host.sessionWebUrl(cleanSid)
 
