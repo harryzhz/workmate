@@ -240,6 +240,7 @@ function createHarness(options: {
             const finish = (replyText: string) => {
               emit(session, {
                 type: 'assistant/message',
+                seq: turn * 4 + 2,
                 data: {
                   turn,
                   message: { role: 'assistant', content: [{ type: 'text', text: replyText }] },
@@ -365,6 +366,51 @@ function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkM
 }
 
 describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () => {
+  it('delivers one Live card per explicit mention or active-thread request before quick-reply triage', async () => {
+    const answer = ['试试旋转。', '```workmate-live-jsx',
+      'function view(s){s.n??=0;return <section><p>角度 {s.n}</p><button id="go" onClick={()=>s.n+=90}>旋转</button></section>}',
+      '```'].join('\n')
+    const h = createHarness({
+      triageStream: () => makeToolCallStream({ action: 'quick_reply', reason: '快回', reply_text: '普通内容' }),
+      workerReply: () => answer,
+    })
+    const fx = makeFakeTransport()
+    const base = makeGroupMsg()
+    const mentions = [{ key: '@_user_1', openId: base.botOpenId!, name: 'DevBot' }]
+    const bot = h.store.upsertBot({
+      id: base.botId, name: 'DevBot', larkAppId: base.larkAppId, larkAppSecret: 'sec_demo',
+      defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
+      groupReplyMode: 'new-topic', experimental: { live: true }, useInteractiveCard: false,
+      router: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', scope: 'all_group',
+        coalesceQueuedMessages: true },
+    })
+    const send = (overrides: Partial<InboundLarkMessage>) =>
+      h.manager.inbound.handleInbound(bot.id, fx.transport, makeGroupMsg(overrides))
+    try {
+      await send({ messageId: 'live-root', mentions, text: '@DevBot /live 旋转' })
+      const thread = { rootId: 'live-root', threadId: 'omt_thread_1' }
+      await send({ ...thread, messageId: 'live-second', text: '交互演示：旋转' })
+      expect(h.triageCalls).toHaveLength(0)
+      expect(h.submittedWorkerPrompts).toHaveLength(2)
+      for (const prompt of h.submittedWorkerPrompts) expect(prompt).toContain('必须生成')
+      expect(fx.sentReplies).toHaveLength(2)
+      for (const reply of fx.sentReplies) {
+        expect(JSON.stringify(reply.card)).toContain('展开交互')
+        expect(JSON.stringify(reply)).not.toContain('function view')
+      }
+      await send({ ...thread, messageId: 'live-empty', text: '/live' })
+      expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('想探索什么')
+      await send({ ...thread, messageId: 'live-quoted', text: '> /live 引用' })
+      expect(h.triageCalls).toHaveLength(1)
+      h.store.upsertBot({ ...bot, experimental: { ...bot.experimental, live: false } })
+      await send({ ...thread, messageId: 'live-off', text: '/live 普通提问' })
+      expect(h.triageCalls).toHaveLength(2)
+    } finally {
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+
   it('silences listener chatter with zero main session and zero reaction flicker', async () => {
     const h = createHarness({
       triageStream: () => makeToolCallStream({ action: 'silent', reason: '日常确认语' }),
