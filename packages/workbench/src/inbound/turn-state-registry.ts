@@ -12,6 +12,7 @@ import {
   type RouterHandoffTurn,
   type TriageActiveListenerSummary,
 } from '@workmate/channel-lark'
+import type { PendingQuestionDelivery } from '../ask-user-model.js'
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { IssuedConsoleLoginLink } from '../console-login.js'
 import { closeOrphanCotBubble, type TurnCotController } from '../cot-stream-controller.js'
@@ -188,6 +189,8 @@ export interface ActiveTurnRecord {
    */
   unsentSubstantiveReply?: string
   intermediateSentCount: number
+  /** Only a Feishu receipt for an actual console notice counts, and only in this execution. */
+  questionNoticeExecutionId?: string
   recoveryAttempts: number
   gracefulRecoveryAttempts: number
   lastActivityAtMs: number
@@ -212,6 +215,7 @@ export interface ActiveTurnRecord {
 
 export interface InboundPipelineHost {
   readonly liveAnswers?: import('../live/service.js').LiveService
+  readonly pendingQuestionForTurn?: (sessionId: string, activeTurnId: string) => PendingQuestionDelivery | undefined
   readonly cancelQuestions?: (scope: { botId: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
   readonly dataDir?: string

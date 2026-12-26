@@ -31,7 +31,7 @@ it('stops Codex on pending input without guessing answers and can run a subseque
     expect((await driver.runTurn(request, onEvent, parent.signal)).status).toBe('completed')
     expect(parent.signal.aborted).toBe(false)
     expect(responses).toEqual([])
-    expect(onEvent).toHaveBeenCalledWith({ type: 'text-delta', text: expect.stringContaining('原提问卡片') })
+    expect(onEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'text-delta' }))
     await driver.runTurn(request, onEvent, parent.signal)
     expect(responses).toEqual([{ answers: { q: { answers: ['青', '松果'] } } }])
   } finally {

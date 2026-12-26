@@ -6,14 +6,12 @@ import {
   buildReplyCard,
   buildReplyPost,
   buildRouteKey,
-  describeLarkApiError,
   extractRouteScope,
-  isLarkCardFallbackError,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
+  reconcileAskUserNotice,
   resolveEffectiveCardBot,
-  splitLarkPostMarkdownChunks,
   type CreateCotMessageResult,
   type InboundLarkMessage,
   type LarkBotConfig,
@@ -21,6 +19,7 @@ import {
   type LarkGroupConfig,
   type SendLarkReplyResult,
 } from '@workmate/channel-lark'
+import type { PendingQuestionDelivery } from '../ask-user-model.js'
 import {
   TurnCotController,
   closeOrphanCotBubble,
@@ -38,6 +37,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
 import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
 import {
   canSilenceTurnBatch,
@@ -106,7 +106,16 @@ interface FailureTargetContext {
   readonly defaultSettlement: BatchSettlementDecision
 }
 
+interface PreparedNotice {
+  readonly phase: ReplyNotice['phase']
+  readonly text: string
+  readonly executionId: string
+}
+
 interface BatchReplyOutcome {
+  readonly notice?: PreparedNotice
+  readonly pendingQuestion: boolean
+  readonly cardAlreadyDelivered: boolean
   readonly silencedItem: QueuedWorkerTurnItem | undefined
   readonly interceptedSilentSentinel: boolean
   readonly normalizedReply: string
@@ -115,7 +124,7 @@ interface BatchReplyOutcome {
 }
 
 interface DeliverBatchReplyParams {
-  readonly input: SettleBatchReplyInput
+  readonly input: SettleBatchReplyInput & { readonly preparedModelLabel?: string }
   readonly latestItem: QueuedWorkerTurnItem
   readonly deliveryItem: QueuedWorkerTurnItem
   readonly outcome: BatchReplyOutcome
@@ -126,30 +135,47 @@ interface DeliverBatchReplyParams {
   readonly normalizedExecMs: number
 }
 
+function prepareQuestionReply(
+  raw: string,
+  phase: 'intermediate' | 'final',
+  pending: PendingQuestionDelivery | undefined,
+  turn: ActiveTurnRecord,
+): { text: string; notice?: PreparedNotice } {
+  const body = normalizeReplyText(raw, { allowSilentSentinel: true })
+  if (!pending || (pending.delivered && !pending.unconfirmedAtTimeout)) return { text: body }
+  const notice = !pending.delivered && turn.questionNoticeExecutionId !== pending.executionId
+    ? pending.notice : undefined
+  const { text, includesNotice } = reconcileAskUserNotice(body, notice, phase)
+  return includesNotice && notice ? { text, notice: { text: notice, executionId: pending.executionId, phase } } : { text }
+}
+
 function resolveBatchReplyOutcome(
-  batchItems: readonly QueuedWorkerTurnItem[],
-  replyText: string,
+  { batchItems, replyText }: SettleBatchReplyInput,
   intermediateSentCount: number,
+  pending: PendingQuestionDelivery | undefined,
 ): BatchReplyOutcome {
   const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
   const silencedItem = allowSilentTurn
     ? batchItems.find((i) => i.activeTurn.silencedByControl)
     : undefined
+  // Keep silenced prose private while still providing a way to answer a missing card.
+  const { text: normalizedReply, notice } = prepareQuestionReply(
+    silencedItem ? '' : replyText, 'final', pending, batchItems.at(-1)!.activeTurn,
+  )
+  const cardAlreadyDelivered = pending?.delivered === true && pending.canSkipEmptyReply &&
+    batchItems.length === 1 && !normalizedReply && !silencedItem
+  const hasFinalText = normalizedReply.length > 0
   const interceptedSilentSentinel =
-    !silencedItem &&
+    !cardAlreadyDelivered &&
+    !hasFinalText &&
     !allowSilentTurn &&
     intermediateSentCount === 0 &&
     isSilentReplySentinel(replyText)
-  const normalizedReply = silencedItem
-    ? ''
-    : normalizeReplyText(replyText, {
-        allowSilentSentinel: true,
-      })
-  const hasFinalText = normalizedReply.length > 0
-  const isSilentSkip =
-    (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
-    intermediateSentCount === 0
+  const isSilentSkip = allowSilentTurn && !cardAlreadyDelivered && !hasFinalText && intermediateSentCount === 0
   return {
+    notice,
+    pendingQuestion: !!pending,
+    cardAlreadyDelivered,
     silencedItem,
     interceptedSilentSentinel,
     normalizedReply,
@@ -159,6 +185,7 @@ function resolveBatchReplyOutcome(
 }
 
 function buildBatchReplyAuditSummary(input: {
+  readonly cardAlreadyDelivered: boolean
   readonly intermediateSentCount: number
   readonly sendIntermediateMessages: boolean
   readonly hasFinalText: boolean
@@ -177,6 +204,10 @@ function buildBatchReplyAuditSummary(input: {
   ]
   const batchSuffix = replyTags.length > 0 ? `（${replyTags.join('；')}）` : ''
   const midTurnLabel = input.sendIntermediateMessages ? '过程消息' : '阶段回复'
+  if (input.cardAlreadyDelivered) {
+    const progress = input.intermediateSentCount ? `已发送 ${input.intermediateSentCount} 条${midTurnLabel}，` : ''
+    return progress + '提问卡片已送达，等待回答' + batchSuffix
+  }
   const replySummary =
     input.intermediateSentCount > 0
       ? `已发送 ${input.intermediateSentCount} 条${midTurnLabel}${input.hasFinalText ? ` + 最终回复 ${input.normalizedReplyLength} 字` : ''}`
@@ -310,6 +341,10 @@ export class TurnReplyDelivery {
         Boolean(item.activeTurn.cotId && item.activeTurn.cotMessageId),
     )
     if (withCot.length === 0) return
+    const turn = items.at(-1)?.activeTurn
+    if (status === 'silent' && turn?.sessionId && this.host.pendingQuestionForTurn?.(turn.sessionId, turn.id)) {
+      status = 'done'
+    }
     const batchSilenceReason =
       status === 'silent'
         ? items.find((item) => item.activeTurn.silenceReason?.trim())?.activeTurn.silenceReason?.trim()
@@ -413,6 +448,35 @@ export class TurnReplyDelivery {
     await Promise.all(tasks)
   }
 
+  private watchNotice(
+    notice: PreparedNotice | undefined,
+    sessionId: string | undefined,
+    item: QueuedWorkerTurnItem,
+    options: { isSuppressed?: () => boolean; batchItems?: readonly QueuedWorkerTurnItem[] },
+  ): ReplyNotice | undefined {
+    if (!notice || !sessionId) return
+    const turn = item.activeTurn
+    return {
+      text: notice.text,
+      phase: notice.phase,
+      current: () => {
+        const latest = this.host.pendingQuestionForTurn?.(sessionId, turn.id)
+        if (latest?.executionId !== notice.executionId || turn.questionNoticeExecutionId === notice.executionId) return
+        return latest
+      },
+      interruption: () => {
+        if (this.host.isDisposed() || this.registry.isTurnRecalled(turn.botId, item) ||
+            this.registry.getTurnDisabledScope(turn.botId, item)) return 'cancelled'
+        if (this.registry.isTurnUserCancelled(item) ||
+            (options.batchItems && this.registry.isBatchUserCancelled(options.batchItems))) return 'stopped'
+        const execution = this.registry.getExecutingTurnContext(sessionId)
+        if (execution?.executionId !== notice.executionId || execution.cancelSignal?.aborted ||
+            options.isSuppressed?.() || item.cancelController.signal.aborted) return 'cancelled'
+        return undefined
+      },
+    }
+  }
+
   /**
    * Shared intermediate-step delivery callback used by both `runAgentTurn` and
    * `reattachLiveTurn` so route promotion, `executingTurnCtx`, and active-turn
@@ -443,6 +507,11 @@ export class TurnReplyDelivery {
     const targetSessionId = sessionId ?? latestItem.activeTurn.sessionId ?? (session?.id as string | undefined)
     return async (stepText: string) => {
       if (isSuppressed()) return
+      const turn = latestItem.activeTurn
+      const pending = targetSessionId ? this.host.pendingQuestionForTurn?.(targetSessionId, turn.id) : undefined
+      const { text, notice } = prepareQuestionReply(
+        stepText, 'intermediate', pending?.executionId === executingTurnCtx.executionId ? pending : undefined, turn,
+      )
       let intermediate: Awaited<ReturnType<TurnReplyDelivery['deliverIntermediateReply']>>
       try {
         intermediate = await this.deliverIntermediateReply(
@@ -450,10 +519,11 @@ export class TurnReplyDelivery {
           transport,
           latestItem.msg,
           decision,
-          stepText,
+          text,
           session,
           {
             ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+            notice: this.watchNotice(notice, targetSessionId, latestItem, { isSuppressed }),
             startedMs: latestItem.activeTurn.startedAtMs,
             ...(latestItem.senderName ? { senderName: latestItem.senderName } : {}),
             ...(latestItem.originHuman ? { originHuman: latestItem.originHuman } : {}),
@@ -466,6 +536,7 @@ export class TurnReplyDelivery {
         throw err
       }
       if (!intermediate.sent) return
+      if (notice && intermediate.noticeAcknowledged) turn.questionNoticeExecutionId = notice.executionId
       const sentAtMs = Date.now()
       latestItem.activeTurn.intermediateSentCount += 1
       latestItem.activeTurn.lastActivityAtMs = sentAtMs
@@ -505,7 +576,11 @@ export class TurnReplyDelivery {
         )
       }
       this.registry.persistActiveTurn(latestItem.activeTurn)
-      this.host.store.markBindingReplied(intermediate.routeKey)
+      if (intermediate.stoppedText && targetSessionId) {
+        this.recordStoppedReply(latestItem, targetSessionId, intermediate.routeKey, intermediate.stoppedText)
+      } else {
+        this.host.store.markBindingReplied(intermediate.routeKey)
+      }
     }
   }
 
@@ -516,12 +591,22 @@ export class TurnReplyDelivery {
       acquired,
       batchItems,
       effectiveDecision,
-      replyText,
       startedMs,
       queueWaitMs = 0,
       execMs = 0,
     } = input
     const latestItem = batchItems[batchItems.length - 1]!
+    const readQuestion = () => this.host.pendingQuestionForTurn?.(acquired.sessionId, latestItem.activeTurn.id)
+    let pending = readQuestion()
+    let preparedModelLabel: string | undefined
+    if (pending?.delivered === false) {
+      const cardBot = resolveEffectiveCardBot(bot, latestItem.msg.chatType === 'group' ? input.groupConfig : undefined)
+      if (cardBot.replyFooterEnabled && cardBot.replyFooterModel) {
+        // A card receipt or cancellation can arrive while the footer is loading.
+        preparedModelLabel = await this.formatReplyModelLabel(effectiveDecision)
+        pending = readQuestion()
+      }
+    }
     if (!this.claimBatchActiveTurns(batchItems)) {
       return { dispose: acquired.disposeAfter, archive: false }
     }
@@ -546,7 +631,10 @@ export class TurnReplyDelivery {
       false,
     )
 
-    const outcome = resolveBatchReplyOutcome(batchItems, replyText, intermediateSentCount)
+    // Never move a withdrawn question's notice to a surviving input.
+    if (surviving.deliveryItem !== latestItem) pending = undefined
+    if (pending) latestItem.activeTurn.liveStream?.cancel()
+    const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
       transport,
@@ -568,7 +656,7 @@ export class TurnReplyDelivery {
       })
     } else {
       const delivered = await this.deliverAndRecordBatchReply({
-        input,
+        input: preparedModelLabel === undefined ? input : { ...input, preparedModelLabel },
         latestItem,
         deliveryItem: surviving.deliveryItem,
         outcome,
@@ -582,7 +670,8 @@ export class TurnReplyDelivery {
       // /stop and recall can arrive while the final Feishu request is in flight,
       // after the batch has already left the active-turn registry.
       let handoff: 'handoff' | 'stopped' | undefined
-      if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed()) {
+      if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed() ||
+          (outcome.silencedItem && pending)) {
         this.clearBatchPendingHandoffs(batchItems)
       } else {
         handoff = await this.dispatchBatchStagedHandoff({
@@ -591,10 +680,10 @@ export class TurnReplyDelivery {
           deliveryItem: surviving.deliveryItem,
           deliveredRouteKey: delivered.deliveredRouteKey,
           ...(delivered.sentReply ? { sentReply: delivered.sentReply } : {}),
-          normalizedReply: outcome.normalizedReply,
+          normalizedReply: delivered.normalizedReply,
         })
       }
-      const deliveredFinal = outcome.hasFinalText && delivered.sentReply?.messageId?.trim()
+      const deliveredFinal = delivered.normalizedReply && delivered.sentReply?.messageId?.trim()
       const target = surviving.deliveryItem.activeTurn.topicExecution
       const live = new Set(this.registry.liveTopicMembers(target, batchItems))
       for (const item of batchItems) {
@@ -652,10 +741,11 @@ export class TurnReplyDelivery {
   private computeCancelDisposeDecision(
     acquired: AcquiredAgent,
     routeKey: string,
+    confirmedReply = false,
   ): BatchSettlementDecision {
     const currentBinding = this.host.store.getBinding(routeKey)
     const dispose = Boolean(
-      acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
+      acquired.disposeAfter || (!confirmedReply && acquired.isNew && currentBinding?.hasReplied === false),
     )
     return { dispose, archive: dispose }
   }
@@ -783,15 +873,16 @@ export class TurnReplyDelivery {
   }
 
   private async sendFinalBatchReplyOrHandleRecall(
-    input: SettleBatchReplyInput,
+    input: DeliverBatchReplyParams['input'],
     deliveryItem: QueuedWorkerTurnItem,
-    normalizedReply: string,
+    outcome: BatchReplyOutcome,
     fallbackText: string | undefined,
   ): Promise<
     | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
     | {
         readonly cancelled: false
         readonly deliveredRouteKey: string
+        readonly revisedText?: string
         readonly sentReply?: SendLarkReplyResult
       }
   > {
@@ -824,12 +915,15 @@ export class TurnReplyDelivery {
         deliveryItem.msg,
         effectiveDecision,
         acquired.sessionId,
-        normalizedReply,
+        outcome.normalizedReply,
         groupConfig,
         fallbackText,
         acquired.agent.session,
         {
           startedMs,
+          preparedModelLabel: input.preparedModelLabel,
+          pendingQuestion: outcome.pendingQuestion,
+          notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem, { batchItems }),
           ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
           ...(explicitOriginHuman || deliveryItem.originHuman
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
@@ -839,8 +933,22 @@ export class TurnReplyDelivery {
           ...(adoptedReaction ? { adoptedReaction } : {}),
         },
       )
+      if (delivered.cancelled) {
+        this.clearBatchPendingHandoffs(batchItems)
+        if (delivered.revisedText && delivered.sent?.messageId?.trim()) {
+          this.recordStoppedReply(deliveryItem, acquired.sessionId, delivered.routeKey, delivered.revisedText)
+          return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, delivered.routeKey, true) }
+        }
+        this.host.store.recordEvent({
+          botId: bot.id, chatId: deliveryItem.msg.chatId, routeKey: effectiveDecision.routeKey,
+          sessionId: acquired.sessionId, traceId: deliveryItem.traceId, kind: 'lifecycle',
+          summary: '提问已结束或投递已取消，跳过剩余富文本',
+        })
+        return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey) }
+      }
       return {
         cancelled: false,
+        revisedText: delivered.revisedText,
         deliveredRouteKey: delivered.routeKey,
         ...(delivered.sent ? { sentReply: delivered.sent } : {}),
       }
@@ -885,11 +993,32 @@ export class TurnReplyDelivery {
     }
   }
 
+  private markReply(item: QueuedWorkerTurnItem, routeKey: string, text: string): void {
+    if (text && item.msg.chatType === 'group') {
+      this.host.triage?.context.recordWorkerReply(routeKey, text, Date.now(), {
+        chatScopeKey: `chat:${item.activeTurn.botId}:${item.msg.chatId}`,
+      })
+    }
+    this.host.store.markBindingReplied(routeKey)
+  }
+
+  private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string): void {
+    const { activeTurn: turn, msg, traceId } = item
+    this.markReply(item, routeKey, text)
+    if (turn.topicExecution) turn.topicExecution.outcome = 'stopped'
+    this.host.store.recordEvent({
+      botId: turn.botId, chatId: msg.chatId, routeKey, sessionId, traceId,
+      durationMs: Date.now() - turn.startedAtMs, kind: 'reply',
+      summary: `用户已停止，已确认发送 ${text.length} 字，未继续投递`,
+    })
+  }
+
   private async deliverAndRecordBatchReply(params: DeliverBatchReplyParams): Promise<
     | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
     | {
         readonly cancelled: false
         readonly deliveredRouteKey: string
+        readonly normalizedReply: string
         readonly sentReply?: SendLarkReplyResult
       }
   > {
@@ -897,7 +1026,7 @@ export class TurnReplyDelivery {
       input,
       latestItem,
       deliveryItem,
-      outcome: { normalizedReply, hasFinalText, interceptedSilentSentinel },
+      outcome,
       intermediateSentCount,
       replySender,
       latencyMs,
@@ -913,6 +1042,8 @@ export class TurnReplyDelivery {
       reattachedFromHotReload = false,
     } = input
 
+    const { interceptedSilentSentinel } = outcome
+    let { normalizedReply, hasFinalText, cardAlreadyDelivered } = outcome
     if (interceptedSilentSentinel) {
       this.host.ctx.logger.warn(
         `[workmate][trace=${latestItem.traceId}][bot=${bot.id}][session=${acquired.sessionId}] intercepted silent sentinel on non-silent turn (trigger=${effectiveDecision.trigger})`,
@@ -920,24 +1051,24 @@ export class TurnReplyDelivery {
     }
     let deliveredRouteKey = effectiveDecision.routeKey
     let sentReply: SendLarkReplyResult | undefined
-    if (hasFinalText || intermediateSentCount === 0) {
+    if (hasFinalText || (!cardAlreadyDelivered && intermediateSentCount === 0)) {
       const sendResult = await this.sendFinalBatchReplyOrHandleRecall(
         input,
         deliveryItem,
-        normalizedReply,
+        outcome,
         interceptedSilentSentinel ? UNEXPECTED_SILENT_SENTINEL_FALLBACK : undefined,
       )
       if (sendResult.cancelled) return sendResult
       deliveredRouteKey = sendResult.deliveredRouteKey
       sentReply = sendResult.sentReply
+      if (sendResult.revisedText !== undefined) {
+        normalizedReply = sendResult.revisedText
+        hasFinalText = !!normalizedReply
+        cardAlreadyDelivered = !hasFinalText
+      }
     }
 
-    if (hasFinalText && latestItem.msg.chatType === 'group') {
-      this.host.triage?.context.recordWorkerReply(deliveredRouteKey, normalizedReply, Date.now(), {
-        chatScopeKey: `chat:${bot.id}:${latestItem.msg.chatId}`,
-      })
-    }
-    this.host.store.markBindingReplied(deliveredRouteKey)
+    this.markReply(latestItem, deliveredRouteKey, normalizedReply)
     this.host.store.recordMetric({
       botId: bot.id,
       chatId: latestItem.msg.chatId,
@@ -963,6 +1094,7 @@ export class TurnReplyDelivery {
       durationMs: latencyMs,
       kind: 'reply',
       summary: buildBatchReplyAuditSummary({
+        cardAlreadyDelivered,
         intermediateSentCount,
         sendIntermediateMessages: effectiveDecision.sendIntermediateMessages,
         hasFinalText,
@@ -976,6 +1108,7 @@ export class TurnReplyDelivery {
     return {
       cancelled: false,
       deliveredRouteKey,
+      normalizedReply,
       ...(sentReply ? { sentReply } : {}),
     }
   }
@@ -1377,12 +1510,8 @@ export class TurnReplyDelivery {
     return defaultSettlement
   }
 
-  private async formatReplyModelLabel(
-    agentPreset: string,
-    explicitModel?: string,
-    runtimeProfileId?: string,
-    reasoningEffort?: string,
-  ): Promise<string> {
+  private async formatReplyModelLabel(decision: AgentDecision): Promise<string> {
+    const { agentPreset, model: explicitModel, runtimeProfileId, reasoningEffort } = decision
     const runtimeList = await this.host.runtimes.list().catch(() => [])
     const runtimeOpt = runtimeList.find((r) => r.id === agentPreset)
     const baseRuntimeLabel = runtimeOpt?.name ?? agentPreset
@@ -1431,14 +1560,15 @@ export class TurnReplyDelivery {
     return [runtimeLabel, fullModel].filter(Boolean).join(' · ')
   }
 
-  async deliverIntermediateReply(
+  private async deliverIntermediateReply(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
     msg: InboundLarkMessage,
     decision: AgentDecision,
-    stepText: string,
+    text: string,
     session?: Session,
     collabMeta?: {
+      readonly notice?: ReplyNotice
       readonly sessionId?: string
       readonly groupConfig?: LarkGroupConfig
       readonly startedMs?: number
@@ -1447,40 +1577,35 @@ export class TurnReplyDelivery {
     },
   ): Promise<{
     readonly sent: boolean
+    readonly stoppedText?: string
+    readonly noticeAcknowledged?: boolean
     readonly routeKey: string
     readonly rootId?: string
     readonly threadId?: string
   }> {
-    const text = normalizeReplyText(stepText, {
-      allowSilentSentinel: true,
-    })
     if (!text) return { sent: false, routeKey: decision.routeKey }
-    const card = decision.useCard
-      ? buildReplyCard({
-          markdown: text,
-          bot: {
-            ...bot,
-            dshSessionLinkInCard: false,
-            replyFooterEnabled: false,
-            replyFooterTopicTitle: false,
-          },
-        })
-      : undefined
     const sid = collabMeta?.sessionId ?? (session?.id as string | undefined)
-    const sent = await this.sendReplyWithCardFallback({
+    const transmission = await sendReplyWithCardFallback({
+      notice: collabMeta?.notice,
       botId: bot.id,
       transport,
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       text,
-      ...(card ? { card } : {}),
-      buildFallbackPost: (chunk) => buildLarkPostPayload(chunk),
-      ...(sid ? { sessionId: sid } : {}),
-      ...(session ? { session } : {}),
+      render: markdown => decision.useCard ? {
+        card: buildReplyCard({
+          markdown, bot: { ...bot, dshSessionLinkInCard: false, replyFooterEnabled: false, replyFooterTopicTitle: false },
+        }),
+      } : { text: markdown },
+      buildFallbackPost: chunk => buildLarkPostPayload(chunk),
+      record: id => this.hydrator.recordSentLarkMessage(sid, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
     })
+    if (!transmission.text) return { sent: false, routeKey: decision.routeKey }
+    const { sent, noticeAcknowledged } = transmission
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
-    if (sid) {
+    if (sid && !transmission.cancelled) {
       const effectiveGroup =
         collabMeta?.groupConfig ??
         (msg.chatType === 'group'
@@ -1503,6 +1628,8 @@ export class TurnReplyDelivery {
     }
     return {
       sent: true,
+      ...(transmission.cancelled ? { stoppedText: transmission.text } : {}),
+      noticeAcknowledged,
       routeKey,
       ...(sent?.rootId ? { rootId: sent.rootId } : {}),
       ...(sent?.threadId ? { threadId: sent.threadId } : {}),
@@ -1520,6 +1647,9 @@ export class TurnReplyDelivery {
     fallbackText?: string,
     session?: Session,
     collabMeta?: {
+      readonly notice?: ReplyNotice
+      readonly preparedModelLabel?: string
+      readonly pendingQuestion?: boolean
       readonly startedMs?: number
       readonly senderName?: string
       readonly originHuman?: PeerCollabOriginHuman
@@ -1532,7 +1662,12 @@ export class TurnReplyDelivery {
         readonly emojiType: string
       }
     },
-  ): Promise<{ readonly routeKey: string; readonly sent?: SendLarkReplyResult }> {
+  ): Promise<{
+    readonly routeKey: string
+    readonly sent?: SendLarkReplyResult
+    readonly revisedText?: string
+    readonly cancelled?: boolean
+  }> {
     let text =
       normalizeReplyText(replyText, { allowSilentSentinel: true }) ||
       fallbackText ||
@@ -1561,15 +1696,10 @@ export class TurnReplyDelivery {
         : undefined
     const modelLabel =
       cardBot.replyFooterEnabled && cardBot.replyFooterModel
-        ? await this.formatReplyModelLabel(
-            decision.agentPreset,
-            decision.model,
-            decision.runtimeProfileId,
-            decision.reasoningEffort,
-          )
+        ? collabMeta?.preparedModelLabel ?? await this.formatReplyModelLabel(decision)
         : ''
     const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
-    const request = directLive(bot, msg, decision)
+    const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision)
     const direct = item && item.msg === msg && !!request
     const proposal = direct && item.activeTurn.live
     const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text,
@@ -1591,52 +1721,41 @@ export class TurnReplyDelivery {
           : '\n\n未生成可用交互，请补充条件后用 /live 重试。'
       }
       if (this.registry.isTurnRecalled(bot.id, item) || item.cancelController.signal.aborted) {
-        return { routeKey: decision.routeKey }
+        throw new LiveDeliveryError('Live 生成已取消，已停止投递', true)
       }
     }
     const sessionUrl = this.host.sessionWebUrl(sessionId)
-    const card = live?.card ?? (decision.useCard
-      ? buildReplyCard({
-          markdown: text,
-          bot: cardBot,
-          ...(topicTitle ? { topicTitle } : {}),
-          modelLabel,
-          sessionUrl,
-        })
-      : undefined)
-    const post = !card
-      ? buildReplyPost({
-          markdown: text,
-          bot: cardBot,
-          ...(topicTitle ? { topicTitle } : {}),
-          modelLabel,
-          sessionUrl,
-        })
-      : undefined
-    const sent = streamed ?? await this.sendReplyWithCardFallback({
+    const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
+    const liveCard = live?.card
+    const transmission = streamed ? { sent: streamed, text, cancelled: false } : await sendReplyWithCardFallback({
+      notice: collabMeta?.notice,
       botId: bot.id,
       transport,
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       text,
-      ...(card ? { card } : {}),
-      ...(post ? { post } : {}),
-      buildFallbackPost: (chunk, isLast) =>
-        isLast
-          ? buildReplyPost({
-              markdown: chunk,
-              bot: cardBot,
-              ...(topicTitle ? { topicTitle } : {}),
-              modelLabel,
-              sessionUrl,
-            })
-          : buildLarkPostPayload(chunk),
-      sessionId,
-      ...(session ? { session } : {}),
-      ...(live ? { onCardSent: live.confirm, text: text + '\n\n飞书未能展示交互卡，请用 /live 重试。' } : {}),
+      onCardSent: live?.confirm,
+      fallbackText: live ? text + '\n\n飞书未能展示交互卡，请用 /live 重试。' : undefined,
+      render: markdown => liveCard || decision.useCard
+        ? { card: liveCard ?? buildReplyCard({ markdown, ...footer }) }
+        : { text: markdown, post: buildReplyPost({ markdown, ...footer }) },
+      buildFallbackPost: (markdown, withFooter) =>
+        withFooter ? buildReplyPost({ markdown, ...footer }) : buildLarkPostPayload(markdown),
+      record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
     })
+    if (!transmission.text) {
+      return { routeKey: decision.routeKey, revisedText: '', cancelled: transmission.cancelled }
+    }
+    const { sent } = transmission
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    if (transmission.cancelled) return { routeKey, sent, revisedText: transmission.text, cancelled: true }
+    const result = {
+      routeKey,
+      ...(sent ? { sent } : {}),
+      ...(transmission.text !== text ? { revisedText: transmission.text } : {}),
+    }
     this.syncCollabTaskOnReplyDelivery({
       bot,
       msg,
@@ -1654,7 +1773,7 @@ export class TurnReplyDelivery {
     const target = collabMeta?.execution
     const source = target && collabMeta.batchItems
       ? this.registry.liveTopicMembers(target, collabMeta.batchItems).at(-1) : undefined
-    if (target && collabMeta.batchItems && !source) return { routeKey, ...(sent ? { sent } : {}) }
+    if (target && collabMeta.batchItems && !source) return result
     const alternate = source && source.msg !== msg ? source : undefined
     await this.host.topics
       ?.recordReplyDelivery({
@@ -1682,91 +1801,7 @@ export class TurnReplyDelivery {
           `[workmate][topics] recordReplyDelivery failed: ${err instanceof Error ? err.message : String(err)}`,
         )
       })
-    return { routeKey, ...(sent ? { sent } : {}) }
-  }
-
-  private async sendReplyWithCardFallback(input: {
-    readonly botId: string
-    readonly transport: LarkBotTransport
-    readonly chatId: string
-    readonly replyToMessageId: string
-    readonly replyMode: AgentDecision['replyMode']
-    readonly text: string
-    readonly card?: Record<string, unknown>
-    readonly post?: Record<string, unknown>
-    readonly onCardSent?: (message: string) => void
-    readonly buildFallbackPost: (chunk: string, isLast: boolean) => Record<string, unknown>
-    readonly sessionId?: string
-    readonly session?: Session
-  }): Promise<SendLarkReplyResult | undefined> {
-    const {
-      botId,
-      transport,
-      chatId,
-      replyToMessageId,
-      replyMode,
-      text,
-      card,
-      post,
-      buildFallbackPost,
-      sessionId,
-      session,
-    } = input
-    if (!card) {
-      const sent = await transport.sendReply({
-        chatId,
-        replyToMessageId,
-        replyMode,
-        text,
-        ...(post ? { post } : {}),
-      })
-      this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
-      return sent
-    }
-
-    try {
-      const sent = await transport.sendReply({
-        chatId,
-        replyToMessageId,
-        replyMode,
-        card,
-      })
-      if (sent?.messageId) input.onCardSent?.(sent.messageId)
-      this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
-      return sent
-    } catch (err) {
-      if (!isLarkCardFallbackError(err)) throw err
-      const detail = describeLarkApiError(err)
-      const cardBytes = Buffer.byteLength(JSON.stringify(card), 'utf8')
-      const rawChunks = splitLarkPostMarkdownChunks(text)
-      const chunks = rawChunks.length > 0 ? rawChunks : [text]
-      this.host.ctx.logger.warn(
-        `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
-      )
-      let firstSent: SendLarkReplyResult | undefined
-      let allAcknowledged = true
-      for (let i = 0; i < chunks.length; i += 1) {
-        const chunk = chunks[i]!
-        const isLast = i === chunks.length - 1
-        const chunkReplyTo =
-          i === 0
-            ? replyToMessageId
-            : replyMode === 'new-topic'
-              ? firstSent?.rootId || firstSent?.messageId || replyToMessageId
-              : replyToMessageId
-        const sentChunk = await transport.sendReply({
-          chatId,
-          replyToMessageId: chunkReplyTo,
-          replyMode,
-          text: chunk,
-          post: buildFallbackPost(chunk, isLast),
-        })
-        this.hydrator.recordSentLarkMessage(sessionId, session, sentChunk?.messageId)
-        if (!sentChunk?.messageId?.trim()) allAcknowledged = false
-        if (i === 0) firstSent = sentChunk
-      }
-      return allAcknowledged ? firstSent : undefined
-    }
+    return result
   }
 
   private syncCollabTaskOnReplyDelivery(input: {

@@ -1,4 +1,4 @@
-import { createQuestionWait, QUESTION_PENDING_NOTICE } from './question-wait.js'
+import { createQuestionWait } from './question-wait.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -256,7 +256,6 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
       },
       wait.signal,
     )
-    if (wait.deferred && res.status !== 'failed') onEvent({ type: 'text-delta', text: QUESTION_PENDING_NOTICE })
     return {
       status: wait.deferred && res.status === 'interrupted' ? 'completed' : res.status,
       ...(res.usage ? { usage: res.usage } : {}),

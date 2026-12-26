@@ -1,15 +1,24 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { normalizeReplyText } from '@workmate/channel-lark'
+import { LarkBotConfigSchema, LarkBotTransport, normalizeReplyText } from '@workmate/channel-lark'
 import type {
   InboundLarkMessage,
   LarkBotConfig,
-  LarkBotTransport,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { LiveService } from '../src/live/service.js'
 import { LiveStream } from '../src/live/stream.js'
+import { SessionCoordinator } from '../src/session-coordinator.js'
+import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
+import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
+import { FeishuAskUserService } from '../src/ask-user-service.js'
+import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
+import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
+import { LarkBridgeStore } from '../src/store.js'
 import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
 import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
@@ -326,6 +335,44 @@ function view(s) {
 }
 
 describe('settlement of a published Live reply', () => {
+  it.each(['card', 'fallback', 'question'])('binds only an acknowledged Live card and honors a pending question (%s)', async mode => {
+    const bot = makeBot({ experimental: { live: true } })
+    const h = createHarness({ bot })
+    const item = h.makeItem()
+    Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
+    Object.assign(item.decision, { userText: '/live 估算', useCard: true })
+    item.activeTurn.live = { seq: 9, program: 'private-program' }
+    const confirm = vi.fn()
+    const prepare = vi.fn(async () => ({ card: { title: '交互卡' }, confirm }))
+    Object.assign(h.host, {
+      liveAnswers: { prepare },
+      pendingQuestionForTurn: () => mode === 'question'
+        ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
+    })
+    const send = vi.mocked(h.transport.sendReply)
+    if (mode === 'fallback') send.mockRejectedValueOnce({ code: 230025 })
+    send.mockResolvedValue({ messageId: 'delivered' })
+    await h.delivery.settleBatchReply({
+      bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(), batchItems: [item],
+      effectiveDecision: item.decision, replyText: '公开说明', startedMs: Date.now(),
+    })
+    expect(send).toHaveBeenCalledTimes(mode === 'fallback' ? 2 : 1)
+    expect(JSON.stringify(send.mock.calls)).not.toContain('private-program')
+    if (mode === 'card') {
+      expect(send.mock.calls[0]![0].card).toEqual({ title: '交互卡' })
+      expect(confirm).toHaveBeenCalledExactlyOnceWith('delivered')
+    } else {
+      expect(confirm).not.toHaveBeenCalled()
+      if (mode === 'question') {
+        expect(prepare).not.toHaveBeenCalled()
+        expect(JSON.stringify(send.mock.calls[0]![0].card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+      } else {
+        expect(send.mock.calls[1]![0].text).toContain('公开说明')
+        expect(send.mock.calls[1]![0].text).toContain('飞书未能展示交互卡')
+      }
+    }
+  })
+
   it('fits the complete explanation and current controls onto the same card once', async () => {
     const h = await startedPreview()
     await h.settle()
@@ -418,6 +465,10 @@ describe('settlement of a published Live reply', () => {
   describe.each(['text', 'pointer'])('Live %s follow-up', mode => {
     async function pendingFollowUp() {
       const h = await startedPreview()
+      h.item.activeTurn.pendingHandoff = {
+        targetOpenId: 'peer', targetName: 'peer', mode: 'local', summary: 'pending',
+        artifacts: [], files: [], stagedAtMs: Date.now(),
+      }
       h.patch.mockRejectedValueOnce(mode === 'text' ? { code: 230025 } : Error('connection lost'))
       const started = Promise.withResolvers<AbortSignal>()
       const receipt = Promise.withResolvers<{ messageId: string }>()
@@ -491,7 +542,1067 @@ describe('settlement of a published Live reply', () => {
   })
 })
 
+async function startQuestionTurn(
+  delivery: 'failed' | 'unconfirmed' | 'delivered',
+  trigger: 'mention' | 'active-thread' | 'listener',
+  size: 1 | 2,
+) {
+  vi.useFakeTimers()
+  const h = createHarness()
+  const acquired = makeAcquired()
+  const bot = makeBot()
+  const { sessionId } = acquired
+  const batchItems = Array.from({ length: size }, (_, i) => {
+    const item = h.makeItem({ messageId: `om_input_${i}`, trigger })
+    Object.assign(item.msg, { rootId: 'om_root', threadId: 'omt_thread' })
+    Object.assign(item.decision, { routeKey: 'cli_test:oc_team:omt_thread' })
+    item.activeTurn.sessionId = sessionId
+    return item
+  })
+  const latestItem = batchItems.at(-1)!
+  const effectiveDecision = latestItem.decision
+  const envelope = assembleBatchExecutionEnvelope({ bot, batchItems, latestItem, effectiveDecision })
+  const unregister = h.registry.registerExecutingTurnContext(sessionId, envelope.executingTurnCtx)
+  const dir = mkdtempSync(join(tmpdir(), 'wm-question-delivery-'))
+  const store = new LarkBridgeStore(dir)
+  store.upsertBot({ ...bot, defaultWorkingDir: dir })
+  const receipt = Promise.withResolvers<{ messageId: string }>()
+  const service = new FeishuAskUserService({
+    ctx: h.host.ctx, store, sessionWebUrl: () => undefined,
+    getExecutingTurnContext: sid => h.registry.getExecutingTurnContext(sid),
+    sendOriginCard: async () => {
+      if (delivery === 'failed') throw new Error('delivery failed')
+      return delivery === 'unconfirmed' ? receipt.promise : { messageId: 'om_card' }
+    },
+    patchOriginCard: async () => {},
+  })
+  onTestFinished(() => {
+    unregister()
+    service.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.useRealTimers()
+  })
+  Object.assign(h.host, { pendingQuestionForTurn: service.pendingQuestionForTurn.bind(service) })
+  const result = service.requestForSession({
+    sessionId, questions: [{ id: 'color', question: '选择颜色' }], timeoutMs: 5000,
+  })
+  await vi.advanceTimersByTimeAsync(5000)
+  const expired = await result
+  expect(expired.status).toBe('pending')
+  const finish = vi.fn(async () => {})
+  latestItem.activeTurn.cotController = { finish, isSettled: true, isRemotelyClosed: true } as never
+  let settlement: Awaited<ReturnType<TurnReplyDelivery['settleBatchReply']>> | undefined
+  const settle = async (replyText: string) => {
+    await h.delivery.closeBatchCot(batchItems, envelope.resolveCotCloseStatus(false, replyText))
+    settlement = await h.delivery.settleBatchReply({
+      bot, transport: h.transport, groupConfig: undefined, acquired, batchItems,
+      effectiveDecision, replyText, startedMs: Date.now() - 5000,
+    })
+    return vi.mocked(h.transport.sendReply).mock.calls.map(([message]) => message.text)
+  }
+  return {
+    ...h, bot, batchItems, sessionId, latestItem, envelope, finish, settle, receipt, expired,
+    service, store, dir, acquired, getSettlement: () => settlement,
+  }
+}
+
+const DELIVERED_CARD = {
+  executionId: 'current', delivered: true, canSkipEmptyReply: true, unconfirmedAtTimeout: false,
+} as const
+const FAILED_NOTICE = '提问卡片发送失败，请在 WorkMate 控制台回复。'
+const UNCONFIRMED_NOTICE = '提问卡片未确认送达，请在 WorkMate 控制台回复。'
+const PROGRESS = '检查已完成，仍有风险。'
+const CONCLUSION = '已保留变更清单。'
+
+function questionStream(h: Awaited<ReturnType<typeof startQuestionTurn>>, isSilenced = () => false) {
+  const hooks = createTurnExecutionHooks({
+    ...h, decision: { ...h.latestItem.decision, sendIntermediateMessages: true },
+    executingTurnCtx: h.envelope.executingTurnCtx, cancelSignal: h.latestItem.cancelController.signal,
+    isSilenced, isBatchCancelled: () => false, onRoutePromoted: () => {},
+  })
+  const tracker = new TurnFinalReplyTracker(hooks)
+  const emit = (text: string, kind: 'intermediate' | 'standalone' | 'final') => {
+    const block = { type: 'text', text }
+    const content = kind === 'intermediate' ? [block, { type: 'tool-call', callId: 'step' }] : [block]
+    tracker.onEvent({ type: 'assistant/message', data: { message: { content } } } as SessionEvent)
+    if (kind === 'standalone') {
+      tracker.onEvent({ type: 'tool/call', data: { callId: 'step' } } as SessionEvent)
+      tracker.onEvent({ type: 'tool/result', data: { message: { toolCallId: 'step' } } } as SessionEvent)
+    }
+    return tracker.flush()
+  }
+  return { emit, settle: () => h.settle(tracker.result()) }
+}
+
+const CARD_REJECTED = () => Object.assign(new Error('invalid card'), { code: 230099 })
+const PROGRESS_PARTS = ['甲', '乙', '丙'].map(value => value.repeat(3999))
+const LONG_PROGRESS = PROGRESS_PARTS.join('\n\n')
+
+async function startStoppableQuestion(trigger: 'listener' | 'mention') {
+  const h = await startQuestionTurn('failed', trigger, 1)
+  const { store, service, latestItem, bot, sessionId } = h
+  const { msg, decision, cancelController, activeTurn } = latestItem
+  Object.assign(decision, { useCard: true })
+  const archiveSession = vi.fn(async () => true)
+  const sessions = new SessionCoordinator({
+    store, hasPendingQuestion: (id: string) => service.hasPending(id), workspaces: { archiveSession },
+    disposeReminderHandle: async () => {}, cancelQuestions: (id: string) => service.cancelMatching({ sessionId: id }),
+  } as never)
+  const binding = sessions['createBinding'](bot, msg, decision, sessionId, h.dir)
+  expect(binding.hasReplied).toBe(trigger === 'mention')
+  store.upsertBinding(binding)
+  const { routeKey } = decision
+  for (const key of ['getBinding', 'getBindingBySessionId', 'touchBinding', 'bindRouteAlias', 'promoteBindingRoute'] as const) {
+    Object.assign(h.host.store, { [key]: store[key].bind(store) })
+  }
+  h.mocks.markBindingReplied.mockImplementation(store.markBindingReplied.bind(store))
+  Object.assign(h.host, { sessions, cancelQuestions: service.cancelMatching.bind(service) })
+  Object.assign(h.host.ctx, { agents: { get: () => ({ status: 'idle', cancel: vi.fn() }) } })
+  sessions.markTurnRegistered(sessionId)
+  activeTurn.pendingHandoff = { summary: '不应交棒' } as never
+  onTestFinished(h.registry.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId,
+    cancelController, { sessionId, routeKey }))
+  const stop = async () => {
+    const result = await cancelTurnsByUserRequest(h.host, h.registry, h.delivery, {
+      botId: bot.id, chatId: msg.chatId, chatType: msg.chatType, routeKey, sessionId,
+    })
+    expect(result.cancelledTurns).toBe(1)
+    expect(service.listPending()).toHaveLength(0)
+  }
+  const cleanup = async () => {
+    const settlement = h.getSettlement()!
+    const executor = new InboundTurnExecutor(h.host, h.registry, h.hydrator, h.delivery, {} as never)
+    await executor['cleanupBatchTurnResources']({
+      transport: h.transport, batchItems: h.batchItems, trackedSessionId: sessionId, slotSessionId: sessionId,
+      trackedRouteKey: routeKey, leaderRegistered: true,
+      shouldDisposeEphemeral: settlement.dispose, shouldArchiveEphemeral: settlement.archive,
+    })
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(activeTurn.pendingHandoff).toBeUndefined()
+    return settlement
+  }
+  const replies = () => h.mocks.recordEvent.mock.calls.map(([event]) => event).filter(event => event.kind === 'reply')
+  return { ...h, stop, cleanup, archiveSession, replies, send: vi.mocked(h.transport.sendReply) }
+}
+
+type WireRequest = { data: { msg_type: string; content: string }; path?: { message_id: string } }
+const LIMITED = { code: 99991400, msg: 'frequency limit exceeded' }
+const INVALID_CARD = { code: 230099, msg: 'invalid card' }
+const ACCEPTED = { code: 0, data: { message_id: 'om_confirmed', root_id: 'om_part_root' } }
+
+function useRateLimitedTransport(
+  h: Awaited<ReturnType<typeof startQuestionTurn>>,
+  respond: (request: WireRequest) => unknown,
+) {
+  const transport = new LarkBotTransport(
+    LarkBotConfigSchema.parse({ ...h.bot, defaultWorkingDir: h.dir }),
+    { onMessage: () => {}, logger: () => {} },
+  )
+  const wire = vi.fn(async (request: WireRequest) => respond(request))
+  const sdk = transport as unknown as { client: { im: { message: { reply: typeof wire; create: typeof wire } } } }
+  Object.assign(sdk.client.im.message, { reply: wire, create: wire })
+  vi.mocked(h.transport.sendReply).mockImplementation(transport.sendReply.bind(transport))
+  return wire
+}
+
+describe.each(['standalone', 'intermediate'] as const)('%s question progress receipts', phase => {
+  it.each([
+    ['card', 'unknown', 0, 'failed'],
+    ['post', 'unknown', 0, 'arrived'],
+    ['card', 'unknown', 2, 'pending'],
+    ['post', 'missing', 1, 'pending'],
+    ['card', 'rejected', 0, 'arrived'],
+    ['post', 'rejected', 0, 'failed'],
+    ['card', 'rejected', 1, 'pending'],
+    ['post', 'rejected', 2, 'arrived'],
+  ] as const)('settles %s with %s result after %i limits and original card %s', async (mode, result, limits, status) => {
+    const h = await startQuestionTurn('unconfirmed', 'active-thread', 2)
+    Object.assign(h.latestItem.decision, { useCard: mode === 'card', replyMode: mode === 'card' ? 'chat' : 'new-topic' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count <= limits) return LIMITED
+      if (count > limits + 1) return ACCEPTED
+      if (result === 'rejected') return { code: 230001, msg: 'invalid parameters' }
+      if (result === 'missing') return { code: 0, data: {} }
+      throw new Error('offline')
+    })
+    const stream = questionStream(h)
+    const pending = stream.emit([PROGRESS, UNCONFIRMED_NOTICE].join('\n\n'), phase)
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(limits + 1)
+    const request = wire.mock.calls.at(-1)![0]
+    expect(!!request.path).toBe(mode === 'post')
+    expect(request.data.content).toContain(PROGRESS)
+    expect(request.data.content).toContain(UNCONFIRMED_NOTICE)
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+    expect(h.latestItem.activeTurn.intermediateSentCount).toBe(0)
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+    if (status === 'arrived') h.receipt.resolve({ messageId: 'om_question' })
+    if (status === 'failed') h.receipt.reject(new Error('origin failed'))
+    await vi.advanceTimersByTimeAsync(0)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(limits + 2)
+    const final = wire.mock.calls.at(-1)![0].data.content
+    const notice = status === 'failed' ? FAILED_NOTICE : status === 'pending' ? UNCONFIRMED_NOTICE : ''
+    const expected = [result === 'rejected' ? PROGRESS : '', CONCLUSION, notice].filter(Boolean)
+    for (const text of [PROGRESS, CONCLUSION, FAILED_NOTICE, UNCONFIRMED_NOTICE]) {
+      expect(final.split(text)).toHaveLength(expected.includes(text) ? 2 : 1)
+    }
+    expect(h.mocks.recordWorkerReply.mock.calls.map(([, text]) => text)).toEqual([expected.join('\n\n')])
+  })
+
+  it('does not fall back or repeat ambiguous card errors when there is no conclusion', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) throw new Error('card request failed without a receipt')
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    expect(wire).toHaveBeenCalledOnce()
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(2)
+    expect(h.mocks.recordWorkerReply.mock.calls.map(([, text]) => text)).toEqual([FAILED_NOTICE])
+    expect(wire.mock.calls[1]![0].data.content).not.toContain(PROGRESS)
+  })
+
+  it('preserves the ordinary dispatch policy when progress has no system notice', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) throw new Error('offline')
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    await stream.emit(PROGRESS, phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(2)
+    const final = wire.mock.calls[1]![0].data.content
+    expect(final.includes(PROGRESS)).toBe(phase === 'standalone')
+    expect(final).toContain(CONCLUSION)
+    expect(final).toContain(FAILED_NOTICE)
+  })
+})
+
+describe.each([1, 2])('question delivery during rate limit wait %i', attempts => {
+  // First retry is after 500–749ms. A second delay adds at least 1500ms.
+  const enterWait = () => vi.advanceTimersByTimeAsync(attempts === 1 ? 0 : 850)
+
+  it.each(['card', 'post', 'chat', 'fallback'] as const)('does not retry %s after stop', async mode => {
+    const h = await startStoppableQuestion('listener')
+    Object.assign(h.latestItem.decision, { useCard: mode === 'card' || mode === 'fallback' })
+    if (mode === 'chat') Object.assign(h.latestItem.decision, { replyMode: 'chat' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (mode === 'fallback' && data.msg_type === 'interactive') return INVALID_CARD
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(PROGRESS)
+    await enterWait()
+    expect(count).toBe(attempts)
+    expect(wire.mock.calls[0]![0].data.content).toContain(FAILED_NOTICE)
+    await h.stop()
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(count).toBe(attempts)
+    expect(h.replies()).toEqual([])
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+    expect(await h.cleanup()).toEqual({ dispose: true, archive: true })
+  })
+
+  it.each(['recall', 'other-execution'] as const)('aborts the pending card on %s', async reason => {
+    const h = await startStoppableQuestion('mention')
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count <= attempts ? LIMITED : ACCEPTED)
+    const pending = h.settle(PROGRESS)
+    await enterWait()
+    if (reason === 'recall') h.latestItem.activeTurn.cancelledByRecall = true
+    else onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, {
+      ...h.envelope.executingTurnCtx, executionId: 'replacement',
+    }))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(attempts)
+    expect(h.replies()).toEqual([])
+    await h.cleanup()
+  })
+
+  describe.each(['card', 'post', 'chat', 'fallback'] as const)('%s', mode => {
+    it.each(['arrived', 'failed', 'unchanged'] as const)('sends and records the latest mixed body (%s)', async status => {
+      const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+      Object.assign(h.bot, { dshSessionLinkInCard: true })
+      Object.assign(h.latestItem.decision, { useCard: mode === 'card' || mode === 'fallback' })
+      if (mode === 'chat') Object.assign(h.latestItem.decision, { replyMode: 'chat' })
+      let count = 0
+      const wire = useRateLimitedTransport(h, ({ data }) => {
+        if (mode === 'fallback' && data.msg_type === 'interactive') return INVALID_CARD
+        return ++count <= attempts ? LIMITED : ACCEPTED
+      })
+      const pending = h.settle(PROGRESS)
+      await enterWait()
+      expect(count).toBe(attempts)
+      expect(wire.mock.calls.at(-1)![0].data.content).toContain(UNCONFIRMED_NOTICE)
+      if (status === 'arrived') h.receipt.resolve({ messageId: 'om_question' })
+      if (status === 'failed') h.receipt.reject(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(3000)
+      await pending
+      const request = wire.mock.calls.at(-1)![0]
+      expect(count).toBe(attempts + 1)
+      expect(!!request.path).toBe(mode !== 'chat')
+      expect(request.data.content).toContain(PROGRESS)
+      expect(request.data.content).toContain('/sessions/sess_1')
+      expect(request.data.content.split(UNCONFIRMED_NOTICE)).toHaveLength(status === 'unchanged' ? 2 : 1)
+      expect(request.data.content.split(FAILED_NOTICE)).toHaveLength(status === 'failed' ? 2 : 1)
+      const notice = status === 'failed' ? FAILED_NOTICE : status === 'unchanged' ? UNCONFIRMED_NOTICE : ''
+      const text = notice ? `${PROGRESS}\n\n${notice}` : PROGRESS
+      expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(text)
+      expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'reply', summary: expect.stringContaining(`已回复 ${text.length} 字`),
+      }))
+    })
+  })
+
+  it.each(['card', 'post', 'fallback', 'prefix'] as const)('skips the stale notice-only %s request', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: mode !== 'post' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (data.msg_type === 'interactive' && (mode === 'fallback' || mode === 'prefix')) return INVALID_CARD
+      if (mode === 'prefix' && data.content.includes('甲甲甲')) return ACCEPTED
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(mode === 'prefix' ? PROGRESS_PARTS[0]! : '')
+    await enterWait()
+    expect(count).toBe(attempts)
+    const before = wire.mock.calls.length
+    h.receipt.resolve({ messageId: 'om_question' })
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(before)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(mode === 'prefix' ? PROGRESS_PARTS[0] : undefined)
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining(mode === 'prefix' ? '3999 字' : '提问卡片已送达'),
+    }))
+  })
+
+  it('retains acknowledged progress but stops all further posts and handoff', async () => {
+    const h = await startStoppableQuestion('listener')
+    let count = 0
+    const wire = useRateLimitedTransport(h, ({ data }) => {
+      if (data.msg_type === 'interactive') return INVALID_CARD
+      if (data.content.includes('甲甲甲')) return ACCEPTED
+      return ++count <= attempts ? LIMITED : ACCEPTED
+    })
+    const pending = h.settle(LONG_PROGRESS)
+    await enterWait()
+    expect(count).toBe(attempts)
+    await h.stop()
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2 + attempts)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+    expect(h.replies()).toHaveLength(1)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+  })
+
+  it.each(['standalone', 'intermediate'] as const)('deduplicates the updated %s notice by its actual receipt', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count <= attempts ? LIMITED : ACCEPTED)
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, phase)
+    await enterWait()
+    expect(count).toBe(attempts)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    const sent = wire.mock.calls.slice(attempts).map(([request]) => request.data.content)
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toContain(PROGRESS)
+    expect(sent[0]).toContain(FAILED_NOTICE)
+    expect(sent[1]).toContain(CONCLUSION)
+    expect(sent[1]).not.toContain(FAILED_NOTICE)
+    expect(sent.join('')).not.toContain(UNCONFIRMED_NOTICE)
+  })
+})
+
+describe('settling a retried question message', () => {
+  it.each([true, false])('settles only a confirmed in-flight retry if stopped after dispatch (receipt %s)', async ack => {
+    const h = await startStoppableQuestion('listener')
+    const response = Promise.withResolvers<unknown>()
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => ++count === 1 ? LIMITED : response.promise)
+    const pending = h.settle(PROGRESS)
+    await vi.advanceTimersByTimeAsync(850)
+    expect(wire).toHaveBeenCalledTimes(2)
+    await h.stop()
+    response.resolve(ack ? ACCEPTED : { code: 0, data: {} })
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2)
+    expect(h.replies()).toHaveLength(ack ? 1 : 0)
+    if (ack) expect(h.replies()[0].summary).toContain('停止')
+    expect(await h.cleanup()).toEqual({ dispose: !ack, archive: !ack })
+  })
+
+  it('refreshes the fallback post even after a retried card is rejected', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.bot, { dshSessionLinkInCard: true })
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => [LIMITED, INVALID_CARD, LIMITED, ACCEPTED][count++])
+    const pending = h.settle(PROGRESS)
+    await vi.advanceTimersByTimeAsync(800)
+    expect(wire).toHaveBeenCalledTimes(3)
+    h.receipt.resolve({ messageId: 'om_arrived' })
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    const requests = wire.mock.calls.map(([request]) => request.data)
+    expect(requests.map(req => req.msg_type)).toEqual(['interactive', 'interactive', 'post', 'post'])
+    expect(requests[2]!.content).toContain(UNCONFIRMED_NOTICE)
+    expect(requests[3]!.content).not.toContain(UNCONFIRMED_NOTICE)
+    expect(requests[3]!.content).toContain(PROGRESS)
+    expect(requests[3]!.content).toContain('/sessions/sess_1')
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS)
+  })
+
+  it.each(['intermediate', 'standalone'] as const)('does not replay %s progress after a retry times out', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) return LIMITED
+      if (count === 2) throw Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' })
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, phase)
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(2)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(3)
+    const final = wire.mock.calls[2]![0].data.content
+    expect(final).toContain(CONCLUSION)
+    expect(final).not.toContain(PROGRESS)
+    expect(final.split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+  })
+
+  it('keeps the original receipt semantics when the retry succeeds without a message id', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => [LIMITED, { code: 0, data: {} }, ACCEPTED][count++])
+    const stream = questionStream(h)
+    const pending = stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, 'intermediate')
+    await vi.advanceTimersByTimeAsync(0)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(3)
+    expect(wire.mock.calls[2]![0].data.content).toContain(FAILED_NOTICE)
+    expect(wire.mock.calls[2]![0].data.content).not.toContain(PROGRESS)
+  })
+})
+
+describe('settling interrupted question fallback posts', () => {
+  it.each(['listener', 'mention'] as const)('keeps the actual %s binding after a confirmed prefix and stop', async trigger => {
+    const h = await startStoppableQuestion(trigger)
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_first', rootId: 'om_first_root', threadId: 'omt_thread' }
+    })
+    await h.settle([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'))
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.store.getBindingBySessionId(h.sessionId)?.hasReplied).toBe(true)
+    expect(h.store.getBinding('cli_test:oc_team:om_first_root')?.sessionId).toBe(h.sessionId)
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.mocks.markBindingReplied).toHaveBeenCalledOnce()
+    expect(h.replies()).toEqual([expect.objectContaining({
+      routeKey: h.latestItem.decision.routeKey, summary: expect.stringContaining('3999 字'),
+    })])
+    expect(h.replies()[0].summary).toContain('停止')
+    expect(h.mocks.recordWorkerReply).toHaveBeenCalledExactlyOnceWith(
+      h.latestItem.decision.routeKey, PROGRESS_PARTS[0], expect.any(Number), { chatScopeKey: `chat:${h.bot.id}:${h.latestItem.msg.chatId}` },
+    )
+  })
+
+  it.each(['before', 'missing', 'blank', 'existing', 'ephemeral'] as const)(
+    'retains the original cleanup decision when stopped without a receipt (%s)', async mode => {
+      const h = await startStoppableQuestion('listener')
+      Object.assign(h.acquired, { isNew: mode !== 'existing', disposeAfter: mode === 'ephemeral' })
+      h.send.mockImplementationOnce(async () => {
+        if (mode === 'before') await h.stop()
+        throw CARD_REJECTED()
+      }).mockImplementationOnce(async () => {
+        await h.stop()
+        return mode === 'blank' ? { messageId: '  ' } : {}
+      })
+      await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+      expect(h.send).toHaveBeenCalledTimes(mode === 'before' ? 1 : 2)
+      const disposable = mode !== 'existing'
+      expect(await h.cleanup()).toEqual({ dispose: disposable, archive: disposable })
+      expect(h.archiveSession).toHaveBeenCalledTimes(disposable ? 1 : 0)
+      expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+      expect(h.replies()).toEqual([])
+      expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['refused', 'timeout', 'rate-limit'] as const)(
+    'keeps the confirmed prefix when stop interrupts the next attempted post (%s)', async mode => {
+      const h = await startStoppableQuestion('listener')
+      h.send.mockRejectedValueOnce(CARD_REJECTED())
+        .mockResolvedValueOnce({ messageId: 'om_first', rootId: 'om_first_root' })
+        .mockImplementationOnce(async payload => {
+          await h.stop()
+          if (mode === 'rate-limit') {
+            expect(payload.resolveRetryTarget?.()).toBeUndefined()
+            throw new DOMException('Reply target cancelled', 'AbortError')
+          }
+          throw mode === 'timeout' ? new Error('network timeout') : CARD_REJECTED()
+        })
+      await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+      expect(h.send).toHaveBeenCalledTimes(3)
+      expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+      expect(h.replies()).toHaveLength(1)
+      expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+      expect(h.store.getBindingBySessionId(h.sessionId)?.hasReplied).toBe(true)
+    },
+  )
+
+  it.each(['ephemeral', 'auto-close'] as const)('keeps the original %s cancellation policy after a receipt', async mode => {
+    const h = await startStoppableQuestion('listener')
+    const ephemeral = mode === 'ephemeral'
+    Object.assign(h.acquired, { disposeAfter: ephemeral })
+    Object.assign(h.latestItem.decision, { autoCloseAfterCompletion: !ephemeral })
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_progress' }
+    })
+    await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+    expect(await h.cleanup()).toEqual({ dispose: ephemeral, archive: ephemeral })
+    expect(h.archiveSession).toHaveBeenCalledTimes(ephemeral ? 1 : 0)
+    expect(h.replies()).toHaveLength(1)
+  })
+
+  it.each([0, 1, 2])('accounts only confirmed posts when missing receipt %i before stop', async missing => {
+    const h = await startStoppableQuestion('listener')
+    let index = 0
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementation(async () => {
+      const part = index++
+      if (part === 2) await h.stop()
+      return part === missing ? {} : { messageId: `om_chunk_${part}`, rootId: 'om_progress_root' }
+    })
+    await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+    expect(h.send).toHaveBeenCalledTimes(4)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.replies()).toHaveLength(1)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS.filter((_, i) => i !== missing).join('\n\n'))
+    expect(h.store.getBinding('cli_test:oc_team:om_progress_root')?.sessionId).toBe(h.sessionId)
+  })
+
+  it.each(['intermediate', 'standalone'] as const)('accounts for a stopped %s without a later reply', async phase => {
+    const h = await startStoppableQuestion('listener')
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_first', rootId: 'om_first_root' }
+    })
+    const stream = questionStream(h)
+    await stream.emit(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`, phase)
+    await stream.settle()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.replies()).toHaveLength(1)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+  })
+})
+
+describe.each(['intermediate', 'standalone'] as const)('%s question post failures', phase => {
+  it.each(['first', 'later'] as const)('retains only the unsent text after explicit refusal of the %s post', async when => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED())
+    if (when === 'later') send.mockResolvedValueOnce({ messageId: 'om_first' })
+    send.mockRejectedValueOnce(Object.assign(new Error('invalid post'), { code: 230099 }))
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    expect(send).toHaveBeenCalledTimes(when === 'first' ? 2 : 3)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+    expect(final.includes('甲甲甲')).toBe(when === 'first')
+    expect(final).toContain(PROGRESS)
+    expect(final).toContain(CONCLUSION)
+    expect(final.split(FAILED_NOTICE)).toHaveLength(2)
+    expect(h.mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('invalid post'))
+  })
+
+  it.each(['timeout', 'unknown', 'missing'] as const)('does not replay a post with uncertain delivery (%s)', async mode => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) return INVALID_CARD
+      if (count > 2) return ACCEPTED
+      if (mode === 'timeout') throw Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' })
+      if (mode === 'unknown') throw new Error('notice post unavailable')
+      return { code: 0, data: {} }
+    })
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire.mock.calls[1]![0].data.msg_type).toBe('post')
+    const final = wire.mock.calls.at(-1)![0].data.content
+    expect(final).not.toContain('甲甲甲')
+    expect(final.includes(PROGRESS)).toBe(mode !== 'missing')
+    expect(final).toContain(CONCLUSION)
+    expect(final.split(FAILED_NOTICE)).toHaveLength(mode !== 'missing' ? 2 : 1)
+  })
+})
+
+it('does not retry ordinary tool progress when its first post is rejected', async () => {
+  const h = await startQuestionTurn('delivered', 'mention', 1)
+  Object.assign(h.latestItem.decision, { useCard: true })
+  const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED()).mockRejectedValueOnce(CARD_REJECTED())
+  const stream = questionStream(h)
+  await stream.emit(PROGRESS, 'intermediate')
+  await stream.emit(CONCLUSION, 'final')
+  await stream.settle()
+  const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+  expect(final).toContain(CONCLUSION)
+  expect(final).not.toContain(PROGRESS)
+})
+
+describe('question notices on rich-text fallback', () => {
+  describe.each(['intermediate', 'standalone'] as const)('%s receipts', phase => {
+    it.each(['first', 'middle', 'notice', 'all', 'none'] as const)(
+      'uses only the notice receipt when missing %s acknowledgements', async missing => {
+        const h = await startQuestionTurn('failed', 'mention', 1)
+        Object.assign(h.latestItem.decision, { useCard: true })
+        const send = vi.mocked(h.transport.sendReply)
+        let index = 0
+        send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementation(async () => {
+          const part = ['first', 'middle', 'last', 'notice'][index++]
+          if (missing === 'all' || missing === part) return {}
+          return { messageId: `om_part_${index}`, rootId: 'om_fallback_root' }
+        })
+        const stream = questionStream(h)
+        await stream.emit(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`, phase)
+        const posts = send.mock.calls.slice(1).map(([payload]) => payload)
+        expect(posts.map(p => p.text)).toEqual([...PROGRESS_PARTS, FAILED_NOTICE])
+        expect(JSON.stringify(posts.at(-1)?.post)).toContain(FAILED_NOTICE)
+        const root = missing === 'all' || missing === 'first' ? h.latestItem.msg.messageId : 'om_fallback_root'
+        expect(posts.slice(1).every(p => p.replyToMessageId === root)).toBe(true)
+        await stream.emit(CONCLUSION, 'final')
+        await stream.settle()
+        expect(send).toHaveBeenCalledTimes(6)
+        const final = JSON.stringify(send.mock.calls[5]![0].card)
+        expect(final).toContain(CONCLUSION)
+        expect(final.includes(FAILED_NOTICE)).toBe(missing === 'notice' || missing === 'all')
+      },
+    )
+  })
+
+  describe.each(['intermediate', 'standalone', 'final'] as const)('%s delivery', phase => {
+    it.each([
+      ['card', 'arrived'], ['card', 'failed'], ['post', 'arrived'], ['post', 'failed'],
+    ] as const)('updates only the unsent notice during the %s request (%s)', async (when, status) => {
+      const h = await startQuestionTurn('unconfirmed', 'mention', 2)
+      Object.assign(h.latestItem.decision, { useCard: true })
+      Object.assign(h.bot, { dshSessionLinkInCard: true })
+      const progress = when === 'card' ? [PROGRESS, `> ${UNCONFIRMED_NOTICE}`].join('\n') : LONG_PROGRESS
+      const send = vi.mocked(h.transport.sendReply)
+      let changed = false
+      send.mockImplementation(async payload => {
+        if (!changed && (when === 'card' ? payload.card : payload.post)) {
+          changed = true
+          if (status === 'failed') h.receipt.reject(new Error('offline'))
+          else h.receipt.resolve({ messageId: 'om_delayed' })
+          await vi.advanceTimersByTimeAsync(0)
+        }
+        if (payload.card) throw CARD_REJECTED()
+        return { messageId: 'om_progress', rootId: 'om_first_root' }
+      })
+      const stream = questionStream(h)
+      await stream.emit(`${progress}\n\n${UNCONFIRMED_NOTICE}`, phase)
+      await stream.settle()
+      const posts = send.mock.calls.slice(1).map(([payload]) => payload)
+      const expected = status === 'failed' ? `${progress}\n\n${FAILED_NOTICE}` : progress
+      expect(posts.map(p => p.text).join('\n\n')).toBe(expected)
+      expect(posts.every(p => p.post && p.text?.trim())).toBe(true)
+      const wire = JSON.stringify(posts.map(p => p.post))
+      expect(wire.split(UNCONFIRMED_NOTICE)).toHaveLength(when === 'card' ? 2 : 1)
+      expect(wire.split(FAILED_NOTICE)).toHaveLength(status === 'failed' ? 2 : 1)
+      if (phase === 'final') {
+        expect(wire.split('/sessions/sess_1')).toHaveLength(2)
+        expect(h.mocks.recordWorkerReply).toHaveBeenCalledWith(expect.any(String), expected, expect.any(Number), expect.anything())
+        expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+          kind: 'reply', summary: expect.stringContaining(`已回复 ${expected.length} 字`),
+        }))
+      }
+    })
+  })
+
+  it.each([
+    ['mixed', 'standalone'], ['separate', 'standalone'],
+    ['mixed', 'intermediate'], ['separate', 'intermediate'],
+  ] as const)('only retries the unsent suffix when the %s %s notice post throws', async (mode, phase) => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(CARD_REJECTED())
+      .mockResolvedValueOnce({ messageId: 'om_progress', rootId: 'om_first_root' })
+      .mockRejectedValueOnce(Object.assign(new Error('notice post unavailable'), { code: 230099 }))
+    const stream = questionStream(h)
+    const tail = mode === 'mixed' ? [PROGRESS, FAILED_NOTICE] : [FAILED_NOTICE]
+    await stream.emit([PROGRESS_PARTS[0], ...tail].join('\n\n'), phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(4)
+    const final = JSON.stringify(send.mock.calls[3]![0].card)
+    expect(final).not.toContain('甲甲甲')
+    expect(final).toContain(CONCLUSION)
+    expect(final).toContain(FAILED_NOTICE)
+    if (mode === 'mixed') expect(final).toContain(PROGRESS)
+  })
+
+  it('keeps a quoted notice when a delayed receipt arrives before a mixed final chunk', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 2)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      return { messageId: 'om_progress', rootId: 'om_first_root' }
+    })
+    const tail = [PROGRESS, '~~~', UNCONFIRMED_NOTICE, '~~~', CONCLUSION].join('\n')
+    await h.settle([PROGRESS_PARTS[0], tail, UNCONFIRMED_NOTICE].join('\n\n'))
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(send.mock.calls[2]![0]).toMatchObject({ text: tail, replyToMessageId: 'om_first_root' })
+    expect(JSON.stringify(send.mock.calls[2]![0].post).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+  })
+
+  it.each(['intermediate', 'final'] as const)('skips a stale notice-only %s without a phantom delivery', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockImplementationOnce(async () => {
+      h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      throw CARD_REJECTED()
+    })
+    const stream = questionStream(h)
+    await stream.emit(UNCONFIRMED_NOTICE, phase)
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(h.latestItem.activeTurn.intermediateSentCount).toBe(0)
+    expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining('提问卡片已送达，等待回答'),
+    }))
+  })
+
+  it.each(['recall', 'stop', 'next-execution'])('does not replay the notice after %s during card rejection', async mode => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockImplementationOnce(async () => {
+      if (mode === 'recall') h.latestItem.activeTurn.cancelledByRecall = true
+      else if (mode === 'stop') h.latestItem.activeTurn.cancelledByUser = true
+      else onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, {
+        ...h.envelope.executingTurnCtx, executionId: 'next',
+      }))
+      throw CARD_REJECTED()
+    })
+    await h.settle('')
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    expect(h.mocks.recordEvent).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
+  })
+})
+
+describe('question guidance across process messages and final settlement', () => {
+  it.each(['single', 'batch', 'steer', 'error'] as const)('uses the receipt at bubble closure (%s)', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', mode === 'batch' ? 2 : 1)
+    if (mode === 'steer') h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+    const stream = questionStream(h)
+    expect(h.expired.message).toContain(UNCONFIRMED_NOTICE)
+    await stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, 'final')
+    h.finish.mockImplementationOnce(async () => {
+      if (mode === 'error') h.receipt.reject(new Error('offline'))
+      else h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(await stream.settle()).toEqual([mode === 'error' ? `${PROGRESS}\n\n${FAILED_NOTICE}` : PROGRESS])
+  })
+
+  it.each(['arrived', 'failed', 'stopped'])('rechecks the card after resolving the model footer (%s)', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.bot, { replyFooterEnabled: true, replyFooterModel: true })
+    const resolveAgentLaunch = vi.fn(async () => {
+      if (mode === 'stopped') h.latestItem.activeTurn.cancelledByUser = true
+      else if (mode === 'failed') h.receipt.reject(new Error('offline'))
+      else h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      return { model: 'test-model', provider: 'test' }
+    })
+    Object.assign(h.host.runtimes, { resolveAgentLaunch })
+    const sent = await h.settle(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`)
+    expect(resolveAgentLaunch).toHaveBeenCalledOnce()
+    expect(sent).toEqual(mode === 'stopped' ? [] : [mode === 'failed' ? `${PROGRESS}\n\n${FAILED_NOTICE}` : PROGRESS])
+  })
+
+  it.each([true, false])('requires a receipt on the last notice chunk before suppressing the final notice (%s)', async ack => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(CARD_REJECTED())
+      .mockResolvedValueOnce({ messageId: 'om_first' })
+      .mockResolvedValueOnce(ack ? { messageId: 'om_last' } : {})
+    const stream = questionStream(h)
+    await stream.emit(`${'x'.repeat(11999)}\n\n${FAILED_NOTICE}`, 'intermediate')
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(send.mock.calls[2]![0].text).toBe(FAILED_NOTICE)
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(ack ? 3 : 4)
+    if (!ack) expect(JSON.stringify(send.mock.calls.at(-1)![0].card)).toContain(FAILED_NOTICE)
+  })
+
+  it('counts the late card alone when the whole reply was its stale notice', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await h.settle(UNCONFIRMED_NOTICE)).toEqual([])
+  })
+
+  it.each(['standalone', 'intermediate'] as const)('keeps only the acknowledged %s notice across later text', async kind => {
+    const h = await startQuestionTurn('failed', 'active-thread', 2)
+    const stream = questionStream(h)
+    await stream.emit(`${PROGRESS}\n\n${FAILED_NOTICE}`, kind)
+    await stream.emit(FAILED_NOTICE, 'intermediate')
+    await stream.emit(`${CONCLUSION}\n\n${FAILED_NOTICE}`, 'final')
+    expect(await stream.settle()).toEqual([`${PROGRESS}\n\n${FAILED_NOTICE}`, CONCLUSION])
+  })
+
+  it('does not repeat an acknowledged notice when the card later fails and the final reply is empty', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    const stream = questionStream(h)
+    await stream.emit(UNCONFIRMED_NOTICE, 'standalone')
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await stream.settle()).toEqual([UNCONFIRMED_NOTICE])
+  })
+
+  it('keeps explicit silence and cancels staged handoff after an acknowledged notice', async () => {
+    const h = await startQuestionTurn('failed', 'active-thread', 2)
+    const stream = questionStream(h)
+    await stream.emit(FAILED_NOTICE, 'intermediate')
+    h.latestItem.activeTurn.pendingHandoff = { summary: '无需续接' } as never
+    expect(h.registry.markSessionTurnSilent(h.sessionId).allowSilent).toBe(true)
+    expect(await h.settle('不应发送的正文')).toEqual([FAILED_NOTICE])
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.latestItem.activeTurn.pendingHandoff).toBeUndefined()
+  })
+
+  it('does not consume a notice from a card whose tool never reported uncertainty', async () => {
+    const h = await startQuestionTurn('delivered', 'mention', 1)
+    const example = `故障复盘中的原始提示如下。\n${UNCONFIRMED_NOTICE}`
+    expect(await h.settle(example)).toEqual([example])
+  })
+
+  it('updates duplicated stale guidance before process delivery and keeps the other text', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    const stream = questionStream(h)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    await stream.emit([PROGRESS, UNCONFIRMED_NOTICE, FAILED_NOTICE].join('\n\n'), 'intermediate')
+    await stream.emit(CONCLUSION, 'final')
+    expect(await stream.settle()).toEqual([`${PROGRESS}\n\n${FAILED_NOTICE}`, CONCLUSION])
+  })
+
+  it.each(['unrelated', 'suppressed', 'error', 'standalone-error', 'missing', 'blank'] as const)(
+    'retains the final notice after an unacknowledged or unrelated step (%s)', async mode => {
+      const h = await startQuestionTurn('failed', 'active-thread', 2)
+      const send = vi.mocked(h.transport.sendReply)
+      if (mode === 'error' || mode === 'standalone-error') send.mockRejectedValueOnce(new Error('offline'))
+      if (mode === 'missing') send.mockResolvedValueOnce({})
+      if (mode === 'blank') send.mockResolvedValueOnce({ messageId: '  ' })
+      const stream = questionStream(h, () => mode === 'suppressed')
+      const text = mode === 'unrelated' ? PROGRESS : `${PROGRESS}\n\n${FAILED_NOTICE}`
+      await stream.emit(text, mode === 'standalone-error' ? 'standalone' : 'intermediate')
+      const messages = await stream.settle()
+      // Both errors are raised before the transport invokes the SDK.
+      expect(messages.at(-1)).toBe(mode === 'error' || mode === 'standalone-error' ? text : FAILED_NOTICE)
+      expect(messages).toHaveLength(mode === 'suppressed' ? 1 : 2)
+      if (mode === 'unrelated') expect(messages[0]).toBe(PROGRESS)
+    },
+  )
+
+  it('preserves quoted text, examples and explanations without treating them as delivered guidance', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    const stream = questionStream(h)
+    const quote = [`> ${FAILED_NOTICE}`, '~~~', FAILED_NOTICE, '~~~', `旧版提示为「${FAILED_NOTICE}」`].join('\n')
+    await stream.emit(quote, 'intermediate')
+    await stream.emit(`${CONCLUSION}\n\n${quote}`, 'final')
+    expect(await stream.settle()).toEqual([quote, `${CONCLUSION}\n\n${quote}\n\n${FAILED_NOTICE}`])
+  })
+
+  it('leaves identical text untouched when the pending card belongs to a previous execution', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+    const next = { ...h.envelope.executingTurnCtx, executionId: 'next' }
+    onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, next))
+    expect(await h.settle(UNCONFIRMED_NOTICE)).toEqual([UNCONFIRMED_NOTICE])
+  })
+})
+
+describe.each([
+  ['failed', FAILED_NOTICE],
+  ['unconfirmed', UNCONFIRMED_NOTICE],
+] as const)('pending question with %s delivery', (delivery, notice) => {
+  it.each([
+    ['mention', 2, ''],
+    ['active-thread', 2, '<no_reply/>'],
+    ['mention', 1, '检查已完成，仍有风险。'],
+    ['active-thread', 2, '检查已完成，仍有风险。'],
+  ] as const)('includes the console path once on %s with %i inputs and "%s"', async (trigger, size, body) => {
+    const h = await startQuestionTurn(delivery, trigger, size)
+    const visible = normalizeReplyText(body, { allowSilentSentinel: true })
+    expect(await h.settle(body)).toEqual([visible ? `${visible}\n\n${notice}` : notice])
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith('done', {})
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
+  })
+
+  it.each(['', '已经核对配置。'])('retains guidance after a mid-turn supplement with "%s"', async body => {
+    const h = await startQuestionTurn(delivery, 'mention', 1)
+    h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+    expect(await h.settle(body)).toEqual([body ? `${body}\n\n${notice}` : notice])
+  })
+
+  it('does not repeat an existing notice alongside progress', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 1)
+    const body = `检查已完成。\n\n${notice}`
+    expect(await h.settle(body)).toEqual([body])
+  })
+
+  it('does not attach a stale notice or prevent ordinary silence in a later execution', async () => {
+    const h = await startQuestionTurn(delivery, 'active-thread', 2)
+    const next = { ...h.envelope.executingTurnCtx, executionId: 'next' }
+    const unregister = h.registry.registerExecutingTurnContext(h.sessionId, next)
+    onTestFinished(unregister)
+    expect(await h.settle('')).toEqual([])
+    expect(h.finish).toHaveBeenCalledWith('silent', { notice: '已核查，无需回复' })
+  })
+
+  it('only sends the required notice when the model explicitly silences its own text', async () => {
+    const h = await startQuestionTurn(delivery, 'active-thread', 2)
+    h.latestItem.activeTurn.pendingHandoff = { summary: '无需续接' } as never
+    expect(h.registry.markSessionTurnSilent(h.sessionId).allowSilent).toBe(true)
+    expect(await h.settle('不应发送的正文')).toEqual([notice])
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith('done', {})
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.latestItem.activeTurn.pendingHandoff).toBeUndefined()
+  })
+
+  it('does not redirect a recalled question to a surviving input', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 2)
+    h.latestItem.activeTurn.cancelledByRecall = true
+    expect(await h.settle('其他任务的结果')).toEqual(['其他任务的结果'])
+  })
+
+  it('does not deliver the notice after an explicit stop', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 2)
+    h.latestItem.activeTurn.cancelledByUser = true
+    expect(await h.settle('')).toEqual([])
+  })
+})
+
+it('uses a receipt arriving during bubble closure before deciding whether to append guidance', async () => {
+  const h = await startQuestionTurn('unconfirmed', 'active-thread', 2)
+  h.finish.mockImplementationOnce(async () => {
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  expect(await h.settle('保留实际进展')).toEqual(['保留实际进展'])
+})
+
+it.each(['batch', 'steer'])('does not suppress the normal mention fallback on a delivered %s', async mode => {
+  const h = await startQuestionTurn('delivered', 'mention', mode === 'batch' ? 2 : 1)
+  if (mode === 'steer') h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+  expect(await h.settle('<no_reply/>')).toEqual([UNEXPECTED_SILENT_SENTINEL_FALLBACK])
+})
+
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
+  it('closes a pending question’s activity bubble without a misleading silent notice', async () => {
+    const h = createHarness()
+    const item = h.makeItem({ trigger: 'active-thread' })
+    const finish = vi.fn(async () => {})
+    item.activeTurn.sessionId = 'sess_1'
+    item.activeTurn.cotController = { finish } as never
+    Object.assign(h.host, { pendingQuestionForTurn: () => DELIVERED_CARD })
+    await h.delivery.closeBatchCot([item], 'silent')
+    expect(finish).toHaveBeenCalledExactlyOnceWith('done', {})
+  })
+
+  it.each([
+    ['mention', ''], ['p2p', '<no_reply/>'], ['active-thread', ''], ['mention', '<no_reply/>'],
+  ] as const)('counts the question card itself as the reply without a fallback (%s, %s)', async (trigger, replyText) => {
+    const h = createHarness()
+    const item = h.makeItem({ trigger })
+    const pending = vi.fn(() => DELIVERED_CARD)
+    Object.assign(h.host, { pendingQuestionForTurn: pending })
+    const result = await h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [item], effectiveDecision: item.decision, replyText, startedMs: Date.now(),
+    })
+    expect(pending).toHaveBeenCalledWith('sess_1', item.activeTurn.id)
+    expect(h.transport.sendReply).not.toHaveBeenCalled()
+    expect(h.mocks.markBindingReplied).toHaveBeenCalledOnce()
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining('提问卡片已送达，等待回答'),
+    }))
+    expect(h.mocks.recordMetric).toHaveBeenCalledWith(expect.objectContaining({ kind: 'replied' }))
+    expect(h.mocks.logger.warn).not.toHaveBeenCalled()
+    expect(result).toEqual({ dispose: false, archive: false })
+  })
+
+  it.each([
+    ['progress', '已完成检查，请在原卡回答。风险仍存在。'],
+    ['final', '已收到回答，已完成验证。'],
+    ['batch', UNEXPECTED_SILENT_SENTINEL_FALLBACK],
+    ['unconfirmed', '提问卡片未确认送达，请在控制台回复。'],
+  ])('preserves useful content, unrelated messages and delivery guidance (%s)', async (mode, expected) => {
+    const h = createHarness()
+    const item = h.makeItem()
+    const batchItems = mode === 'batch' ? [h.makeItem({ messageId: 'om_other' }), item] : [item]
+    Object.assign(h.host, { pendingQuestionForTurn: () =>
+      mode === 'unconfirmed' ? { executionId: 'current', delivered: false, notice: expected } : DELIVERED_CARD })
+    await h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems, effectiveDecision: item.decision, startedMs: Date.now(),
+      replyText: mode === 'batch' || mode === 'unconfirmed' ? '<no_reply/>' : expected!,
+    })
+    expect(h.transport.sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: expected }))
+  })
+
   it.each(['live', 'recall', 'cancel', 'other-topic', 'other-chat', 'recall-tail', 'stop-tail'])('checks the live topic source after sending to a stale tail (%s)', async mode => {
     const h = createHarness()
     const recordReplyDelivery = vi.fn(async (_input: unknown) => undefined)

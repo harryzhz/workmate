@@ -1183,6 +1183,7 @@ describe('InboundPipeline — polite closing skip, bare /cancel & approval human
         expect(text).toMatch(/仅确需人介入.*第一句.*谁.*哪里.*原因、完成标准/)
         expect(text).toMatch(/选项、影响、推荐及理由.*不在群里索要密钥/)
         expect(text).toMatch(/有效的原卡.*提交.*不重问、不另要点名或文字.*审批超时未授权/)
+        expect(text).toContain('不再另发等待提醒')
         expect(text).toMatch(/无有效原卡.*补资料.*原话题输入 @.*选中当前回复伙伴「飞书甲」.*同一条消息.*不代为点名/)
         expect(text).toMatch(/内部可解决.*已完成.*不要人确认/)
       }

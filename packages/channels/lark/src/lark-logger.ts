@@ -79,6 +79,12 @@ function hasHttpStatus429(item: unknown): boolean {
   return response?.status === 429 || response?.statusCode === 429
 }
 
+// Only structured SDK responses establish rejection. Network error text is not a receipt.
+export function isLarkApiRejection(err: unknown): boolean {
+  const items = Array.isArray(err) ? err : [err]
+  return items.some(item => hasHttpStatus429(item) || Number(extractErrorMeta(item).code) >= 1000)
+}
+
 /**
  * Returns true ONLY when the error represents an explicit Feishu/HTTP rate-limit
  * rejection (HTTP 429 or Feishu rate-limit codes 99991400 / 99991403 / 11232),

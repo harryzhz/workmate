@@ -532,6 +532,7 @@ export class LarkBridgeManager {
     this.inbound = new InboundPipeline({
       liveAnswers: this.liveAnswers,
       cancelQuestions: (scope) => this.questions.cancelMatching(scope),
+      pendingQuestionForTurn: (sid, turnId) => this.questions.pendingQuestionForTurn(sid, turnId),
       ctx,
       dataDir: config.dataDir,
       store,

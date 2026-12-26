@@ -310,6 +310,7 @@ it('ends only the current ACP prompt for pending answers and leaves the parent s
   const handle = {
     setModel: vi.fn(), setThoughtLevel: vi.fn(),
     runTurn: async (_prompt: unknown, handlers: AcpTurnHandlers, signal: AbortSignal) => {
+      handlers.onEvent?.({ type: 'text-delta', text: '已核对当前配置。' })
       const req = makeRequest({ choice: { type: 'string', title: '颜色' } })
       expect(await handlers.onElicitation!(req, signal)).toEqual({ action: 'cancel' })
       expect(signal.aborted).toBe(true)
@@ -319,6 +320,6 @@ it('ends only the current ACP prompt for pending answers and leaves the parent s
   const result = await executeAcpHandleTurn(ctx as unknown as Context, {} as ExternalAgent,
     handle, { messages: [] } as never, onEvent, parent.signal)
   expect(parent.signal.aborted).toBe(false)
-  expect(onEvent).toHaveBeenCalledWith({ type: 'text-delta', text: expect.stringContaining('原提问卡片') })
+  expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'text-delta', text: '已核对当前配置。' })
   expect(result.status).toBe('completed')
 })

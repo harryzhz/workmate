@@ -206,6 +206,10 @@ describe('Workspace name, ~ expansion, card images & <system_reminder> compositi
       allowSilentEmptyReply: false,
       includeFullGuide: false,
     })
+    for (const text of [ctxReminder, mentionCtx]) {
+      expect(text).toContain('省略 `--timeout`')
+      expect(text).toMatch(/已送达.*不再.*等待.*进展.*风险.*最终答复/)
+    }
     expect(mentionCtx).toContain('trigger="mention"')
     expect(mentionCtx).toContain('本轮禁止静默')
     expect(mentionCtx).toContain('简短礼貌说明职责边界并拒答')
