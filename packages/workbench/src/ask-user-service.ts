@@ -482,8 +482,8 @@ export class FeishuAskUserService {
 
   pendingQuestionForTurn(sessionId: string, activeTurnId: string): PendingQuestionDelivery | undefined {
     const turn = this.host.getExecutingTurnContext(sessionId)
-    if (!turn?.executionId || turn.steered || turn.cancelSignal?.aborted ||
-        turn.activeTurnIds?.length !== 1 || turn.activeTurnIds[0] !== activeTurnId) return
+    // The last active turn owns the message captured when the question was issued.
+    if (!turn?.executionId || turn.cancelSignal?.aborted || turn.activeTurnIds?.at(-1) !== activeTurnId) return
     let result: PendingQuestionDelivery | undefined
     for (const record of this.pending.values()) {
       if (record.view.sessionId !== sessionId || record.view.mode !== 'continued' ||
@@ -492,7 +492,8 @@ export class FeishuAskUserService {
       // A delivered card must not hide a second question that failed to reach Feishu.
       if (!result.delivered) return result
     }
-    return result
+    // A batch or a steer may need a separate reply even if the original card arrived.
+    return turn.steered || turn.activeTurnIds.length !== 1 ? undefined : result
   }
 
   hasPending(sessionId: string): boolean {

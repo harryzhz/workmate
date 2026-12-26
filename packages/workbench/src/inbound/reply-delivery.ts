@@ -19,6 +19,7 @@ import {
   type LarkGroupConfig,
   type SendLarkReplyResult,
 } from '@workmate/channel-lark'
+import type { PendingQuestionDelivery } from '../ask-user-model.js'
 import {
   TurnCotController,
   closeOrphanCotBubble,
@@ -126,31 +127,29 @@ interface DeliverBatchReplyParams {
 }
 
 function resolveBatchReplyOutcome(
-  host: InboundPipelineHost,
-  { batchItems, replyText, acquired }: SettleBatchReplyInput,
+  { batchItems, replyText }: SettleBatchReplyInput,
   intermediateSentCount: number,
+  pending: PendingQuestionDelivery | undefined,
 ): BatchReplyOutcome {
   const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
   const silencedItem = allowSilentTurn
     ? batchItems.find((i) => i.activeTurn.silencedByControl)
     : undefined
   const body = silencedItem ? '' : normalizeReplyText(replyText, { allowSilentSentinel: true })
-  const pending = !body && !silencedItem && batchItems.length === 1
-    ? host.pendingQuestionForTurn?.(acquired.sessionId, batchItems[0]!.activeTurn.id)
-    : undefined
-  const normalizedReply = pending?.delivered === false ? pending.notice : body
+  const cardAlreadyDelivered = pending?.delivered === true && batchItems.length === 1 && !body && !silencedItem
+  // Keep silenced prose private while still providing a way to answer a missing card.
+  const notice = pending?.delivered === false ? pending.notice : undefined
+  const normalizedReply = notice && !body.includes(notice) ? [body, notice].filter(Boolean).join('\n\n') : body
+  const hasFinalText = normalizedReply.length > 0
   const interceptedSilentSentinel =
-    !pending &&
-    !silencedItem &&
+    !cardAlreadyDelivered &&
+    !hasFinalText &&
     !allowSilentTurn &&
     intermediateSentCount === 0 &&
     isSilentReplySentinel(replyText)
-  const hasFinalText = normalizedReply.length > 0
-  const isSilentSkip =
-    !pending && (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
-    intermediateSentCount === 0
+  const isSilentSkip = allowSilentTurn && !cardAlreadyDelivered && !hasFinalText && intermediateSentCount === 0
   return {
-    cardAlreadyDelivered: pending?.delivered === true,
+    cardAlreadyDelivered,
     silencedItem,
     interceptedSilentSentinel,
     normalizedReply,
@@ -316,11 +315,9 @@ export class TurnReplyDelivery {
         Boolean(item.activeTurn.cotId && item.activeTurn.cotMessageId),
     )
     if (withCot.length === 0) return
-    const turn = items.length === 1 ? items[0]!.activeTurn : undefined
-    if (status === 'silent' && turn?.sessionId && !turn.silencedByControl &&
-        this.host.pendingQuestionForTurn?.(turn.sessionId, turn.id)) {
-      await this.closeTurnCot(turn, 'done', options)
-      return
+    const turn = items.at(-1)?.activeTurn
+    if (status === 'silent' && turn?.sessionId && this.host.pendingQuestionForTurn?.(turn.sessionId, turn.id)) {
+      status = 'done'
     }
     const batchSilenceReason =
       status === 'silent'
@@ -554,7 +551,11 @@ export class TurnReplyDelivery {
       false,
     )
 
-    const outcome = resolveBatchReplyOutcome(this.host, input, intermediateSentCount)
+    // Recheck after closing the bubbles. A receipt can arrive while they are closing.
+    const pending = surviving.deliveryItem === latestItem
+      ? this.host.pendingQuestionForTurn?.(acquired.sessionId, latestItem.activeTurn.id)
+      : undefined
+    const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
       transport,
@@ -589,7 +590,8 @@ export class TurnReplyDelivery {
       // /stop and recall can arrive while the final Feishu request is in flight,
       // after the batch has already left the active-turn registry.
       let handoff: 'handoff' | 'stopped' | undefined
-      if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed()) {
+      if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed() ||
+          (outcome.silencedItem && outcome.hasFinalText)) {
         this.clearBatchPendingHandoffs(batchItems)
       } else {
         handoff = await this.dispatchBatchStagedHandoff({

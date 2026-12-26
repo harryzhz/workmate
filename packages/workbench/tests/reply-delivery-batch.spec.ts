@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { normalizeReplyText } from '@workmate/channel-lark'
 import type {
@@ -5,7 +8,10 @@ import type {
   LarkBotConfig,
   LarkBotTransport,
 } from '@workmate/channel-lark'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { FeishuAskUserService } from '../src/ask-user-service.js'
+import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
+import { LarkBridgeStore } from '../src/store.js'
 import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
 import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
@@ -236,6 +242,142 @@ function createHarness(options: {
     },
   }
 }
+
+async function startQuestionTurn(
+  delivery: 'failed' | 'unconfirmed' | 'delivered',
+  trigger: 'mention' | 'active-thread',
+  size: 1 | 2,
+) {
+  vi.useFakeTimers()
+  const h = createHarness()
+  const acquired = makeAcquired()
+  const bot = makeBot()
+  const { sessionId } = acquired
+  const batchItems = Array.from({ length: size }, (_, i) => {
+    const item = h.makeItem({ messageId: `om_input_${i}`, trigger })
+    Object.assign(item.msg, { rootId: 'om_root', threadId: 'omt_thread' })
+    Object.assign(item.decision, { routeKey: 'cli_test:oc_team:omt_thread' })
+    item.activeTurn.sessionId = sessionId
+    return item
+  })
+  const latestItem = batchItems.at(-1)!
+  const effectiveDecision = latestItem.decision
+  const envelope = assembleBatchExecutionEnvelope({ bot, batchItems, latestItem, effectiveDecision })
+  const unregister = h.registry.registerExecutingTurnContext(sessionId, envelope.executingTurnCtx)
+  const dir = mkdtempSync(join(tmpdir(), 'wm-question-delivery-'))
+  const store = new LarkBridgeStore(dir)
+  store.upsertBot({ ...bot, defaultWorkingDir: dir })
+  const receipt = Promise.withResolvers<{ messageId: string }>()
+  const service = new FeishuAskUserService({
+    ctx: h.host.ctx, store, sessionWebUrl: () => undefined,
+    getExecutingTurnContext: sid => h.registry.getExecutingTurnContext(sid),
+    sendOriginCard: async () => {
+      if (delivery === 'failed') throw new Error('delivery failed')
+      return delivery === 'unconfirmed' ? receipt.promise : { messageId: 'om_card' }
+    },
+    patchOriginCard: async () => {},
+  })
+  onTestFinished(() => {
+    unregister()
+    service.dispose()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+    vi.useRealTimers()
+  })
+  Object.assign(h.host, { pendingQuestionForTurn: service.pendingQuestionForTurn.bind(service) })
+  const result = service.requestForSession({
+    sessionId, questions: [{ id: 'color', question: '选择颜色' }], timeoutMs: 5000,
+  })
+  await vi.advanceTimersByTimeAsync(5000)
+  expect((await result).status).toBe('pending')
+  const finish = vi.fn(async () => {})
+  latestItem.activeTurn.cotController = { finish, isSettled: true, isRemotelyClosed: true } as never
+  const settle = async (replyText: string) => {
+    await h.delivery.closeBatchCot(batchItems, envelope.resolveCotCloseStatus(false, replyText))
+    await h.delivery.settleBatchReply({
+      bot, transport: h.transport, groupConfig: undefined, acquired, batchItems,
+      effectiveDecision, replyText, startedMs: Date.now() - 5000,
+    })
+    return vi.mocked(h.transport.sendReply).mock.calls.map(([message]) => message.text)
+  }
+  return { ...h, sessionId, latestItem, envelope, finish, settle, receipt }
+}
+
+describe.each([
+  ['failed', '提问卡片发送失败，请在 WorkMate 控制台回复。'],
+  ['unconfirmed', '提问卡片未确认送达，请在 WorkMate 控制台回复。'],
+] as const)('pending question with %s delivery', (delivery, notice) => {
+  it.each([
+    ['mention', 2, ''],
+    ['active-thread', 2, '<no_reply/>'],
+    ['mention', 1, '检查已完成，仍有风险。'],
+    ['active-thread', 2, '检查已完成，仍有风险。'],
+  ] as const)('includes the console path once on %s with %i inputs and "%s"', async (trigger, size, body) => {
+    const h = await startQuestionTurn(delivery, trigger, size)
+    const visible = normalizeReplyText(body, { allowSilentSentinel: true })
+    expect(await h.settle(body)).toEqual([visible ? `${visible}\n\n${notice}` : notice])
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith('done', {})
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
+  })
+
+  it.each(['', '已经核对配置。'])('retains guidance after a mid-turn supplement with "%s"', async body => {
+    const h = await startQuestionTurn(delivery, 'mention', 1)
+    h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+    expect(await h.settle(body)).toEqual([body ? `${body}\n\n${notice}` : notice])
+  })
+
+  it('does not repeat an existing notice alongside progress', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 1)
+    const body = `检查已完成。\n\n${notice}`
+    expect(await h.settle(body)).toEqual([body])
+  })
+
+  it('does not attach a stale notice or prevent ordinary silence in a later execution', async () => {
+    const h = await startQuestionTurn(delivery, 'active-thread', 2)
+    const next = { ...h.envelope.executingTurnCtx, executionId: 'next' }
+    const unregister = h.registry.registerExecutingTurnContext(h.sessionId, next)
+    onTestFinished(unregister)
+    expect(await h.settle('')).toEqual([])
+    expect(h.finish).toHaveBeenCalledWith('silent', { notice: '已核查，无需回复' })
+  })
+
+  it('only sends the required notice when the model explicitly silences its own text', async () => {
+    const h = await startQuestionTurn(delivery, 'active-thread', 2)
+    h.latestItem.activeTurn.pendingHandoff = { summary: '无需续接' } as never
+    expect(h.registry.markSessionTurnSilent(h.sessionId).allowSilent).toBe(true)
+    expect(await h.settle('不应发送的正文')).toEqual([notice])
+    expect(h.finish).toHaveBeenCalledExactlyOnceWith('done', {})
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.latestItem.activeTurn.pendingHandoff).toBeUndefined()
+  })
+
+  it('does not redirect a recalled question to a surviving input', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 2)
+    h.latestItem.activeTurn.cancelledByRecall = true
+    expect(await h.settle('其他任务的结果')).toEqual(['其他任务的结果'])
+  })
+
+  it('does not deliver the notice after an explicit stop', async () => {
+    const h = await startQuestionTurn(delivery, 'mention', 2)
+    h.latestItem.activeTurn.cancelledByUser = true
+    expect(await h.settle('')).toEqual([])
+  })
+})
+
+it('uses a receipt arriving during bubble closure before deciding whether to append guidance', async () => {
+  const h = await startQuestionTurn('unconfirmed', 'active-thread', 2)
+  h.finish.mockImplementationOnce(async () => {
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  expect(await h.settle('保留实际进展')).toEqual(['保留实际进展'])
+})
+
+it.each(['batch', 'steer'])('does not suppress the normal mention fallback on a delivered %s', async mode => {
+  const h = await startQuestionTurn('delivered', 'mention', mode === 'batch' ? 2 : 1)
+  if (mode === 'steer') h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+  expect(await h.settle('<no_reply/>')).toEqual([UNEXPECTED_SILENT_SENTINEL_FALLBACK])
+})
 
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
   it('closes a pending question’s activity bubble without a misleading silent notice', async () => {
