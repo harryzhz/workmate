@@ -1,5 +1,3 @@
-import { directLive } from '../live.js'
-import { LiveStream } from '../live/stream.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from '../cot-stream-controller.js'
@@ -17,7 +15,6 @@ export interface TurnCotPushTarget {
 }
 
 export interface TurnExecutionHooksHost {
-  readonly liveAnswers?: import('../live/service.js').LiveService
   readonly ctx: {
     readonly logger: {
       info(message: string): void
@@ -100,19 +97,6 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
 
   const isSuppressed = () => isSilenced() || isBatchCancelled()
 
-  const { msg } = latestItem
-  const liveStream = host.liveAnswers && batchItems.length === 1 &&
-    directLive(bot, msg, decision) === 'explicit' && transport.state?.cardCallback?.status !== 'missing'
-    ? new LiveStream({
-      service: host.liveAnswers, bot, msg, session: sessionId, transport, replyMode: decision.replyMode,
-      // Batch listeners end with generation. The original message remains
-      // registered for /stop until this single answer finishes delivery.
-      signal: AbortSignal.any([cancelSignal, latestItem.cancelController.signal]),
-      suppressed: () => isSuppressed() || host.isDisposed(),
-      warn: message => host.ctx.logger.info('[workmate] ' + message),
-    }) : undefined
-  if (liveStream) latestItem.activeTurn.liveStream = liveStream
-
   const intermediateHooks = decision.sendIntermediateMessages
     ? (() => {
         const midTurnHandler = delivery.createIntermediateDeliveryHandler({
@@ -135,7 +119,6 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
 
   return {
     signal: host.shutdownSignal,
-    liveStream,
     onLive: (proposal) => {
       if (batchItems.length === 1 && !isSuppressed() && !host.isDisposed()) latestItem.activeTurn.live = proposal
     },

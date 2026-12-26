@@ -218,7 +218,7 @@ export class InboundTurnExecutor {
       this.recordInitialTurnInboundMetric(bot, transport, msg, decision, resolvedChatName, startedMs)
     }
 
-    const live = routeLive(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig))
+    const live = routeLive(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig), this.host.store)
     decision = live.decision
     const routerConfig = live.router
     const mediaCache = new InboundMediaCache()
@@ -410,7 +410,7 @@ export class InboundTurnExecutor {
       recovery,
       originHuman,
     } = options
-    const requested = directLive(bot, msg, decision)
+    const requested = directLive(bot, msg, decision, this.host.store)
     return this.registry.registerActiveTurn({
       ...(requested && requested !== 'auto' ? { silenceForbidden: true } : {}),
       ...(recovery ? { id: recovery.pendingTurnId } : {}),

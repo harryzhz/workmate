@@ -1,5 +1,5 @@
 import { directLive } from '../live.js'
-import { LiveDeliveryError } from '../live/stream.js'
+import { deliverLive, LiveDeliveryError } from '../live/delivery.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -612,10 +612,7 @@ export class TurnReplyDelivery {
     }
 
     const surviving = this.resolveSurvivingBatchForReply(input, latestItem)
-    if (surviving.cancelled) {
-      latestItem.activeTurn.liveStream?.cancel()
-      return surviving.settlement
-    }
+    if (surviving.cancelled) return surviving.settlement
 
     const intermediateSentCount = batchItems.reduce(
       (sum, item) => sum + item.activeTurn.intermediateSentCount,
@@ -633,7 +630,6 @@ export class TurnReplyDelivery {
 
     // Never move a withdrawn question's notice to a surviving input.
     if (surviving.deliveryItem !== latestItem) pending = undefined
-    if (pending) latestItem.activeTurn.liveStream?.cancel()
     const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
@@ -644,7 +640,6 @@ export class TurnReplyDelivery {
     const normalizedQueueWaitMs = Math.min(latencyMs, Math.max(0, Math.round(queueWaitMs)))
     const normalizedExecMs = Math.min(latencyMs, Math.max(0, Math.round(execMs)))
     if (outcome.isSilentSkip) {
-      latestItem.activeTurn.liveStream?.cancel()
       this.recordBatchSilentSkip({
         input,
         latestItem,
@@ -1668,7 +1663,7 @@ export class TurnReplyDelivery {
     readonly revisedText?: string
     readonly cancelled?: boolean
   }> {
-    let text =
+    const text =
       normalizeReplyText(replyText, { allowSilentSentinel: true }) ||
       fallbackText ||
       '（已完成，无文本输出）'
@@ -1699,35 +1694,18 @@ export class TurnReplyDelivery {
         ? collabMeta?.preparedModelLabel ?? await this.formatReplyModelLabel(decision)
         : ''
     const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
-    const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision)
-    const direct = item && item.msg === msg && !!request
-    const proposal = direct && item.activeTurn.live
-    const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text,
-      message => this.hydrator.recordSentLarkMessage(sessionId, session, message)) : undefined
-    let live
-    if (direct && request === 'empty') text = '想探索什么？请在 /live 后写下问题和希望调整的条件。'
-    if (!streamed && direct && request !== 'empty') {
-      const missing = transport.state?.cardCallback?.status === 'missing'
-      if (proposal && !missing) {
-        try {
-          live = await this.host.liveAnswers?.prepare(msg, sessionId, proposal.seq, proposal.program,
-            text, item.cancelController.signal)
-        } catch {
-          this.host.ctx.logger.warn('[workmate] Live program rejected, preserving text reply')
-        }
-      }
-      if (!live && (proposal || request === 'explicit')) {
-        text += missing ? '\n\n飞书卡片回调未开启，请管理员启用卡片回传交互后重试。'
-          : '\n\n未生成可用交互，请补充条件后用 /live 重试。'
-      }
-      if (this.registry.isTurnRecalled(bot.id, item) || item.cancelController.signal.aborted) {
-        throw new LiveDeliveryError('Live 生成已取消，已停止投递', true)
-      }
-    }
+    const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision, this.host.store)
+    const live = item && item.msg === msg && request && (item.activeTurn.live || request !== 'auto')
     const sessionUrl = this.host.sessionWebUrl(sessionId)
     const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
-    const liveCard = live?.card
-    const transmission = streamed ? { sent: streamed, text, cancelled: false } : await sendReplyWithCardFallback({
+    const transmission = live ? await deliverLive({
+      service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
+      transport, replyMode: decision.replyMode, text, empty: request === 'empty',
+      signal: AbortSignal.any([item.cancelController.signal, this.host.shutdownSignal]),
+      cancelled: () => this.registry.isTurnRecalled(bot.id, item),
+      record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
+      warn: message => this.host.ctx.logger.warn(message),
+    }) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       botId: bot.id,
       transport,
@@ -1735,10 +1713,8 @@ export class TurnReplyDelivery {
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
       text,
-      onCardSent: live?.confirm,
-      fallbackText: live ? text + '\n\n飞书未能展示交互卡，请用 /live 重试。' : undefined,
-      render: markdown => liveCard || decision.useCard
-        ? { card: liveCard ?? buildReplyCard({ markdown, ...footer }) }
+      render: markdown => decision.useCard
+        ? { card: buildReplyCard({ markdown, ...footer }) }
         : { text: markdown, post: buildReplyPost({ markdown, ...footer }) },
       buildFallbackPost: (markdown, withFooter) =>
         withFooter ? buildReplyPost({ markdown, ...footer }) : buildLarkPostPayload(markdown),

@@ -1,6 +1,4 @@
-import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -10,11 +8,8 @@ import type {
   LarkBotConfig,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { publicReply, readProgram } from '@workmate/live'
-import { BridgeDatabase } from '../src/storage/database.js'
-import { LiveService } from '../src/live/service.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
-import { cancelTurnsByUserRequest, createUserCancelAbortError } from '../src/inbound/turn-cancel.js'
+import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
 import { FeishuAskUserService } from '../src/ask-user-service.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
@@ -251,370 +246,64 @@ function createHarness(options: {
   }
 }
 
-// A valid preview close to the card limit. The public explanation alone fits
-// one post, but adding it to the unabridged card exceeds the byte budget.
-async function startedPreview(inseparable = false) {
-  const bot = makeBot({ experimental: { live: true } })
-  const h = createHarness({ bot })
-  const item = h.makeItem()
-  const { msg, cancelController, decision } = item
-  Object.assign(msg, { botId: bot.id, larkAppId: bot.larkAppId })
-  Object.assign(decision, { userText: '/live 估算用时', useCard: true })
-  const acquired = makeAcquired()
-  const db = new BridgeDatabase(':memory:')
-  onTestFinished(() => db.close())
-  const send = vi.mocked(h.transport.sendReply)
-  send.mockResolvedValueOnce({ messageId: 'preview' }).mockResolvedValue({ messageId: 'followup' })
-  const patch = vi.fn<LarkBotTransport['patchMessageCard']>().mockResolvedValue(undefined)
-  Object.assign(h.transport, { patchMessageCard: patch })
-  const store = { ...h.host.store, db, getEffectiveGroup: () => ({ enabled: true }),
-    getBindingBySessionId: () => ({ sessionId: acquired.sessionId, botId: bot.id, chatId: msg.chatId }),
-    getManagedSession: () => undefined }
-  const host = { store: store as never, signal: h.host.shutdownSignal, origin: () => 'https://example.org',
-    transport: () => h.transport }
-  const service = new LiveService(host)
-  Object.assign(h.host, { liveAnswers: service })
-  const batchItems = [item]
-  onTestFinished(h.registry.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId,
-    cancelController, { routeKey: decision.routeKey }))
-  const linked = h.registry.createBatchCancelBinding(bot.id, () => batchItems)
-  const { executingTurnCtx } = assembleBatchExecutionEnvelope({
-    bot, batchItems, latestItem: item, effectiveDecision: decision, cancelSignal: linked.signal,
-  })
-  const hooks = createTurnExecutionHooks({
-    ...h, bot, decision, batchItems, latestItem: item, sessionId: acquired.sessionId, executingTurnCtx,
-    cancelSignal: linked.signal, isSilenced: () => false, onRoutePromoted: vi.fn(),
-    isBatchCancelled: () => linked.signal.aborted || !!h.registry.evaluateBatchCancellation(bot.id, batchItems, {
-      createUserCancelError: createUserCancelAbortError, pruneRecalled: false,
-    }).abortedError,
-  })
-  const stream = hooks.liveStream!
-  const source = `// live:publish
-function view(s) {
-  s.rate ??= 3
-  return <section><h3>需要 {12 / s.rate} 小时</h3>
-    <row><button id="faster" onClick={()=>s.rate++}>速度加一</button>
-      {${inseparable} ? <p>{'排'.repeat(5600)}</p> : null}</row>
-    {${inseparable} ? null : Array.from({length:60}, () => <p>{'排'.repeat(79)}</p>)}
-    {Array.from({length:${inseparable ? 8 : 10}}, (_,i) => <input id={'box'+i} type="number" label={'箱'+i}
-      min={1} max={6} step={1} value={s['box'+i]??3} onChange={v=>s['box'+i]=v}/>)}
-  </section>
-}`
-  const prefix = ['```workmate-live-jsx', source, '```', ''].join('\n')
-  const raw = prefix + '每箱重量按估计计算。'.repeat(210)
-  const summary = publicReply(raw)
-  const seq = 25
-  expect(summary).toHaveLength(2000)
-  stream.observe({ type: 'start', attemptId: 'attempt' } as never, 9)
-  stream.observe({ type: 'chunk', attemptId: 'attempt', chunk: { type: 'text-delta', text: prefix } } as never, 9)
-  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1), { timeout: 3000 })
-  const preview = JSON.stringify(send.mock.calls[0]![0].card)
-  expect(Buffer.byteLength(preview)).toBeGreaterThan(24000)
-  expect(preview).toContain('展开交互')
-  expect(preview).not.toMatch(/正在补充|function view|live:publish/)
-  const id = /"id":"([\w-]{32})"/.exec(preview)![1]!
-  const click = (revision: number) => service.onCard({
-    botId: bot.id, larkAppId: bot.larkAppId, chatId: msg.chatId, messageId: 'preview',
-    operatorOpenId: msg.senderOpenId, actionValue: { kind: 'live_answer', id, action: 'faster', revision },
-  })
-  expect((await click(0))?.toastType).toBe('success')
-  expect(JSON.stringify(patch.mock.calls[0]![1])).toContain('需要 3 小时')
-  stream.observe({ type: 'end', attemptId: 'attempt',
-    outcome: { kind: 'committed', eventType: 'assistant/message', seq } } as never, 9)
-  hooks.onLive!({ program: readProgram(raw)!, seq })
-  // Mirror runBatchTurnWithNativeSwarmGuard's finally, before settleBatchReply.
-  linked.dispose()
-  const stop = async () => {
-    const result = await cancelTurnsByUserRequest(h.host, h.registry, h.delivery, {
-      botId: bot.id, chatId: msg.chatId, chatType: msg.chatType, routeKey: decision.routeKey,
-    })
-    expect(result.cancelledTurns).toBe(1)
-    expect(cancelController.signal.aborted).toBe(true)
-    expect(linked.signal.aborted).toBe(false)
-  }
-  const settle = () => h.delivery.settleBatchReply({
-    bot, transport: h.transport, groupConfig: undefined, acquired, batchItems: [item], effectiveDecision: decision,
-    replyText: raw, startedMs: Date.now(),
-  })
-  const audit = (kind: string) => {
-    expect(h.mocks.recordEvent).toHaveBeenCalledTimes(1)
-    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind, traceId: item.traceId }))
-    expect(h.mocks.recordMetric.mock.calls.map(([m]) => m.kind))
-      .toEqual(kind === 'lifecycle' ? [] : [kind === 'reply' ? 'replied' : 'error'])
-    expect(JSON.stringify([send.mock.calls, patch.mock.calls, h.mocks.recordEvent.mock.calls]))
-      .not.toMatch(/function view|workmate-live-jsx|live:publish|launchToken/)
-  }
-  const read = async () => (await service.sidebar({ id, op: 'read' })).snapshot
-  const checkSaved = async (locked: boolean) => {
-    const snapshot = await read()
-    expect(snapshot).toMatchObject({ revision: 1, summary, locked })
-    expect(JSON.stringify(snapshot!.tree)).toContain('"3"')
-    const reopened = new LiveService(host)
-    expect((await reopened.owner(acquired.sessionId, seq, { op: 'read' })).snapshot).toEqual(snapshot)
-  }
-  return { settle, stop, send, patch, click, read, checkSaved, audit, summary, item, service, bot, mocks: h.mocks }
-}
-
-describe('settlement of a published Live reply', () => {
-  it.each(['card', 'fallback', 'question'])('binds only an acknowledged Live card and honors a pending question (%s)', async mode => {
-    const bot = makeBot({ experimental: { live: true } })
-    const h = createHarness({ bot })
-    const item = h.makeItem()
-    Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
-    Object.assign(item.decision, { userText: '/live 估算', useCard: true })
-    item.activeTurn.live = { seq: 9, program: 'private-program' }
-    const confirm = vi.fn()
-    const prepare = vi.fn(async () => ({ card: { title: '交互卡' }, confirm }))
-    Object.assign(h.host, {
-      liveAnswers: { prepare },
-      pendingQuestionForTurn: () => mode === 'question'
-        ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
-    })
-    const send = vi.mocked(h.transport.sendReply)
-    if (mode === 'fallback') send.mockRejectedValueOnce({ code: 230025 })
-    send.mockResolvedValue({ messageId: 'delivered' })
-    await h.delivery.settleBatchReply({
-      bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(), batchItems: [item],
-      effectiveDecision: item.decision, replyText: '公开说明', startedMs: Date.now(),
-    })
-    expect(send).toHaveBeenCalledTimes(mode === 'fallback' ? 2 : 1)
-    expect(JSON.stringify(send.mock.calls)).not.toContain('private-program')
-    if (mode === 'card') {
-      expect(send.mock.calls[0]![0].card).toEqual({ title: '交互卡' })
-      expect(confirm).toHaveBeenCalledExactlyOnceWith('delivered')
-    } else {
-      expect(confirm).not.toHaveBeenCalled()
+describe('single Live post delivery', () => {
+  it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected'])(
+    'keeps the link out of cards and requires a receipt (%s)', async mode => {
+      const bot = makeBot({ experimental: { live: true } })
+      const h = createHarness({ bot })
+      const item = h.makeItem()
+      Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
+      Object.assign(item.decision, { userText: mode === 'auto' ? '估算' : mode === 'empty' ? '/live' : '/live 估算', useCard: true })
+      item.activeTurn.live = { seq: 9, program: 'private-program' }
+      const delivered = vi.fn(() => true)
+      const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
+        { post: { link: '打开交互' }, delivered, available: () => true })
+      Object.assign(h.host, {
+        liveAnswers: { prepare },
+        pendingQuestionForTurn: () => mode === 'question'
+          ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
+      })
+      Object.assign(h.transport, { state: { cardCallback: { status: 'missing' } } })
+      const send = vi.mocked(h.transport.sendReply)
+      if (mode === 'rejected') send.mockImplementationOnce(async options => {
+        options.onAttemptState?.('rejected')
+        throw Error('rejected')
+      })
+      send.mockImplementation(async () => {
+        if (mode === 'stopped') item.cancelController.abort()
+        return mode === 'unknown' ? {} : { messageId: 'delivered' }
+      })
+      const settle = () => h.delivery.settleBatchReply({
+        bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(), batchItems: [item],
+        effectiveDecision: item.decision, replyText: '公开说明', startedMs: Date.now(),
+      })
+      await settle()
+      await settle()
+      expect(send).toHaveBeenCalledTimes(mode === 'rejected' ? 2 : 1)
+      expect(JSON.stringify(send.mock.calls)).not.toContain('private-program')
+      const payload = send.mock.calls.at(-1)![0]
       if (mode === 'question') {
         expect(prepare).not.toHaveBeenCalled()
-        expect(JSON.stringify(send.mock.calls[0]![0].card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+        expect(JSON.stringify(payload.card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+        return
+      }
+      expect(payload.card).toBeUndefined()
+      if (mode === 'explicit' || mode === 'auto') {
+        expect(payload.post).toEqual({ link: '打开交互' })
+        expect(delivered).toHaveBeenCalledExactlyOnceWith('delivered')
       } else {
-        expect(send.mock.calls[1]![0].text).toContain('公开说明')
-        expect(send.mock.calls[1]![0].text).toContain('飞书未能展示交互卡')
+        expect(delivered).not.toHaveBeenCalled()
+        if (mode === 'stopped' || mode === 'unknown') {
+          expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+            kind: mode === 'stopped' ? 'lifecycle' : 'error',
+          }))
+          return
+        }
+        expect(JSON.stringify(payload.post)).toContain(mode === 'empty' ? '想探索什么' : '公开说明')
+        expect(JSON.stringify(payload.post)).not.toContain('打开交互')
       }
-    }
-  })
-
-  it('fits the complete explanation and current controls onto the same card once', async () => {
-    const h = await startedPreview()
-    await h.settle()
-    await h.settle()
-    expect(h.send).toHaveBeenCalledTimes(1)
-    expect(h.patch).toHaveBeenCalledTimes(2)
-    const [message, card] = h.patch.mock.calls[1]!
-    expect(message).toBe('preview')
-    const visible = JSON.stringify(card)
-    expect(Buffer.byteLength(visible)).toBeLessThanOrEqual(28000)
-    expect(visible.split(h.summary)).toHaveLength(2)
-    expect(visible).toContain('需要 3 小时')
-    expect(visible).toContain('已折叠')
-    expect(visible.match(/"revision":1/g)).toHaveLength(22)
-    await h.checkSaved(false)
-    h.audit('reply')
-    expect((await h.click(1))?.toastType).toBe('success')
-    expect(JSON.stringify(h.patch.mock.calls[2]![1])).toContain(h.summary)
-  })
-
-  it('sends one public post on definite rejection and never duplicates it on later edits', async () => {
-    const h = await startedPreview()
-    h.patch.mockRejectedValueOnce({ code: 230025 })
-    await h.settle()
-    expect(h.send).toHaveBeenCalledTimes(2)
-    expect(h.send.mock.calls[1]![0]).toMatchObject({ text: h.summary, replyToMessageId: 'preview' })
-    expect(h.send.mock.calls[1]![0].card).toBeUndefined()
-    await h.checkSaved(false)
-    h.audit('reply')
-    expect((await h.click(1))?.toastType).toBe('success')
-    expect(JSON.stringify(h.patch.mock.calls[2]![1])).not.toContain(h.summary)
-  })
-
-  it('falls back once without a remote edit if the mandatory rows alone overflow', async () => {
-    const h = await startedPreview(true)
-    await h.settle()
-    expect(h.patch).toHaveBeenCalledTimes(1)
-    expect(h.send).toHaveBeenCalledTimes(2)
-    expect(h.send.mock.calls[1]![0].text).toBe(h.summary)
-    await h.checkSaved(false)
-    h.audit('reply')
-  })
-
-  it.each(['missing receipt', 'network failure'])('audits an unconfirmed fallback without retrying (%s)', async mode => {
-    const h = await startedPreview()
-    h.patch.mockRejectedValueOnce({ response: { status: 400, data: { code: 230099 } } })
-    if (mode === 'missing receipt') h.send.mockResolvedValueOnce({})
-    else h.send.mockRejectedValueOnce(Error('socket closed'))
-    await h.settle()
-    expect(h.send).toHaveBeenCalledTimes(2)
-    await h.checkSaved(false)
-    h.audit('error')
-    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
-  })
-
-  it.each(['timeout', 'ambiguous'])('preserves a durable lock and sends only a pointer on %s', async mode => {
-    const h = await startedPreview()
-    const late = Promise.withResolvers<void>()
-    if (mode === 'timeout') h.patch.mockReturnValueOnce(late.promise)
-    else h.patch.mockRejectedValueOnce(Error('card update failed'))
-    const settlement = await h.settle()
-    expect(settlement.archive).toBe(false)
-    late.resolve()
-    expect(h.send).toHaveBeenCalledTimes(2)
-    const notice = h.send.mock.calls[1]![0]
-    expect(notice.replyToMessageId).toBe('preview')
-    expect(notice.text).toContain('展开交互')
-    expect(notice.text).not.toContain('每箱重量')
-    expect(notice.card).toBeUndefined()
-    await h.checkSaved(true)
-    expect((await h.click(1))?.toastType).toBe('warning')
-    expect(h.patch).toHaveBeenCalledTimes(2)
-    h.audit('error')
-    expect(h.mocks.recordEvent.mock.calls[0]![0].summary).toContain('回执未确认')
-    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
-  })
-
-  it('keeps earlier unknown actions locked while delivering the previously unsent explanation', async () => {
-    const h = await startedPreview()
-    h.patch.mockRejectedValueOnce(Error('timeout'))
-    expect((await h.click(1))?.toastType).toBe('warning')
-    await h.settle()
-    expect(h.patch).toHaveBeenCalledTimes(2)
-    expect(h.send).toHaveBeenCalledTimes(2)
-    expect(h.send.mock.calls[1]![0].text).toBe(h.summary)
-    await h.checkSaved(true)
-    h.audit('reply')
-  })
-
-  describe.each(['text', 'pointer'])('Live %s follow-up', mode => {
-    async function prepareFollowUp() {
-      const h = await startedPreview()
-      h.item.activeTurn.pendingHandoff = {
-        targetOpenId: 'peer', targetName: 'peer', mode: 'local', summary: 'pending',
-        artifacts: [], files: [], stagedAtMs: Date.now(),
-      }
-      h.patch.mockRejectedValueOnce(mode === 'text' ? { code: 230025 } : Error('connection lost'))
-      return h
-    }
-
-    async function pendingFollowUp() {
-      const h = await prepareFollowUp()
-      const started = Promise.withResolvers<AbortSignal>()
-      const receipt = Promise.withResolvers<{ messageId: string }>()
-      h.send.mockImplementationOnce(options => {
-        expect(options.text).toEqual(mode === 'text' ? h.summary : expect.stringContaining('展开交互'))
-        started.resolve(options.signal!)
-        return receipt.promise
-      })
-      return { ...h, receipt, started }
-    }
-
-    it('closes the SDK socket on /stop after model completion and batch listener cleanup', async () => {
-      const h = await prepareFollowUp()
-      const received = Promise.withResolvers<string>()
-      const disconnected = vi.fn()
-      const server = createServer((req, res) => {
-        req.resume()
-        res.once('close', disconnected)
-        received.resolve(req.url!)
-        // Keep the actual SDK request open until cancellation.
-      })
-      server.listen(0, '127.0.0.1')
-      await once(server, 'listening')
-      const address = server.address()
-      if (!address || typeof address === 'string') throw Error('Missing test listener')
-      const real = new LarkBotTransport(h.bot, { onMessage: () => {}, logger: () => {} })
-      const { client } = real as unknown as { client: {
-        domain: string; disableTokenCache: boolean
-        httpInstance: { request(options: { url: string }): Promise<unknown> }
-      } }
-      client.disableTokenCache = true
-      // The SDK treats ports in its URL template as placeholders.
-      client.domain = 'http://127.0.0.1'
-      const request = client.httpInstance.request
-      client.httpInstance.request = options => request({
-        ...options, url: client.domain + ':' + address.port + new URL(options.url).pathname,
-      })
-      h.send.mockImplementationOnce(real.sendReply.bind(real))
-      const settling = h.settle()
-      try {
-        expect(await Promise.race([received.promise, settling])).toMatch(/\/preview\/reply$/)
-        await h.stop()
-        await vi.waitFor(() => {
-          expect(disconnected).toHaveBeenCalledTimes(1)
-          expect(h.mocks.recordEvent).toHaveBeenCalledTimes(1)
-        })
-        await settling
-        h.audit('lifecycle')
-        expect(await h.read()).toBeUndefined()
-        expect(h.send).toHaveBeenCalledTimes(2)
-        expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
-        expect(h.item.activeTurn.pendingHandoff).toBeUndefined()
-        expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
-      } finally {
-        server.closeAllConnections()
-        server.close()
-        await settling
-      }
+      expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
     })
-
-    it.each(['stop', 'question recall', 'card recall', 'suppressed'])('ignores success after %s', async reason => {
-      const h = await pendingFollowUp()
-      const settling = h.settle()
-      const signal = await h.started.promise
-      if (reason === 'stop') await h.stop()
-      if (reason === 'question recall') h.service.revoke(h.bot.id, h.item.msg.messageId)
-      if (reason === 'card recall') h.service.revoke(h.bot.id, 'preview')
-      if (reason === 'suppressed') h.item.activeTurn.cancelledByRecall = true
-      else {
-        expect(signal.aborted).toBe(true)
-        await settling
-      }
-      h.receipt.resolve({ messageId: 'late' })
-      await settling
-      expect(await h.read()).toBeUndefined()
-      expect((await h.click(1))?.toastType).toBe('warning')
-      expect(h.send).toHaveBeenCalledTimes(2)
-      expect(h.patch).toHaveBeenCalledTimes(2)
-      expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
-      expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
-      h.audit('lifecycle')
-    })
-
-    it('bounds a stalled send even when a transport ignores abort, without changing the action lock', async () => {
-      const h = await pendingFollowUp()
-      vi.useFakeTimers()
-      try {
-        const settling = h.settle()
-        const signal = await h.started.promise
-        await vi.advanceTimersByTimeAsync(5000)
-        await settling
-        expect(signal.aborted).toBe(true)
-        h.receipt.resolve({ messageId: 'late' })
-        await h.checkSaved(mode === 'pointer')
-        expect(h.send).toHaveBeenCalledTimes(2)
-        expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
-        expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
-        expect(vi.getTimerCount()).toBe(0)
-        h.audit('error')
-      } finally {
-        vi.useRealTimers()
-      }
-    })
-  })
-
-  it.each(['stop', 'recall', 'revoked', 'remote recall', 'in-flight recall'])('does not resurrect a preview on %s', async mode => {
-    const h = await startedPreview()
-    if (mode === 'stop') h.item.cancelController.abort(new TurnAbortedError('user', '停止'))
-    if (mode === 'recall') h.item.activeTurn.cancelledByRecall = true
-    if (mode === 'revoked') h.service.revoke(h.bot.id, 'preview')
-    if (mode === 'remote recall') h.patch.mockRejectedValueOnce({ code: 230006 })
-    if (mode === 'in-flight recall') h.patch.mockImplementationOnce(async () => {
-      h.service.revoke(h.bot.id, h.item.msg.messageId)
-      throw Error('connection lost')
-    })
-    await h.settle()
-    expect(h.send).toHaveBeenCalledTimes(1)
-    expect(await h.read()).toBeUndefined()
-    h.audit('lifecycle')
-  })
 })
 
 async function startQuestionTurn(

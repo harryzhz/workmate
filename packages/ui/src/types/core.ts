@@ -394,6 +394,7 @@ export interface GroupConfig {
   topicStatusReaction?: Inheritable<'on' | 'off'>
   topicBoardEnabled?: Inheritable<'on' | 'off'>
   topicChatTabEnabled?: Inheritable<'on' | 'off'>
+  liveEnabled?: Inheritable<'on' | 'off'>
   signatureMode: 'inherit' | 'custom' | 'off'
   signature: string
   router?: GroupRouterConfig

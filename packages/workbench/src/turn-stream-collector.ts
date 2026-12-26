@@ -203,15 +203,14 @@ function emitSessionEventForCot(
   }
 }
 
-function subscribeAssistantStream(
+function subscribeAssistantStreamForCot(
   ctx: Context,
   sessionId: string,
   getTargetTurn: () => number | undefined,
   canEmit: () => boolean,
   onCotEvent: ((ev: TurnCotInputEvent) => void) | undefined,
-  live?: import('./live/stream.js').LiveStream,
 ): (() => void) | undefined {
-  if (!onCotEvent && !live) return undefined
+  if (!onCotEvent) return undefined
   const attempts = new Map<string, { readonly turn: number; readonly step: number }>()
   return (
     ctx.on as (
@@ -227,18 +226,15 @@ function subscribeAssistantStream(
       const frame = payload?.frame
       if (!streamAgent || !frame || String(streamAgent.session.id) !== sessionId) return
       if (frame.type === 'start') {
-        if (frame.turn === getTargetTurn()) live?.observe(frame, frame.turn)
-        if (attempts.size >= 16) attempts.delete(attempts.keys().next().value!)
         attempts.set(String(frame.attemptId), { turn: frame.turn, step: frame.step })
         return
       }
       const meta = attempts.get(String(frame.attemptId))
-      if (meta && meta.turn === getTargetTurn()) live?.observe(frame, meta.turn)
       if (frame.type === 'end') {
         attempts.delete(String(frame.attemptId))
         return
       }
-      if (!meta || !onCotEvent) return
+      if (!meta) return
       const targetTurn = getTargetTurn()
       if (targetTurn === undefined || meta.turn !== targetTurn) return
       const chunk = frame.chunk
@@ -648,7 +644,6 @@ export interface TurnStreamCompletedPayload {
 }
 
 export interface TurnStreamCollectorOptions {
-  readonly liveStream?: import('./live/stream.js').LiveStream
   readonly ctx: Context
   readonly agent: Agent
   readonly effectName: string
@@ -939,13 +934,12 @@ export class TurnStreamCollector {
       { global: true },
     )
 
-    this.offStream = subscribeAssistantStream(
+    this.offStream = subscribeAssistantStreamForCot(
       this.options.ctx,
       this.sessionId,
       () => (this.targetTurnConfirmed ? this.targetTurn : undefined),
       () => this.phase === 'running' && !this.buffering && !this.isCancelled(),
       this.options.onCotEvent,
-      this.options.liveStream,
     )
 
     // Guard against Cordis LIFO fiber disposal detaching `ctx.on` before `turn/end`

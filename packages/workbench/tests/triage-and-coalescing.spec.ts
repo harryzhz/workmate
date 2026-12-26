@@ -366,7 +366,7 @@ function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkM
 }
 
 describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () => {
-  it('delivers one Live card per explicit mention or active-thread request before quick-reply triage', async () => {
+  it('delivers one sidebar post for an admitted Live request before quick-reply triage', async () => {
     const answer = ['试试旋转。', '```workmate-live-jsx',
       'function view(s){s.n??=0;return <section><p>角度 {s.n}</p><button id="go" onClick={()=>s.n+=90}>旋转</button></section>}',
       '```'].join('\n')
@@ -395,7 +395,8 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       for (const prompt of h.submittedWorkerPrompts) expect(prompt).toContain('必须生成')
       expect(fx.sentReplies).toHaveLength(2)
       for (const reply of fx.sentReplies) {
-        expect(JSON.stringify(reply.card)).toContain('展开交互')
+        expect(reply.card).toBeUndefined()
+        expect(JSON.stringify(reply.post)).toContain('打开交互')
         expect(JSON.stringify(reply)).not.toContain('function view')
       }
       await send({ ...thread, messageId: 'live-empty', text: '/live' })
@@ -405,6 +406,23 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       h.store.upsertBot({ ...bot, experimental: { ...bot.experimental, live: false } })
       await send({ ...thread, messageId: 'live-off', text: '/live 普通提问' })
       expect(h.triageCalls).toHaveLength(2)
+      const room = { botId: bot.id, chatId: base.chatId, enabled: true }
+      h.store.upsertGroup({ ...room, liveEnabled: 'on' })
+      await send({ ...thread, messageId: 'live-group-on', text: '/live 旋转' })
+      expect(h.triageCalls).toHaveLength(2)
+      expect(h.submittedWorkerPrompts.at(-1)).toContain('界面设计')
+      expect(JSON.stringify(fx.sentReplies.at(-1)?.post)).toContain('打开交互')
+      h.store.upsertBot(bot)
+      h.store.upsertGroup({ ...room, liveEnabled: 'off' })
+      await send({ ...thread, messageId: 'live-group-off', text: '/live 普通提问' })
+      expect(h.triageCalls).toHaveLength(3)
+      expect(JSON.stringify(fx.sentReplies.at(-1))).not.toContain('打开交互')
+      const count = fx.sentReplies.length
+      const workers = h.submittedWorkerPrompts.length
+      h.store.upsertGroup({ ...room, enabled: false, liveEnabled: 'on' })
+      await send({ messageId: 'live-disabled', mentions, text: '@DevBot /live 旋转' })
+      expect(fx.sentReplies).toHaveLength(count)
+      expect(h.submittedWorkerPrompts).toHaveLength(workers)
     } finally {
       await h.manager.stop()
       h.store.close()

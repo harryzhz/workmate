@@ -145,7 +145,6 @@ export {
   explainLarkErrorCode,
   formatSdkLogArgs,
   isLarkCardFallbackError,
-  classifyLarkCardPatchError,
   isLarkMessageRecalledError,
   isLarkRateLimitError,
   type LarkApiErrorDetail,
@@ -631,6 +630,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
+  resolveEffectiveLiveEnabled,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,
@@ -693,4 +693,4 @@ export {
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
-export { liveCard } from './live-card.js'
+export { livePost } from './live-post.js'

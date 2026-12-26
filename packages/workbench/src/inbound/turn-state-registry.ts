@@ -153,7 +153,6 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 
 export interface ActiveTurnRecord {
   live?: import('../turn-stream-collector.js').LiveProposal
-  liveStream?: import('../live/stream.js').LiveStream
   readonly id: string
   readonly traceId: string
   readonly botId: string

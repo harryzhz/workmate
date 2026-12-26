@@ -248,7 +248,6 @@ export class LarkBridgeManager {
 
     this.liveAnswers = new LiveService({
       store, signal: this.shutdownController.signal,
-      transport: id => this.connections.getTransport(id),
       origin: () => this.getAdvertisedWebOrigin(),
     })
     this.connections = new BotConnectionPool({
@@ -271,8 +270,6 @@ export class LarkBridgeManager {
         this.backoffCoordinator.observeReaction(event)
       },
       onCardAction: async (action) => {
-        const live = await this.liveAnswers.onCard(action)
-        if (live) return live
         const approvalResult = await this.approvals.handleCardAction(action.actionValue, {
           ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
           botId: action.botId,

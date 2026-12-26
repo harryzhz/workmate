@@ -30,8 +30,6 @@ interface ReplyInput {
   readonly replyMode: SendLarkReplyOptions['replyMode']
   readonly text: string
   readonly notice?: ReplyNotice
-  readonly onCardSent?: (messageId: string) => void
-  readonly fallbackText?: string
   readonly render: (markdown: string) => ReplyContent
   readonly buildFallbackPost: (chunk: string, withFooter: boolean) => Record<string, unknown>
   readonly record: (messageId: string | undefined) => void
@@ -100,18 +98,16 @@ export async function sendReplyWithCardFallback(input: ReplyInput): Promise<Repl
     }
     const detail = describeLarkApiError(err)
     const cardBytes = Buffer.byteLength(JSON.stringify(initial.card), 'utf8')
-    const fallback = input.fallbackText ?? text
-    const chunks = splitLarkPostMarkdownChunks(fallback)
+    const chunks = splitLarkPostMarkdownChunks(text)
     input.warn(
       `[workmate][bot=${botId}][chat=${chatId}] card delivery failed (code=${detail.code ?? 'unknown'}, cardBytes=${cardBytes}, chunks=${chunks.length}): ${detail.message}; falling back to plain post`,
     )
-    return sendFallbackPosts({ ...input, text: fallback }, chunks.length ? chunks : [fallback])
+    return sendFallbackPosts(input, chunks.length ? chunks : [text])
   }
   if (sent?.retrySkipped) {
     // A withdrawn notice can mean that the original card itself is now the reply.
     return { text: '', noticeAcknowledged: false, cancelled: retry?.cancelled ?? true }
   }
-  if (initial.card && sent?.messageId?.trim()) input.onCardSent?.(sent.messageId)
   input.record(sent?.messageId)
   const acknowledged = !!sent?.messageId?.trim()
   const reason = notice?.interruption()

@@ -6,7 +6,7 @@ import type { LiveService } from '../live/service.js'
 export const LIVE_PAGE = '/workmate-live'
 
 // Isolated from /api/workmate and the Owner session. GET only serves a static shell.
-// The answer handle permits reads and private trials. Only the original card can commit.
+// A handle opens one immutable answer. Page-local actions never write back.
 export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
   options: {
     origins: string[]

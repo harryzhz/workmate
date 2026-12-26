@@ -125,6 +125,39 @@ describe('runtime draft submission', () => {
     return onSave
   }
 
+  it('restores Live overrides by group and shows the current partner default without changing collaboration', async () => {
+    vi.spyOn(bridgeApi, 'groupCollabCandidates').mockResolvedValue([])
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    const open = async (chatId: string, live: boolean, config?: GroupConfig) => {
+      const record = { ...bot, experimental: { ...bot.experimental, live } }
+      const initial = groupTarget(record)
+      const target = { ...initial, chatId, config: { ...(config ?? initial.config), chatId, runtimeMode: 'inherit' as const } }
+      await act(async () => root.render(createElement(GroupConfigDialog, {
+        ...botProps, bots: [record], target, onSave, listenerTemplates: [],
+      })))
+      await click(button('实验性'))
+      return control('WorkMate Live')?.textContent
+    }
+    expect(await open('room-a', false)).toBe('跟随数字伙伴（关闭）')
+    await choose('WorkMate Live', 'on')
+    await click(button('保存'))
+    const first = onSave.mock.calls.at(-1)![0]
+    expect(first).toMatchObject({ botId: bot.id, chatId: 'room-a', liveEnabled: 'on' })
+    expect(onSave.mock.calls.at(-1)![1]).toBeUndefined()
+    expect(await open('room-b', true)).toBe('跟随数字伙伴（开启）')
+    await choose('WorkMate Live', 'off')
+    await click(button('保存'))
+    const second = onSave.mock.calls.at(-1)![0]
+    expect(second).toMatchObject({ chatId: 'room-b', liveEnabled: 'off' })
+    expect(await open('room-a', false, first)).toBe('开启')
+    expect(await open('room-b', true, second)).toBe('关闭')
+    await choose('WorkMate Live', 'inherit')
+    await click(button('保存'))
+    const reset = onSave.mock.calls.at(-1)![0]
+    expect(reset.liveEnabled).toBe('inherit')
+    expect(await open('room-b', false, reset)).toBe('跟随数字伙伴（关闭）')
+  })
+
   it.each([
     { kind: 'bot', efforts: ['high'] },
     { kind: 'group', efforts: [] },

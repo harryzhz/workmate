@@ -260,7 +260,7 @@ export function ExperimentalSection({
   return (
     <>
       <GroupTitle>交互式回答</GroupTitle>
-      <SettingRow title="WorkMate Live" desc="发送 /live 或「交互演示：」生成可操作的回答。飞书与网页共享结果，仅提问人可修改。保留原有积压推演。">
+      <SettingRow title="WorkMate Live" desc="发送 /live 或「交互演示：」，点「打开交互」在侧栏操作。私聊使用此设置，群聊可单独覆盖。">
         <Switch label="WorkMate Live" checked={experimental.live === true}
           onChange={(live) => onChange({ ...experimental, live })} />
       </SettingRow>

@@ -537,12 +537,11 @@ export class LarkBotTransport {
           const event = normalizeCardAction(data, this.getEventScope())
           if (!event || !this.callbacks.onCardAction) return {}
           const result = await this.callbacks.onCardAction(event)
-          const card = result?.card
-          if (result && (result.toast || card)) {
-            if (card && event.messageId) {
+          if (result?.toast || result?.card) {
+            if (result.card && event.messageId) {
               this.recordOutboundCardContent(
                 event.messageId,
-                JSON.stringify(card),
+                JSON.stringify(result.card),
                 event.chatId,
               )
             }
@@ -550,7 +549,7 @@ export class LarkBotTransport {
               ...(result.toast
                 ? { toast: { type: result.toastType ?? 'info', content: result.toast } }
                 : {}),
-              ...(card ? { card: { type: 'raw', data: card } } : {}),
+              ...(result.card ? { card: { type: 'raw', data: result.card } } : {}),
             }
           }
           return {}
@@ -1350,7 +1349,7 @@ export class LarkBotTransport {
   async patchMessageCard(
     messageId: string,
     card: Record<string, unknown>,
-    options?: { readonly throwOnError?: boolean; readonly requireAck?: boolean },
+    options?: { readonly throwOnError?: boolean },
   ): Promise<void> {
     try {
       const rawContent = JSON.stringify(card)
@@ -1358,16 +1357,15 @@ export class LarkBotTransport {
         path: { message_id: messageId },
         data: { content: rawContent },
       })
-      if (options?.throwOnError || options?.requireAck) {
+      if (options?.throwOnError) {
         assertLarkApiResponseOk(res, 'patchMessageCard')
-        if (options.requireAck && res?.code !== 0) throw Error('Missing card update acknowledgement')
       }
       const resCode = (res as { code?: unknown } | undefined)?.code
       if (typeof resCode !== 'number' || resCode === 0) {
         this.recordOutboundCardContent(messageId, rawContent)
       }
     } catch (err) {
-      if (options?.throwOnError || options?.requireAck) throw err
+      if (options?.throwOnError) throw err
       this.log(
         'warn',
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,

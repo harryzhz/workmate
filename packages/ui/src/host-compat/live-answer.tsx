@@ -126,7 +126,7 @@ function LiveProgram({ face, seq }: { face: Face; seq: number }) {
   const scope = useLiveAccess(face.access)
   const request = useCallback((body: object, signal: AbortSignal) =>
     bridgeApi.liveAnswer(face.sessionId, seq, body, signal), [face.sessionId, seq])
-  return allowed === true && scope ? <Program request={request} /> : null
+  return allowed === true && scope ? <Program key={scope} request={request} /> : null
 }
 
 function LiveTail(props: Face & { turn: Turn; seq: number }) {

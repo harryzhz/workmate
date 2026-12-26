@@ -193,6 +193,15 @@ export function resolveEffectiveTopicStatusReaction(
   return bot.topicStatusReaction !== false
 }
 
+export function resolveEffectiveLiveEnabled(
+  bot: Pick<LarkBotConfig, 'experimental'>,
+  group?: Pick<LarkGroupConfig, 'liveEnabled'>,
+): boolean {
+  if (group?.liveEnabled === 'on') return true
+  if (group?.liveEnabled === 'off') return false
+  return bot.experimental?.live === true
+}
+
 export function resolveEffectiveTopicBoardEnabled(
   bot: Pick<LarkBotConfig, 'topicBoardEnabled'>,
   group?: Pick<LarkGroupConfig, 'topicBoardEnabled'>,
