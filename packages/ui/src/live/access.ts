@@ -3,7 +3,7 @@ import { bridgeApi } from '../api.js'
 
 export interface LiveAccess {
   scope: string | null
-  legacy?: { scope: string; botId: string; appId: string; chatId: string }
+  legacy?: { scope: string; botId: string; appId: string; chatType: 'group' | 'p2p'; chatId: string }
 }
 
 // Only mounted proposals subscribe. One request per visible session, irrespective of answer count.

@@ -73,7 +73,7 @@ describe('group Live overrides', () => {
       const scope = liveScope(store.getBot(bot.id), 'session', msg, store)
       const old = createHash('sha256').update(JSON.stringify([bot.id, 'session'])).digest('hex').slice(0, 16)
       expect(payload).toEqual({ ok: true, scope, ...(active && { legacy: {
-        scope: old, botId: bot.id, appId: bot.larkAppId, chatId: msg.chatId,
+        scope: old, botId: bot.id, appId: bot.larkAppId, chatType: 'group', chatId: msg.chatId,
       } }) })
       expect(scope).not.toBe(old)
       expect(Boolean(scope)).toBe(active)
@@ -88,6 +88,33 @@ describe('group Live overrides', () => {
     expect(directLive(bot, msg, decision, store)).toBeUndefined()
     expect(liveReminder(bot, 'session', 'mention', '/live 变化', msg, store)).toBeUndefined()
     expect((await api('GET', '/sessions/session/live')).payload).toMatchObject({ scope: null })
+  })
+
+  it('binds the shared v1 label to the current private chat only while permitted', async () => {
+    const { store, bot, group, binding, managed, api } = fixture()
+    group('on')
+    const path = '/sessions/session/live'
+    const read = async () => (await api('GET', path)).payload
+    const scope = liveScope({ ...bot, experimental: { ...bot.experimental, live: true } }, binding.sessionId)
+    expect(await read()).toMatchObject({ legacy: { scope, chatType: 'group', chatId: binding.chatId } })
+    Object.assign(binding, { chatType: 'p2p', chatId: 'private', trigger: 'p2p' })
+    Object.assign(managed, binding)
+    const denied = { ok: true, scope: null }
+    expect(await read()).toEqual(denied)
+    const enabled = store.upsertBot({ ...bot, experimental: { ...bot.experimental, live: true } })
+    expect(await read()).toEqual({ ok: true, scope, legacy: {
+      scope, botId: bot.id, appId: bot.larkAppId, chatType: 'p2p', chatId: binding.chatId,
+    } })
+    expect((await api('GET', path, undefined, 'lark-viewer')).status).toBe(403)
+    binding.chatId = 'second'
+    expect(await read()).toEqual(denied)
+    managed.chatId = binding.chatId
+    expect(await read()).toMatchObject({ scope, legacy: { chatType: 'p2p', chatId: 'second' } })
+    binding.larkAppId = 'other'
+    expect(await read()).toEqual(denied)
+    binding.larkAppId = bot.larkAppId
+    store.upsertBot({ ...enabled, p2pEnabled: false })
+    expect(await read()).toEqual(denied)
   })
 
   it('revokes existing reads, actions and in-flight evaluations when disabled or rebound', async () => {

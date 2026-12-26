@@ -56,21 +56,26 @@ function questionText(text: string) {
 }
 
 function matchesPlan(access: LiveAccess | null, scope: string, sessionId: string, prompt: string) {
-  if (!access?.scope) return false
-  const old = access.legacy
-  if (scope === access.scope) {
-    // A v1 group label also equals the same session's private-chat label.
-    return !!old || !/^<lark_context [^>]* chat_type="group"/m.test(prompt.split('</system_reminder>', 1)[0]!)
-  }
-  if (!old || old.scope !== scope || !liveQuestion(prompt, 0)) return false
+  const origin = access?.legacy
+  if (!access?.scope || !origin?.botId || !origin.appId || !origin.chatId) return false
+  // Only modern group labels already include the chat. Private chats and v1 groups
+  // share a label, so both require a positive match against the original turn.
+  if (origin.chatType === 'group') {
+    if (scope === access.scope && scope !== origin.scope) return true
+  } else if (origin.chatType !== 'p2p' || scope !== access.scope) return false
+  if (scope !== origin.scope || !liveQuestion(prompt, 0)) return false
   // Only the bridge header preceding the question counts. Quoted contexts,
   // injected text in the question and a rebound session must not match.
   const header = prompt.slice(0, prompt.indexOf('</system_reminder>'))
   const tags = header.match(/^<lark_context [^>]*>/gm)
   if (tags?.length !== 1) return false
-  const attrs = new Map([...tags[0]!.matchAll(/ ([a-z_]+)="([^"]*)"/g)].map(m => [m[1], m[2]]))
-  return attrs.get('chat_type') === 'group' && attrs.get('chat_id') === old.chatId &&
-    attrs.get('bot_id') === old.botId && attrs.get('app_id') === old.appId && attrs.get('session_id') === sessionId
+  const attrs = new Map<string, string>()
+  for (const [, key, value] of tags[0]!.matchAll(/ ([a-z_]+)="([^"]*)"/g)) {
+    if (attrs.has(key!)) return false
+    attrs.set(key!, value!)
+  }
+  return attrs.get('chat_type') === origin.chatType && attrs.get('chat_id') === origin.chatId &&
+    attrs.get('bot_id') === origin.botId && attrs.get('app_id') === origin.appId && attrs.get('session_id') === sessionId
 }
 
 interface Face {

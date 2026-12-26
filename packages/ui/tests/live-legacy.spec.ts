@@ -7,7 +7,7 @@ import { installLiveAnswers } from '../src/host-compat/live-answer.js'
 
 vi.mock('../src/live/LivePanel.js', () => ({ LivePanel: () => '历史推演' }))
 
-it('shows a released v1 plan only to the authorized session in its original group', async () => {
+it('shows a released v1 plan only in the authorized original group or private chat', async () => {
   const win = createWindow('<html><body><main></main></body></html>')
   vi.stubGlobal('window', win)
   vi.stubGlobal('document', win.document)
@@ -18,7 +18,7 @@ it('shows a released v1 plan only to the authorized session in its original grou
   const sessionId = 'session'
   const prior = label('bot', sessionId)
   const current = label('bot', sessionId, 'room')
-  const grant = { scope: current, legacy: { scope: prior, botId: 'bot', appId: 'app', chatId: 'room' } }
+  const grant = { scope: current, legacy: { scope: prior, botId: 'bot', appId: 'app', chatType: 'group' as const, chatId: 'room' } }
   const api = vi.spyOn(bridgeApi, 'liveScope').mockResolvedValue(grant)
   let Tail!: ComponentType<any>
   let face: object
@@ -39,7 +39,7 @@ it('shows a released v1 plan only to the authorized session in its original grou
     const node = { kind: 'assistant', turn: 1, step: 1, seq: 8, messageId: 'answer', blocks: [{ kind: 'text', text }] }
     const closing = { turn: 1, step: 1, status: 'settled', finalNode: node }
     const turn = { turn: 1, status: 'closed', end: { data: { reason: { kind: 'completed' } } }, data: { get: () => ({ closing }) } }
-    const chat = { locations: { getTurn: () => ['q'] }, nodes: new Map([['q', { kind: 'user', location: { turn },
+    const chat = { locations: { getTurn: () => input ? ['q'] : [] }, nodes: new Map([['q', { kind: 'user', location: { turn },
       data: { source: { kind: 'user' }, content: [{ type: 'text', text: input }] } }]]) }
     await act(async () => root.render(createElement(Tail, { ...face, turn, seq: 8,
       useAccess: (permission: string) => allowed && permission === 'session/prompt',
@@ -67,10 +67,36 @@ it('shows a released v1 plan only to the authorized session in its original grou
     await refresh()
     expect(document.body.textContent).not.toContain('历史推演')
     expect(await render()).not.toContain('历史推演')
+    // A rebound private chat has the exact same label as the original v1 group.
+    const privatePrompt = prompt.replace('chat_type="group"', 'chat_type="p2p"').replace('chat_id="room"', 'chat_id="private"')
+    const privateGrant = { scope: prior, legacy: { ...grant.legacy, chatType: 'p2p' as const, chatId: 'private' } }
+    api.mockResolvedValue(privateGrant)
+    await refresh()
+    expect(document.body.textContent).not.toContain('历史推演')
+    expect(await render(prior, '')).not.toContain('历史推演')
+    expect(await render(prior, privatePrompt)).toContain('历史推演')
+    expect(await render(prior, privatePrompt, false)).not.toContain('历史推演')
+    expect(await render(current, privatePrompt)).not.toContain('历史推演')
+    for (const input of [
+      '普通问题', '引用 ' + privatePrompt, privatePrompt + 'x'.repeat(65536),
+      privatePrompt.replace('chat_id="private"', 'chat_id="other"'),
+      privatePrompt.replace('chat_type="p2p"', 'chat_type="group"'),
+      privatePrompt.replace('chat_id="private"', 'chat_id="other" chat_id="private"'),
+      privatePrompt.replace('app_id="app"', ''), privatePrompt.replace('app_id="app"', 'app_id="other"'),
+      privatePrompt.replace('bot_id="bot"', 'bot_id="other"'), privatePrompt.replace('session_id="session"', 'session_id="other"'),
+    ]) expect(await render(prior, input)).not.toContain('历史推演')
+    expect(await render(prior, privatePrompt)).toContain('历史推演')
+    api.mockResolvedValue({ ...privateGrant, scope: label('bot', 'another') })
+    await refresh()
+    expect(document.body.textContent).not.toContain('历史推演')
     api.mockResolvedValue({ scope: prior })
     await refresh()
-    expect(await render()).not.toContain('历史推演')
-    expect(await render(prior, prompt.replace('chat_type="group"', 'chat_type="p2p"'))).toContain('历史推演')
+    expect(document.body.textContent).not.toContain('历史推演')
+    api.mockResolvedValue(grant)
+    await refresh()
+    expect(document.body.textContent).not.toContain('历史推演')
+    expect(await render(prior, '')).not.toContain('历史推演')
+    expect(await render()).toContain('历史推演')
   } finally {
     await act(async () => root.unmount())
     vi.restoreAllMocks()

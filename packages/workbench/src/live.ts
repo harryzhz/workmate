@@ -42,9 +42,10 @@ export function liveScope(bot: LarkBotConfig | undefined, sessionId: string, ori
 // may match it, and only against the original turn's bridge context.
 export function liveAccess(bot: LarkBotConfig | undefined, sessionId: string, origin: LiveOrigin, store: LiveStore) {
   const scope = liveScope(bot, sessionId, origin, store)
-  if (!scope || !bot?.larkAppId || origin.chatType !== 'group') return { scope }
+  if (!scope || !bot?.larkAppId) return { scope }
   return { scope, legacy: {
-    scope: scopeLabel(bot.id, sessionId), botId: bot.id, appId: bot.larkAppId, chatId: origin.chatId,
+    scope: scopeLabel(bot.id, sessionId), botId: bot.id, appId: bot.larkAppId,
+    chatType: origin.chatType, chatId: origin.chatId,
   } }
 }
 
