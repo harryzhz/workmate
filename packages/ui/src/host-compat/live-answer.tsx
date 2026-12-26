@@ -2,7 +2,7 @@ import { useCallback, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
-  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, readProgram, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
+  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, escapeXmlAttr, readProgram, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
 import { selectionIdentity } from '../live/selection.js'
@@ -67,15 +67,23 @@ function matchesPlan(access: LiveAccess | null, scope: string, sessionId: string
   // Only the bridge header preceding the question counts. Quoted contexts,
   // injected text in the question and a rebound session must not match.
   const header = prompt.slice(0, prompt.indexOf('</system_reminder>'))
-  const tags = header.match(/^<lark_context [^>]*>/gm)
+  const tags = header.match(/^<lark_context\b[^>]*>/gm)
   if (tags?.length !== 1) return false
+  const tag = tags[0]!
   const attrs = new Map<string, string>()
-  for (const [, key, value] of tags[0]!.matchAll(/ ([a-z_]+)="([^"]*)"/g)) {
-    if (attrs.has(key!)) return false
+  // Consume the complete bridge tag. Skipped fragments could hide a duplicate field.
+  let offset = '<lark_context'.length
+  for (const field of tag.matchAll(/ ([a-z_]+)="([^"]*)"/g)) {
+    const [, key, value] = field
+    if (field.index !== offset || attrs.has(key!)) return false
     attrs.set(key!, value!)
+    offset += field[0].length
   }
-  return attrs.get('chat_type') === origin.chatType && attrs.get('chat_id') === origin.chatId &&
-    attrs.get('bot_id') === origin.botId && attrs.get('app_id') === origin.appId && attrs.get('session_id') === sessionId
+  if (!/^ ?\/?>$/.test(tag.slice(offset))) return false
+  // Encode the trusted values once, preserving the distinction between & and literal &amp;.
+  const matches = (key: string, value: string) => typeof value === 'string' && attrs.get(key) === escapeXmlAttr(value)
+  return matches('chat_type', origin.chatType) && matches('chat_id', origin.chatId) &&
+    matches('bot_id', origin.botId) && matches('app_id', origin.appId) && matches('session_id', sessionId)
 }
 
 interface Face {

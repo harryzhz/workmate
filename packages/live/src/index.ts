@@ -1,5 +1,6 @@
 import { verifiedSamples } from './samples.js'
 export * from './program.js'
+export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 import { PROGRAM_FENCE } from './program.js'
 export const LIVE_FENCE = 'workmate-live'
 export const HISTORY_FENCE = 'workmate-history'
