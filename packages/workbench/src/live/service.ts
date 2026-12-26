@@ -22,6 +22,7 @@ const stale = '内容已更新，请在最新版本上操作。'
 const uncertain = '原卡更新结果未知，已暂停修改，请重新发起 /live。'
 export const expandHint = '点「展开交互」查看本次说明。'
 type PatchResult = LiveResponse & { unconfirmed?: boolean }
+type Approval = { ticket: string; event: CardActionEvent }
 
 function snapshot({ revision, tree, summary, locked }: Answer): LiveSnapshot {
   return { revision, tree, summary, locked }
@@ -146,34 +147,35 @@ export class LiveService {
     if (kind !== 'live_answer') return undefined
     const a = typeof id === 'string' ? await this.settled(id) : undefined
     if (!this.authorized(a, event)) return { toast: '仅原提问人可在有效原卡上操作。', toastType: 'warning' }
-    if (a.locked) return { toast: uncertain, toastType: 'warning' }
+    const decision = typeof action === 'string' ? /^\$(apply|reject):([\w-]{32})$/.exec(action) : null
+    const ticket = decision?.[1] === 'apply' ? decision[2] : undefined
+    // A confirmation can wait for a known in-flight write. publish checks the durable lock again.
+    if (a.locked && !(ticket && this.writes.has(a.id))) return { toast: uncertain, toastType: 'warning' }
     if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 || revision > a.revision) {
       return { toast: stale, toastType: 'warning' }
     }
     if (revision < a.revision || action === '$pair') {
       return this.reply(a, event, '已刷新原卡，未重复操作。', 'warning')
     }
-    const decision = typeof action === 'string' ? /^\$(apply|reject):([\w-]{32})$/.exec(action) : null
     let result: LiveResponse
-    if (action === '$review' || decision) {
+    if (ticket) {
+      result = await this.publish(a.id, a.revision, { ticket, event })
+    } else if (action === '$review' || decision) {
       const review = this.trials.review(a, decision?.[2])
       if (!review) return this.reply(a, event, '暂无待确认的试算。', decision ? 'warning' : 'info')
-      if (decision?.[1] === 'reject') {
+      if (decision) {
         this.trials.take(a, review.ticket)
         return this.reply(a, event, '已放弃试算。', 'info')
       }
       const { error } = this.reviewCard(a, review)
       if (error) return this.reply(a, event, error, 'warning')
-      if (!decision) return this.reply(a, event, '请核对试算，确认后才会同步。', 'info', review)
-      const trial = this.trials.take(a, review.ticket)
-      if (!trial) return this.reply(a, event, '试算已失效，请重新查看。', 'warning')
-      result = await this.publish(a.id, a.revision, { ...trial, revision: a.revision + 1 })
+      return this.reply(a, event, '请核对试算，确认后才会同步。', 'info', review)
     } else {
       const computed = await this.compute(a, a, action, value)
       if ('error' in computed) return { toast: computed.error, toastType: 'warning' }
       result = await this.publish(a.id, a.revision, { ...computed.result, revision: a.revision + 1 })
     }
-    if (result.error && result.error !== stale) return { toast: result.error, toastType: 'warning' }
+    if (!ticket && result.error && result.error !== stale) return { toast: result.error, toastType: 'warning' }
     return this.reply(a, event, result.error ?? '已更新', result.error ? 'warning' : 'success')
   }
 
@@ -254,12 +256,25 @@ export class LiveService {
 
   // A trailing paragraph has no action revision of its own. Merge it into the
   // latest acknowledged snapshot, even if an action was already in flight.
-  private async publish(id: string, revision: number | undefined, change: Partial<Answer>): Promise<PatchResult> {
+  private async publish(id: string, revision: number | undefined, change: Partial<Answer> | Approval): Promise<PatchResult> {
     const previous = this.writes.get(id)
     if (previous) await previous
     const a = this.repo.read(id)
-    if (!this.active(a) || a.locked || (revision !== undefined && a.revision !== revision)) return { error: stale }
+    if (!this.active(a) || (revision !== undefined && a.revision !== revision)) return { error: stale }
+    if (a.locked) return { error: 'ticket' in change ? uncertain : stale }
     if (this.writes.size >= 64 || this.writes.has(id)) return { error: '正在同步，请重试。' }
+    // A queued explanation can change the review size without advancing the revision.
+    // Validate and consume the ticket on the same snapshot we reserve, with no await in between.
+    if ('ticket' in change) {
+      if (!this.authorized(a, change.event)) return { error: expired }
+      const review = this.trials.review(a, change.ticket)
+      if (!review) return { error: '试算已失效，请重新查看。' }
+      const { error } = this.reviewCard(a, review)
+      if (error) return { error }
+      const trial = this.trials.take(a, review.ticket)
+      if (!trial) return { error: '试算已失效，请重新查看。' }
+      change = { ...trial, revision: a.revision + 1 }
+    }
     const pending = this.patch(a, { ...a, ...change })
     this.writes.set(id, pending)
     try {

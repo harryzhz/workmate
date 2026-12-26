@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBotTransport, type CardActionEvent, type InboundLarkMessage } from '@workmate/channel-lark'
-import { controlsOf, liveRequest, publicReply, readProgram } from '@workmate/live'
+import { controlsOf, describeLive, liveRequest, publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { evaluateLive } from '../src/live/sandbox.js'
 import { LiveStream } from '../src/live/stream.js'
@@ -52,6 +52,33 @@ async function submitTrial(service: LiveService, id: string, event: CardActionEv
   expect(submitted.preview?.submission).toBeDefined()
   const review = (await click('$review'))!
   return { review, click, draft }
+}
+
+async function queueApproval(summary: string, finalFirst = false) {
+  const { service, event, id, patchMessageCard } = await setup(`function view(s) {
+    s.n ??= 0
+    return <section><h3>计数 {s.n}</h3><button id="next" onClick={()=>s.n+=3}>加三</button>
+      <button id="direct" onClick={()=>s.n+=2}>加二</button>
+      {Array.from({length:38},()=> <p>{'文'.repeat(90)}</p>)}</section>
+  }`)
+  const { review, click, draft } = await submitTrial(service, id, event)
+  const apply = JSON.stringify(review.card).match(/\$apply:[\w-]{32}/)![0]
+  const started = Promise.withResolvers<void>()
+  const first = Promise.withResolvers<void>()
+  const sending = Promise.withResolvers<void>()
+  const receipt = Promise.withResolvers<void>()
+  patchMessageCard.mockImplementationOnce(() => { started.resolve(); return first.promise })
+    .mockImplementationOnce(() => { sending.resolve(); return receipt.promise })
+  const direct = click('direct')
+  await started.promise
+  const finish = () => service.complete(id, 6, summary)
+  const confirm = () => click(apply)
+  const queued = finalFirst ? { final: finish(), approval: confirm() } : { approval: confirm(), final: finish() }
+  first.reject({ response: { status: 429 } })
+  await sending.promise
+  expect((await direct)?.toastType).toBe('warning')
+  const read = () => service.sidebar({ id, op: 'read', draft })
+  return { service, id, read, confirm, ...queued, receipt, patchMessageCard, draft }
 }
 
 describe('generated Live answers', () => {
@@ -322,6 +349,59 @@ describe('generated Live answers', () => {
     expect(status.snapshot).toMatchObject({ revision: 0, summary: '终'.repeat(2000), locked: false })
     expect(status.preview?.submission).toBeUndefined()
     expect(status.error).toContain('超出原卡容量')
+  })
+
+  it.each([false, true])('rechecks queued approval against the final card (final first=%s)', async finalFirst => {
+    const summary = '尾'.repeat(2000)
+    const h = await queueApproval(summary, finalFirst)
+    h.receipt.resolve()
+    expect(await h.final).toBe('updated')
+    const denied = await h.approval
+    expect(denied?.toast).toContain('超出原卡容量')
+    expect(denied?.card).toEqual(h.patchMessageCard.mock.calls[1]![1])
+    const shared = await h.read()
+    expect(shared.snapshot).toMatchObject({ revision: 0, summary, locked: false })
+    expect(describeLive(shared.snapshot!.tree)).toContain('计数 0')
+    expect(shared.preview?.id).toBe(h.draft)
+    expect(shared.preview?.submission).toBeUndefined()
+    expect(shared.error).toContain('超出原卡容量')
+    expect((await h.confirm())?.toastType).toBe('warning')
+    const edited = await h.service.sidebar({ id: h.id, op: 'preview', draft: h.draft, revision: 0, action: 'next' })
+    expect(describeLive(edited.preview!.tree)).toContain('计数 6')
+    expect(h.patchMessageCard).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])('applies a queued trial exactly once after short text (final first=%s)', async finalFirst => {
+    const h = await queueApproval('短终答', finalFirst)
+    const pending = await h.read()
+    h.receipt.resolve()
+    expect(await h.final).toBe('updated')
+    expect((await h.approval)?.toastType).toBe('success')
+    expect(pending.preview?.submission).toBeDefined()
+    expect((await h.confirm())?.toastType).toBe('warning')
+    const shared = await h.read()
+    expect(shared.snapshot).toMatchObject({ revision: 1, summary: '短终答', locked: false })
+    expect(shared.preview).toBeUndefined()
+    expect(h.patchMessageCard).toHaveBeenCalledTimes(3)
+    expect(JSON.stringify(h.patchMessageCard.mock.calls[2]![1])).toContain('计数 3')
+  })
+
+  it.each(['recall', 'unknown', 'expiry'])('blocks an approval that encounters %s in the final wait', async reason => {
+    const h = await queueApproval('短终答')
+    if (reason === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 181000)
+    if (reason === 'recall') h.service.revoke('bot', 'message')
+    if (reason === 'unknown') h.receipt.reject(Error('lost acknowledgement'))
+    else h.receipt.resolve()
+    expect(await h.final).toBe(reason === 'recall' ? 'retired' : reason === 'unknown' ? 'unconfirmed' : 'updated')
+    const denied = await h.approval
+    expect(denied?.toastType).toBe('warning')
+    if (reason !== 'expiry') expect(denied?.card).toBeUndefined()
+    const shared = await h.read()
+    if (reason === 'recall') expect(shared.snapshot).toBeUndefined()
+    else expect(shared.snapshot).toMatchObject({ revision: 0, locked: reason === 'unknown' })
+    if (reason === 'unknown') expect(shared.preview?.id).toBe(h.draft)
+    expect((await h.confirm())?.toastType).toBe('warning')
+    expect(h.patchMessageCard).toHaveBeenCalledTimes(2)
   })
 
   it.each(['recall', 'unknown'])('suppresses a late review entirely on %s', async reason => {
