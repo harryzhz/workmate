@@ -410,6 +410,90 @@ function useRateLimitedTransport(
   return wire
 }
 
+describe.each(['standalone', 'intermediate'] as const)('%s question progress receipts', phase => {
+  it.each([
+    ['card', 'unknown', 0, 'failed'],
+    ['post', 'unknown', 0, 'arrived'],
+    ['card', 'unknown', 2, 'pending'],
+    ['post', 'missing', 1, 'pending'],
+    ['card', 'rejected', 0, 'arrived'],
+    ['post', 'rejected', 0, 'failed'],
+    ['card', 'rejected', 1, 'pending'],
+    ['post', 'rejected', 2, 'arrived'],
+  ] as const)('settles %s with %s result after %i limits and original card %s', async (mode, result, limits, status) => {
+    const h = await startQuestionTurn('unconfirmed', 'active-thread', 2)
+    Object.assign(h.latestItem.decision, { useCard: mode === 'card', replyMode: mode === 'card' ? 'chat' : 'new-topic' })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count <= limits) return LIMITED
+      if (count > limits + 1) return ACCEPTED
+      if (result === 'rejected') return { code: 230001, msg: 'invalid parameters' }
+      if (result === 'missing') return { code: 0, data: {} }
+      throw new Error('offline')
+    })
+    const stream = questionStream(h)
+    const pending = stream.emit([PROGRESS, UNCONFIRMED_NOTICE].join('\n\n'), phase)
+    await vi.advanceTimersByTimeAsync(3000)
+    await pending
+    expect(wire).toHaveBeenCalledTimes(limits + 1)
+    const request = wire.mock.calls.at(-1)![0]
+    expect(!!request.path).toBe(mode === 'post')
+    expect(request.data.content).toContain(PROGRESS)
+    expect(request.data.content).toContain(UNCONFIRMED_NOTICE)
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+    expect(h.latestItem.activeTurn.intermediateSentCount).toBe(0)
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+    if (status === 'arrived') h.receipt.resolve({ messageId: 'om_question' })
+    if (status === 'failed') h.receipt.reject(new Error('origin failed'))
+    await vi.advanceTimersByTimeAsync(0)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(limits + 2)
+    const final = wire.mock.calls.at(-1)![0].data.content
+    const notice = status === 'failed' ? FAILED_NOTICE : status === 'pending' ? UNCONFIRMED_NOTICE : ''
+    const expected = [result === 'rejected' ? PROGRESS : '', CONCLUSION, notice].filter(Boolean)
+    for (const text of [PROGRESS, CONCLUSION, FAILED_NOTICE, UNCONFIRMED_NOTICE]) {
+      expect(final.split(text)).toHaveLength(expected.includes(text) ? 2 : 1)
+    }
+    expect(h.mocks.recordWorkerReply.mock.calls.map(([, text]) => text)).toEqual([expected.join('\n\n')])
+  })
+
+  it('does not fall back or repeat ambiguous card errors when there is no conclusion', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) throw new Error('card request failed without a receipt')
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    expect(wire).toHaveBeenCalledOnce()
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(2)
+    expect(h.mocks.recordWorkerReply.mock.calls.map(([, text]) => text)).toEqual([FAILED_NOTICE])
+    expect(wire.mock.calls[1]![0].data.content).not.toContain(PROGRESS)
+  })
+
+  it('preserves the ordinary dispatch policy when progress has no system notice', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) throw new Error('offline')
+      return ACCEPTED
+    })
+    const stream = questionStream(h)
+    await stream.emit(PROGRESS, phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(wire).toHaveBeenCalledTimes(2)
+    const final = wire.mock.calls[1]![0].data.content
+    expect(final.includes(PROGRESS)).toBe(phase === 'standalone')
+    expect(final).toContain(CONCLUSION)
+    expect(final).toContain(FAILED_NOTICE)
+  })
+})
+
 describe.each([1, 2])('question delivery during rate limit wait %i', attempts => {
   // First retry is after 500–749ms. A second delay adds at least 1500ms.
   const enterWait = () => vi.advanceTimersByTimeAsync(attempts === 1 ? 0 : 850)
@@ -776,15 +860,20 @@ describe.each(['intermediate', 'standalone'] as const)('%s question post failure
   it.each(['timeout', 'unknown', 'missing'] as const)('does not replay a post with uncertain delivery (%s)', async mode => {
     const h = await startQuestionTurn('failed', 'mention', 1)
     Object.assign(h.latestItem.decision, { useCard: true })
-    const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED())
-    if (mode === 'timeout') send.mockRejectedValueOnce(Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' }))
-    else if (mode === 'unknown') send.mockRejectedValueOnce(new Error('notice post unavailable'))
-    else send.mockResolvedValueOnce({})
+    let count = 0
+    const wire = useRateLimitedTransport(h, () => {
+      if (++count === 1) return INVALID_CARD
+      if (count > 2) return ACCEPTED
+      if (mode === 'timeout') throw Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' })
+      if (mode === 'unknown') throw new Error('notice post unavailable')
+      return { code: 0, data: {} }
+    })
     const stream = questionStream(h)
     await stream.emit([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
     await stream.emit(CONCLUSION, 'final')
     await stream.settle()
-    const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+    expect(wire.mock.calls[1]![0].data.msg_type).toBe('post')
+    const final = wire.mock.calls.at(-1)![0].data.content
     expect(final).not.toContain('甲甲甲')
     expect(final.includes(PROGRESS)).toBe(mode !== 'missing')
     expect(final).toContain(CONCLUSION)
@@ -1063,7 +1152,8 @@ describe('question guidance across process messages and final settlement', () =>
       const text = mode === 'unrelated' ? PROGRESS : `${PROGRESS}\n\n${FAILED_NOTICE}`
       await stream.emit(text, mode === 'standalone-error' ? 'standalone' : 'intermediate')
       const messages = await stream.settle()
-      expect(messages.at(-1)).toBe(mode === 'standalone-error' ? text : FAILED_NOTICE)
+      // Both errors are raised before the transport invokes the SDK.
+      expect(messages.at(-1)).toBe(mode === 'error' || mode === 'standalone-error' ? text : FAILED_NOTICE)
       expect(messages).toHaveLength(mode === 'suppressed' ? 1 : 2)
       if (mode === 'unrelated') expect(messages[0]).toBe(PROGRESS)
     },

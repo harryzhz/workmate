@@ -1,5 +1,5 @@
 import {
-  describeLarkApiError, isLarkCardFallbackError, isLarkRateLimitError, splitLarkPostMarkdownChunks,
+  describeLarkApiError, isLarkCardFallbackError, splitLarkPostMarkdownChunks,
   type LarkBotTransport, type SendLarkReplyOptions, type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import type { PendingQuestionDelivery } from '../ask-user-model.js'
@@ -54,18 +54,26 @@ function refreshNotice(text: string, chunk: string, notice: ReplyNotice) {
   }
 }
 
-// Only an explicit rejection makes the attempted post safe to include in the terminal reply.
-// A timeout or a lost receipt does not tell us whether Feishu accepted it.
-function wasPostRejected(err: unknown): boolean {
-  const { code, message } = describeLarkApiError(err)
-  if (isLarkRateLimitError(err)) return true
-  if (code) return Number(code) >= 1000
-  return /\b(?:rejected|refused)\b|拒收|拒绝/i.test(message)
+// A transport can fail before calling the SDK. Once attempted, only a rejection allows replay.
+function trackProgress(notice: ReplyNotice | undefined, chunks: readonly string[], index = 0) {
+  if (notice?.phase !== 'intermediate') return
+  let uncertain = false
+  const onAttemptState: SendLarkReplyOptions['onAttemptState'] = state => { uncertain = state === 'attempted' }
+  return {
+    onAttemptState,
+    get uncertain() { return uncertain },
+    failure(cause: unknown) {
+      const remaining = chunks.slice(uncertain ? index + 1 : index).join('\n\n')
+      // Settlement supplies the latest notice, even when none of the original body remains.
+      return new PartialReplyError(remaining ? updateNotice(remaining, notice.text, undefined) : '', cause)
+    },
+  }
 }
 
 export async function sendReplyWithCardFallback(input: ReplyInput): Promise<ReplyTransmission> {
   const { botId, transport, chatId, replyToMessageId, replyMode, text, notice, render } = input
-  const initial = render(text)
+  const progress = trackProgress(notice, [text])
+  let initial: ReplyContent | undefined
   let retry: ReturnType<typeof refreshNotice> | undefined
   const resolveRetryContent = notice ? () => {
     retry = notice.interruption() ? undefined : refreshNotice(text, text, notice)
@@ -74,8 +82,10 @@ export async function sendReplyWithCardFallback(input: ReplyInput): Promise<Repl
 
   let sent: SendLarkReplyResult | undefined
   try {
+    initial = render(text)
     sent = await transport.sendReply({
       chatId, replyToMessageId, replyMode, ...initial,
+      ...(progress ? { onAttemptState: progress.onAttemptState } : {}),
       ...(resolveRetryContent ? { resolveRetryContent } : {}),
     })
   } catch (err) {
@@ -83,10 +93,8 @@ export async function sendReplyWithCardFallback(input: ReplyInput): Promise<Repl
       input.warn(`[workmate] interrupted reply failed: ${describeLarkApiError(err).message}`)
       return { text: '', noticeAcknowledged: false, cancelled: true }
     }
-    if (!initial.card || !isLarkCardFallbackError(err)) {
-      // The collector must not replay an uncertain standalone send as part of the final reply.
-      if (retry && notice?.phase === 'intermediate' && !wasPostRejected(err)) throw new PartialReplyError('', err)
-      throw err
+    if (progress?.uncertain || !initial?.card || !isLarkCardFallbackError(err)) {
+      throw progress?.failure(err) ?? err
     }
     const detail = describeLarkApiError(err)
     const cardBytes = Buffer.byteLength(JSON.stringify(initial.card), 'utf8')
@@ -106,6 +114,7 @@ export async function sendReplyWithCardFallback(input: ReplyInput): Promise<Repl
   if (reason && !(reason === 'stopped' && acknowledged)) {
     return { text: '', noticeAcknowledged: false, cancelled: true }
   }
+  if (progress && !acknowledged) return { text: '', noticeAcknowledged: false }
   return {
     text: retry?.text ?? text, sent, cancelled: !!reason,
     noticeAcknowledged: (retry?.carriesNotice ?? !!notice) && acknowledged,
@@ -145,12 +154,15 @@ async function sendFallbackPosts(input: ReplyInput, chunks: readonly string[]): 
           return part.chunk ? render(part.chunk) : undefined
         }
       : undefined
-    const payload = refresh ? refresh() : render(source)
+    const progress = trackProgress(notice, chunks, i)
+    let payload: ReplyContent | undefined
     let sent: SendLarkReplyResult | undefined
     try {
+      payload = refresh ? refresh() : render(source)
       if (payload) {
         sent = await transport.sendReply({
           chatId, replyToMessageId: anchor, replyMode, ...payload,
+          ...(progress ? { onAttemptState: progress.onAttemptState } : {}),
           ...(notice ? { resolveRetryTarget: () => notice.interruption() ? undefined : anchor } : {}),
           ...(refresh ? { resolveRetryContent: refresh } : {}),
         })
@@ -161,10 +173,7 @@ async function sendFallbackPosts(input: ReplyInput, chunks: readonly string[]): 
         input.warn(`[workmate] interrupted fallback post failed: ${describeLarkApiError(err).message}`)
         return interrupted
       }
-      if (notice?.phase !== 'intermediate') throw err
-      const unsent = chunks.slice(i + 1)
-      if (wasPostRejected(err)) unsent.unshift(part.chunk)
-      throw new PartialReplyError(unsent.join('\n\n'), err)
+      throw progress?.failure(err) ?? err
     }
     text = part.text
     if (part.cancelled) return { text: '', noticeAcknowledged: false, cancelled: true }
@@ -180,5 +189,8 @@ async function sendFallbackPosts(input: ReplyInput, chunks: readonly string[]): 
     if (i === 0) firstSent = sent
   }
   // A stop can also arrive while the very last request is in flight.
-  return interruption() ?? { text, sent: allAcknowledged ? firstSent : undefined, noticeAcknowledged }
+  const interrupted = interruption()
+  if (interrupted) return interrupted
+  if (notice?.phase === 'intermediate' && !firstConfirmed) return { text: '', noticeAcknowledged: false }
+  return { text, sent: allAcknowledged ? firstSent : undefined, noticeAcknowledged }
 }

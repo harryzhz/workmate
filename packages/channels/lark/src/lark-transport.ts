@@ -38,6 +38,7 @@ import {
 import {
   createLarkSdkLogger,
   describeLarkApiError,
+  isLarkApiRejection,
   isLarkRateLimitError,
   type LarkSdkErrorRecord,
 } from './lark-logger.js'
@@ -193,6 +194,8 @@ function serializeReplyContent(payload: LarkReplyContent | undefined) {
 }
 
 export interface SendLarkReplyOptions extends LarkReplyContent {
+  /** Each SDK call starts a new attempt. Only an explicit rejection makes it safe to resend. */
+  readonly onAttemptState?: (state: 'attempted' | 'rejected') => void
   /** Cancels pending attempts, including the rate-limit wait. Does not revoke an in-flight request. */
   readonly signal?: AbortSignal
   /** Recheck the destination after a confirmed rate limit. No target cancels the retry. */
@@ -1272,39 +1275,25 @@ export class LarkBotTransport {
         ? serializeReplyContent(options.resolveRetryContent()) : initial
       if (!payload) return { retrySkipped: true }
       const { msgType, content } = payload
-      if (replyToMessageId && options.replyMode !== 'chat') {
-        const res = await this.client.im.message.reply({
-          path: { message_id: replyToMessageId },
-          data: {
-            msg_type: msgType,
-            content,
-            reply_in_thread: options.replyMode === 'new-topic',
-          },
-        })
+      let res
+      options.onAttemptState?.('attempted')
+      try {
+        res = replyToMessageId && options.replyMode !== 'chat'
+          ? await this.client.im.message.reply({
+              path: { message_id: replyToMessageId },
+              data: { msg_type: msgType, content, reply_in_thread: options.replyMode === 'new-topic' },
+            })
+          : await this.client.im.message.create({
+              params: { receive_id_type: 'chat_id' },
+              data: { receive_id: options.chatId, msg_type: msgType, content },
+            })
         assertLarkApiResponseOk(res, 'sendReply')
-        const data = (
-          res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
-        )?.data
-        this.recordSentMessageId(data?.message_id)
-        if (msgType === 'interactive') {
-          this.recordOutboundCardContent(data?.message_id, content, options.chatId)
+      } catch (err) {
+        if (options.onAttemptState && (res?.code || isLarkApiRejection(err))) {
+          options.onAttemptState('rejected')
         }
-        return {
-          messageId: data?.message_id,
-          rootId: data?.root_id,
-          threadId: data?.thread_id,
-        }
+        throw err
       }
-
-      const res = await this.client.im.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: {
-          receive_id: options.chatId,
-          msg_type: msgType,
-          content,
-        },
-      })
-      assertLarkApiResponseOk(res, 'sendReply')
       const data = (
         res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
       )?.data

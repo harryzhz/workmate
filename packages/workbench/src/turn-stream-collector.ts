@@ -22,7 +22,7 @@ export type TurnAbortKind =
   | 'blocked'
   | 'other'
 
-/** A split reply may have already delivered a prefix before a later post failed. */
+/** Only remainingText is safe to include in the final reply after a failed dispatch. */
 export class PartialReplyError extends Error {
   constructor(readonly remainingText: string, cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause })
