@@ -14,6 +14,7 @@ import {
   createLarkHttpHandler,
   createLarkNavigationRequestHandler,
 } from './http-api.js'
+import { LIVE_PAGE } from './routes/live-page.js'
 import { LarkBridgeStore } from './store.js'
 import { WORKMATE_CHAT_BOARD_PATH } from './topics/topic-board-viewer.js'
 import type { LarkBridgeConfig } from './types.js'
@@ -186,7 +187,9 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
         () => {
           const disposeApi = routeCtx.webServer.register(route)
           const disposeBoard = routeCtx.webServer.register(chatBoardRoute)
+          const disposeLive = routeCtx.webServer.register({ ...chatBoardRoute, path: LIVE_PAGE } as WebRoute)
           return () => {
+            disposeLive()
             disposeBoard()
             disposeApi()
           }

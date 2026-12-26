@@ -388,7 +388,7 @@ describe('Collab Task Sessions (Migration v27, Repo, Runtime Wiring, Aggregation
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(41)
+      expect(store.getStorageStats().schemaVersion).toBe(42)
 
       const cols = (
         store.db.prepare('PRAGMA table_info(peer_collab_events)').all() as Array<{ name: string }>

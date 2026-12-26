@@ -1,4 +1,18 @@
 export const LIVE_CSS = `
+.wm-program { display: grid; gap: 16px; padding-block: 12px; }
+.wm-program-view { overflow: auto; padding-block: 4px; }
+.wm-program-view :is(section, div):not(.wm-live-actions) { display: grid; gap: 14px; }
+.wm-program-view svg { display: block; color: var(--live-accent); max-width: 100%; height: auto; }
+.wm-program-view progress { display: block; width: 100%; accent-color: var(--live-accent); }
+.wm-program-view table { width: 100%; border-collapse: collapse; text-align: start; }
+.wm-program-view :is(th,td) { padding: 8px; border-bottom: 1px solid var(--live-rule); }
+.wm-program-view button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.wm-program form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+.wm-program form label { flex: 1 1 200px; color: var(--live-muted); }
+.wm-program form input { display: block; margin-top: 8px; }
+@container live (max-width: 420px) {
+  .wm-program-view [style] { grid-template-columns: minmax(0, 1fr) !important; }
+}
 .wm-live-copy { position: fixed; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }
 .wm-live {
   --live-accent: color-mix(in srgb, var(--dsw-alias-state-success-primary) 58%, var(--dsw-alias-label-primary));

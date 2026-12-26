@@ -741,7 +741,7 @@ export class InboundPayloadHydrator {
       recentContextAttachedByMessageId,
     )
 
-    const live = liveReminder(bot, sessionId, effectiveDecision.trigger)
+    const live = liveReminder(bot, sessionId, effectiveDecision.trigger, primary.decision.userText)
     if (live) reminders.push(live)
     reminders.push(
       composeLarkContextReminder({

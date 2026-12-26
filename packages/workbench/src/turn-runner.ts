@@ -31,6 +31,8 @@ const DEFAULT_REATTACH_IDLE_GRACE_MS = 1_500
 const DEFAULT_REATTACH_UNBOUND_TIMEOUT_MS = 5_000
 
 export interface RunTurnOptions {
+  readonly liveStream?: import('./live/stream.js').LiveStream
+  readonly onLive?: (proposal: import('./turn-stream-collector.js').LiveProposal) => void
   readonly onIntermediate?: (text: string) => void | Promise<void>
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
@@ -117,6 +119,7 @@ export function runTurnAndCollectReply(
       ...(expectedUserMessageId ? { expectedUserMessageId } : {}),
       ...(options.onIntermediate ? { onIntermediate: options.onIntermediate } : {}),
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
+      liveStream: options.liveStream,
       ...(options.onCotEvent ? { onCotEvent: options.onCotEvent } : {}),
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
@@ -132,11 +135,14 @@ export function runTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: ({ replyText }) => {
+      onComplete: ({ replyText, live }) => {
+        if (live) options.onLive?.(live)
+        else options.liveStream?.cancel()
         stopAdmission?.()
         resolve(replyText)
       },
       onError: (error) => {
+        options.liveStream?.cancel()
         stopAdmission?.()
         reject(error)
       },
@@ -266,6 +272,7 @@ export function reattachTurnAndCollectReply(
         : {}),
       ...(options.onIntermediate ? { onIntermediate: options.onIntermediate } : {}),
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
+      liveStream: options.liveStream,
       ...(options.onCotEvent ? { onCotEvent: options.onCotEvent } : {}),
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
@@ -282,15 +289,18 @@ export function reattachTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: (payload) =>
+      onComplete: (payload) => {
+        if (payload.live) options.onLive?.(payload.live)
+        else options.liveStream?.cancel()
         resolve({
           outcome: 'completed',
           replyText: payload.replyText,
           turn: payload.turn,
           silencedByTool: payload.silencedByTool,
           ...(payload.silenceReason ? { silenceReason: payload.silenceReason } : {}),
-        }),
-      onError: reject,
+        })
+      },
+      onError: error => { options.liveStream?.cancel(); reject(error) },
     })
 
     const settleNotFound = () => {

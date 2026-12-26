@@ -24,6 +24,17 @@ function parseCollabTaskWindow(raw: string | null): ObservabilityWindow | undefi
 
 export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
+    method: 'POST',
+    pattern: '/sessions/:sessionId/live/:seq',
+    policy: 'owner',
+    maxBodyBytes: 2048,
+    handler: async ({ manager, params, request }) => {
+      const seq = Number(params.seq)
+      if (!Number.isSafeInteger(seq) || seq < 0) return ok({ error: '无效回答' }, 400)
+      return ok(await manager.liveAnswers.owner(params.sessionId ?? '', seq, bodyRecord(request.body)))
+    },
+  },
+  {
     method: 'GET',
     pattern: '/sessions/:sessionId/live',
     policy: 'owner',

@@ -151,6 +151,8 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  live?: import('../turn-stream-collector.js').LiveProposal
+  liveStream?: import('../live/stream.js').LiveStream
   readonly id: string
   readonly traceId: string
   readonly botId: string
@@ -209,6 +211,7 @@ export interface ActiveTurnRecord {
 }
 
 export interface InboundPipelineHost {
+  readonly liveAnswers?: import('../live/service.js').LiveService
   readonly cancelQuestions?: (scope: { botId: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
   readonly dataDir?: string

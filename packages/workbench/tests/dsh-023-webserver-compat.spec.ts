@@ -321,11 +321,16 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
 
     try {
       // 1. Routes must explicitly declare auth: 'anonymous' for DSH 0.2.3-alpha.2+
-      expect(host.webServer.register).toHaveBeenCalledTimes(2)
+      expect(host.webServer.register).toHaveBeenCalledTimes(3)
       expect(host.routes[0]?.path).toBe('/api/workmate')
       expect(host.routes[0]?.auth).toBe('anonymous')
       expect(host.routes[1]?.path).toBe('/workmate/chat-board')
       expect(host.routes[1]?.auth).toBe('anonymous')
+      expect(host.routes[2]).toMatchObject({ path: '/workmate-live', kind: 'exact', auth: 'anonymous' })
+      const shell = await host.dispatchHttp({ url: '/workmate-live', headers: { host: '127.0.0.1:54321' } })
+      expect(shell.status).toBe(200)
+      expect(await host.dispatchHttp({ url: '/workmate-live', headers: { host: 'elsewhere.invalid' } }))
+        .toMatchObject({ status: 403 })
 
       const endpoint = JSON.parse(readFileSync(join(dir, 'cli-endpoint.json'), 'utf8')) as {
         apiBaseUrl: string

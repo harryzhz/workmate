@@ -28,6 +28,7 @@ import {
 import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
 import { resolveQuestionMember } from './ask-user-resume.js'
+import { LiveService } from './live/service.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
@@ -143,6 +144,7 @@ export class LarkBridgeManager {
   readonly dreaming: DreamingService
   readonly reminders: ProactiveReminderService
   readonly approvals: FeishuApprovalService
+  readonly liveAnswers: LiveService
   readonly questions: FeishuAskUserService
   readonly platform: LarkPlatformManager
   readonly cliAuth: CliAuthEndpoint
@@ -244,6 +246,11 @@ export class LarkBridgeManager {
     })
     const notifyActivityChange = () => this.drain.notifyWaitersIfQuiescent()
 
+    this.liveAnswers = new LiveService({
+      store, signal: this.shutdownController.signal,
+      transport: id => this.connections.getTransport(id),
+      origin: () => this.getAdvertisedWebOrigin(),
+    })
     this.connections = new BotConnectionPool({
       ctx,
       store,
@@ -256,6 +263,7 @@ export class LarkBridgeManager {
       onInboundMessage: (botId, transport, msg) =>
         this.inbound.handleInbound(botId, transport, msg),
       onMessageRecalled: (botId, transport, event) => {
+        this.liveAnswers.revoke(botId, event.messageId)
         this.questions.cancelMatching({ botId, messageId: event.messageId })
         this.inbound.handleMessageRecalled(botId, transport, event)
       },
@@ -263,6 +271,8 @@ export class LarkBridgeManager {
         this.backoffCoordinator.observeReaction(event)
       },
       onCardAction: async (action) => {
+        const live = await this.liveAnswers.onCard(action)
+        if (live) return live
         const approvalResult = await this.approvals.handleCardAction(action.actionValue, {
           ...(action.operatorOpenId ? { operatorOpenId: action.operatorOpenId } : {}),
           botId: action.botId,
@@ -520,6 +530,7 @@ export class LarkBridgeManager {
     })
 
     this.inbound = new InboundPipeline({
+      liveAnswers: this.liveAnswers,
       cancelQuestions: (scope) => this.questions.cancelMatching(scope),
       ctx,
       dataDir: config.dataDir,

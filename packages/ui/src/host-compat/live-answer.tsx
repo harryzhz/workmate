@@ -1,6 +1,8 @@
-import type { ComponentType } from 'react'
+import { useCallback, type ComponentType } from 'react'
+import { Program } from '../live/Program.js'
+import { bridgeApi } from '../api.js'
 import {
-  HISTORY_FENCE, LIVE_FENCE, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
+  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, readProgram, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess } from '../live/access.js'
 import { selectionIdentity } from '../live/selection.js'
@@ -65,7 +67,7 @@ interface Proposal {
   revision?: string
 }
 
-function fromBlocks(blocks: Block[] | undefined) {
+function blockText(blocks: Block[] | undefined) {
   if (!Array.isArray(blocks) || blocks.length > 128) return undefined
   let raw = ''
   for (const block of blocks) {
@@ -73,17 +75,29 @@ function fromBlocks(blocks: Block[] | undefined) {
     if (raw.length + block.text.length > MAX_LIVE_ANSWER) return undefined
     raw += (raw ? '\n' : '') + block.text
   }
+  return raw
+}
+
+function fromBlocks(blocks: Block[] | undefined) {
+  const raw = blockText(blocks)
+  if (!raw) return undefined
   const answer = readLiveAnswer(raw)
   return answer && { answer, raw }
 }
 
-export function completedProposal(turn: Turn, seq: number): Proposal | undefined {
+function completedNode(turn: Turn, seq: number) {
   if (turn?.status !== 'closed' || turn.end?.data?.reason?.kind !== 'completed') return undefined
   const closing = turn.data?.get?.('turn-tail')?.closing
   const node = closing?.finalNode
   if (closing?.status !== 'settled' || node?.kind !== 'assistant' || !node.messageId ||
       node.interrupted || node.turn !== turn.turn || node.seq !== seq ||
       closing.turn !== turn.turn || closing.step !== node.step) return undefined
+  return node
+}
+
+export function completedProposal(turn: Turn, seq: number): Proposal | undefined {
+  const node = completedNode(turn, seq)
+  if (!node) return undefined
   const parsed = fromBlocks(node.blocks)
   const attempt = turn.data?.get?.(STREAM)?.attempt ?? node.seq
   return parsed && { ...parsed, turn: node.turn, step: node.step, attempt, revision: node.messageId }
@@ -107,7 +121,19 @@ function renderProposal(face: Face, proposal: Proposal | undefined) {
   return <GrantedAnswer face={face} proposal={proposal} />
 }
 
+function LiveProgram({ face, seq }: { face: Face; seq: number }) {
+  const allowed = face.useAccess!('session/prompt')
+  const scope = useLiveAccess(face.access)
+  const request = useCallback((body: object, signal: AbortSignal) =>
+    bridgeApi.liveAnswer(face.sessionId, seq, body, signal), [face.sessionId, seq])
+  return allowed === true && scope ? <Program request={request} /> : null
+}
+
 function LiveTail(props: Face & { turn: Turn; seq: number }) {
+  const node = completedNode(props.turn, props.seq)
+  if (node && props.useAccess && props.access && readProgram(blockText(node.blocks) ?? '')) {
+    return <LiveProgram face={props} seq={node.seq} key={props.sessionId + ':' + node.seq} />
+  }
   return renderProposal(props, completedProposal(props.turn, props.seq))
 }
 
@@ -196,7 +222,7 @@ interface Host {
 
 export function installLiveAnswers(ctx: Host, readOnly: boolean) {
   const fence = 'conversation.chat.markdown.fence'
-  for (const key of [LIVE_FENCE, HISTORY_FENCE]) {
+  for (const key of [LIVE_FENCE, HISTORY_FENCE, PROGRAM_FENCE]) {
     ctx.slots.inject(fence, () => ctx.slots.register({ name: fence, key, id: 'workmate.' + key }, () => null))
   }
   ctx.inject?.(['uiConversation'], ({ uiConversation }) => {

@@ -1,3 +1,4 @@
+import { liveRequest } from '@workmate/live'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -525,7 +526,10 @@ export class TurnReplyDelivery {
     }
 
     const surviving = this.resolveSurvivingBatchForReply(input, latestItem)
-    if (surviving.cancelled) return surviving.settlement
+    if (surviving.cancelled) {
+      latestItem.activeTurn.liveStream?.cancel()
+      return surviving.settlement
+    }
 
     const intermediateSentCount = batchItems.reduce(
       (sum, item) => sum + item.activeTurn.intermediateSentCount,
@@ -551,6 +555,7 @@ export class TurnReplyDelivery {
     const normalizedQueueWaitMs = Math.min(latencyMs, Math.max(0, Math.round(queueWaitMs)))
     const normalizedExecMs = Math.min(latencyMs, Math.max(0, Math.round(execMs)))
     if (outcome.isSilentSkip) {
+      latestItem.activeTurn.liveStream?.cancel()
       this.recordBatchSilentSkip({
         input,
         latestItem,
@@ -1508,7 +1513,7 @@ export class TurnReplyDelivery {
       }
     },
   ): Promise<{ readonly routeKey: string; readonly sent?: SendLarkReplyResult }> {
-    const text =
+    let text =
       normalizeReplyText(replyText, { allowSilentSentinel: true }) ||
       fallbackText ||
       '（已完成，无文本输出）'
@@ -1543,8 +1548,29 @@ export class TurnReplyDelivery {
             decision.reasoningEffort,
           )
         : ''
+    const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
+    const direct = item && item.msg === msg && msg.botId === bot.id && msg.larkAppId === bot.larkAppId && ['mention', 'active-thread', 'p2p'].includes(decision.trigger)
+    const request = direct ? liveRequest(decision.userText) : 'auto'
+    const proposal = direct && item.activeTurn.live
+    const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text) : undefined
+    if (streamed?.messageId) this.hydrator.recordSentLarkMessage(sessionId, session, streamed.messageId)
+    let live
+    if (!streamed && direct && bot.experimental?.live && request !== 'empty' && msg.senderType === 'user') {
+      if (proposal) {
+        try {
+          live = await this.host.liveAnswers?.prepare(msg, sessionId, proposal.seq, proposal.program,
+            text, item.cancelController.signal)
+        } catch {
+          this.host.ctx.logger.warn('[workmate] Live program rejected, preserving text reply')
+        }
+      }
+      if (!live && (proposal || request === 'explicit')) text += '\n\n未生成可用交互，请补充条件后用 /live 重试。'
+      if (this.registry.isTurnRecalled(bot.id, item) || item.cancelController.signal.aborted) {
+        return { routeKey: decision.routeKey }
+      }
+    }
     const sessionUrl = this.host.sessionWebUrl(sessionId)
-    const card = decision.useCard
+    const card = live?.card ?? (decision.useCard
       ? buildReplyCard({
           markdown: text,
           bot: cardBot,
@@ -1552,8 +1578,8 @@ export class TurnReplyDelivery {
           modelLabel,
           sessionUrl,
         })
-      : undefined
-    const post = !decision.useCard
+      : undefined)
+    const post = !card
       ? buildReplyPost({
           markdown: text,
           bot: cardBot,
@@ -1562,7 +1588,7 @@ export class TurnReplyDelivery {
           sessionUrl,
         })
       : undefined
-    const sent = await this.sendReplyWithCardFallback({
+    const sent = streamed ?? await this.sendReplyWithCardFallback({
       botId: bot.id,
       transport,
       chatId: msg.chatId,
@@ -1583,6 +1609,7 @@ export class TurnReplyDelivery {
           : buildLarkPostPayload(chunk),
       sessionId,
       ...(session ? { session } : {}),
+      ...(live ? { onCardSent: live.confirm, text: text + '\n\n飞书未能展示交互卡，请用 /live 重试。' } : {}),
     })
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
     this.syncCollabTaskOnReplyDelivery({
@@ -1642,6 +1669,7 @@ export class TurnReplyDelivery {
     readonly text: string
     readonly card?: Record<string, unknown>
     readonly post?: Record<string, unknown>
+    readonly onCardSent?: (message: string) => void
     readonly buildFallbackPost: (chunk: string, isLast: boolean) => Record<string, unknown>
     readonly sessionId?: string
     readonly session?: Session
@@ -1678,6 +1706,7 @@ export class TurnReplyDelivery {
         replyMode,
         card,
       })
+      if (sent?.messageId) input.onCardSent?.(sent.messageId)
       this.hydrator.recordSentLarkMessage(sessionId, session, sent?.messageId)
       return sent
     } catch (err) {
