@@ -262,7 +262,6 @@ export class LarkBridgeManager {
       onInboundMessage: (botId, transport, msg) =>
         this.inbound.handleInbound(botId, transport, msg),
       onMessageRecalled: (botId, transport, event) => {
-        this.liveAnswers.revoke(botId, event.messageId)
         this.questions.cancelMatching({ botId, messageId: event.messageId })
         this.inbound.handleMessageRecalled(botId, transport, event)
       },

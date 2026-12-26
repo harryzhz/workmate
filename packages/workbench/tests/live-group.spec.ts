@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -70,7 +71,11 @@ describe('group Live overrides', () => {
       const prompt = liveReminder(bot, 'session', 'mention', '变化', msg, store)
       const { payload } = await api('GET', '/sessions/session/live')
       const scope = liveScope(store.getBot(bot.id), 'session', msg, store)
-      expect(payload).toEqual({ ok: true, scope })
+      const old = createHash('sha256').update(JSON.stringify([bot.id, 'session'])).digest('hex').slice(0, 16)
+      expect(payload).toEqual({ ok: true, scope, ...(active && { legacy: {
+        scope: old, botId: bot.id, appId: bot.larkAppId, chatId: msg.chatId,
+      } }) })
+      expect(scope).not.toBe(old)
       expect(Boolean(scope)).toBe(active)
       if (active) {
         expect(prompt).toContain('界面设计')
@@ -90,6 +95,10 @@ describe('group Live overrides', () => {
     group('on')
     group('on', 'other-room')
     const scope = (await api('GET', '/sessions/session/live')).payload
+    expect((await api('GET', '/sessions/session/live', undefined, 'lark-viewer')).status).toBe(403)
+    binding.larkAppId = 'unrelated'
+    expect((await api('GET', '/sessions/session/live')).payload).toEqual({ ok: true, scope: null })
+    binding.larkAppId = bot.larkAppId
     const src = 'function view(s){s.n??=1;return <section><p>值 {s.n}</p><button id="up" onClick={()=>s.n++}>增加</button></section>}'
     const answer = (await service.prepare(msg, 'session', 9, src, '按步调整'))!
     answer.delivered('reply')

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { livePost, type InboundLarkMessage } from '@workmate/channel-lark'
 import { controlsOf, validInput, type LiveNode, type LiveResponse } from '@workmate/live'
+import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { liveEnabled } from './policy.js'
 import { AnswerRepository, type Answer } from './repository.js'
@@ -21,6 +22,7 @@ const key = () => randomBytes(24).toString('base64url')
 const expired = { error: '交互已失效，请重新发起 /live。', unavailable: true }
 
 export class LiveService {
+  readonly recalls = new MessageRecalls()
   private readonly repo: AnswerRepository
   private readonly pages = new Map<string, PageState>()
   private readonly restored = new Map<string, Promise<LiveNode>>()
@@ -32,11 +34,13 @@ export class LiveService {
   }
 
   revoke(bot: string, message: string) {
-    for (const { id } of this.repo.revoke(bot, message)) {
+    const firstSeen = this.recalls.mark(bot, message)
+    for (const { id } of this.repo.revoke(bot, message.trim())) {
       this.limits.delete(String(id))
       this.restored.delete(String(id))
       for (const [cursor, page] of this.pages) if (page.answer === id) this.pages.delete(cursor)
     }
+    return firstSeen
   }
 
   private active(answer: Answer | undefined): answer is Answer {
@@ -63,15 +67,16 @@ export class LiveService {
       ...result, id: key(), bot: msg.botId, app: msg.larkAppId, chat: msg.chatId, group: msg.chatType === 'group',
       source: msg.messageId, session, seq, summary, message: '', program, expires: Date.now() + 7 * 86400000,
     }
-    const available = () => !signal?.aborted && this.active(answer)
+    const available = () => !signal?.aborted && !this.recalls.has(answer.bot, answer.source) && this.active(answer)
     if (!available()) return
     return {
       id: answer.id,
       post: livePost(this.host.origin(), answer.id, summary),
       available,
       delivered: (message: string) => {
-        if (!message.trim() || !available()) return false
-        this.repo.insert({ ...answer, message })
+        const reply = message.trim()
+        if (!reply || !available() || this.recalls.has(answer.bot, reply)) return false
+        this.repo.insert({ ...answer, message: reply })
         return true
       },
     }
@@ -103,7 +108,7 @@ export class LiveService {
     let pending = this.restored.get(a.id)
     if (!pending) {
       if (this.restored.size >= 64) this.restored.delete(this.restored.keys().next().value!)
-      pending = evaluateLive(a.program, a.state, undefined, this.host.signal).then(result => result.tree)
+      pending = evaluateLive(a.program, a.state, undefined, this.host.signal, 'restore').then(result => result.tree)
       this.restored.set(a.id, pending)
     }
     try {

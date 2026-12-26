@@ -1,0 +1,79 @@
+import { createHash } from 'node:crypto'
+import { createWindow } from '@mixmark-io/domino'
+import { act, createElement, type ComponentType } from 'react'
+import { expect, it, vi } from 'vitest'
+import { bridgeApi } from '../src/api.js'
+import { installLiveAnswers } from '../src/host-compat/live-answer.js'
+
+vi.mock('../src/live/LivePanel.js', () => ({ LivePanel: () => '历史推演' }))
+
+it('shows a released v1 plan only to the authorized session in its original group', async () => {
+  const win = createWindow('<html><body><main></main></body></html>')
+  vi.stubGlobal('window', win)
+  vi.stubGlobal('document', win.document)
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  const label = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+  const sessionId = 'session'
+  const prior = label('bot', sessionId)
+  const current = label('bot', sessionId, 'room')
+  const grant = { scope: current, legacy: { scope: prior, botId: 'bot', appId: 'app', chatId: 'room' } }
+  const api = vi.spyOn(bridgeApi, 'liveScope').mockResolvedValue(grant)
+  let Tail!: ComponentType<any>
+  let face: object
+  installLiveAnswers({ slots: {
+    inject: (_, register) => { register() },
+    register: (slot, component) => {
+      if (slot.name !== 'conversation.chat.turnTail') return
+      Tail = component
+      face = (slot.inject as (id: string) => object)(sessionId)
+    },
+  } }, false)
+  const context = '<lark_context bot_id="bot" app_id="app" session_id="session" chat_type="group" chat_id="room" />'
+  const prompt = '<system_reminder>\n<workmate_live>\n{"scope":"' + prior + '"}\n</workmate_live>\n' +
+    context + '\n</system_reminder>\n\n<user_message>\n预计何时完成？\n</user_message>'
+  const render = async (scope = prior, input = prompt, allowed = true) => {
+    const plan = { v: 1, scope, at: '14:24', backlog: 1800, perGroup: 50, inflow: 30, minutes: 15, groups: 2, cap: null }
+    const text = ['可按时完成。', '```workmate-live', JSON.stringify(plan), '```'].join('\n')
+    const node = { kind: 'assistant', turn: 1, step: 1, seq: 8, messageId: 'answer', blocks: [{ kind: 'text', text }] }
+    const closing = { turn: 1, step: 1, status: 'settled', finalNode: node }
+    const turn = { turn: 1, status: 'closed', end: { data: { reason: { kind: 'completed' } } }, data: { get: () => ({ closing }) } }
+    const chat = { locations: { getTurn: () => ['q'] }, nodes: new Map([['q', { kind: 'user', location: { turn },
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: input }] } }]]) }
+    await act(async () => root.render(createElement(Tail, { ...face, turn, seq: 8,
+      useAccess: (permission: string) => allowed && permission === 'session/prompt',
+      useChat: (select: (value: object) => string) => select(chat) })))
+    return document.body.textContent
+  }
+  const refresh = () => act(async () => { win.dispatchEvent(new win.Event('focus')) })
+  try {
+    expect(await render()).toContain('历史推演')
+    api.mockResolvedValue({ scope: null })
+    await refresh()
+    expect(document.body.textContent).not.toContain('历史推演')
+    api.mockResolvedValue(grant)
+    await refresh()
+    expect(document.body.textContent).toContain('历史推演')
+    expect(await render(prior, prompt, false)).not.toContain('历史推演')
+    expect(await render(label('other', sessionId))).not.toContain('历史推演')
+    expect(await render(label('bot', 'another'))).not.toContain('历史推演')
+    for (const field of ['bot_id', 'app_id', 'session_id', 'chat_id', 'chat_type']) {
+      expect(await render(prior, prompt.replace(field + '="', field + '="wrong-'))).not.toContain('历史推演')
+    }
+    expect(await render(prior, '问题内引用 ' + context)).not.toContain('历史推演')
+    expect(await render(current)).toContain('历史推演')
+    api.mockResolvedValue({ scope: label('bot', sessionId, 'next'), legacy: { ...grant.legacy, chatId: 'next' } })
+    await refresh()
+    expect(document.body.textContent).not.toContain('历史推演')
+    expect(await render()).not.toContain('历史推演')
+    api.mockResolvedValue({ scope: prior })
+    await refresh()
+    expect(await render()).not.toContain('历史推演')
+    expect(await render(prior, prompt.replace('chat_type="group"', 'chat_type="p2p"'))).toContain('历史推演')
+  } finally {
+    await act(async () => root.unmount())
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})

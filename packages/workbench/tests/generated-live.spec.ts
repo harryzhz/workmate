@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { livePost, type InboundLarkMessage } from '@workmate/channel-lark'
+import { livePost, type InboundLarkMessage, type LarkBotTransport } from '@workmate/channel-lark'
 import { controlsOf, describeLive, liveRequest, publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { evaluateLive } from '../src/live/sandbox.js'
+import { TurnStateRegistry } from '../src/inbound/turn-state-registry.js'
+import { deliverLive } from '../src/live/delivery.js'
 import { LiveService } from '../src/live/service.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 import { liveReminder, routeLive } from '../src/live.js'
@@ -229,4 +231,66 @@ describe('generated Live answers', () => {
     expect(describeLive(step.snapshot!.tree)).toContain('第 4 步')
     expect(load()).toEqual(old)
   })
+
+  it('restores saved terminal results without allowing inert or unsafe initial programs', async () => {
+    const source = `function view(s) {
+      if(s.total) return <section><h3>已完成</h3><metric label="结果" value={s.total}/></section>
+      return <button id="finish" onClick={()=>s.total=81}>完成</button>
+    }`
+    const { service, id } = await setup(source)
+    const final = await evaluateLive(source, {}, { id: 'finish' })
+    expect(controlsOf(final.tree)).toEqual([])
+    const stored = () => String(db.prepare('SELECT payload FROM live_answers WHERE id=?').get(id)!.payload)
+    const old = JSON.stringify({ ...JSON.parse(stored()), ...final, revision: 1 })
+    db.prepare('UPDATE live_answers SET payload=?, revision=1 WHERE id=?').run(old, id)
+    const restored = (await service.sidebar({ id, op: 'read' })).snapshot!
+    expect(restored.tree).toEqual(final.tree)
+    expect(describeLive(restored.tree)).toContain('结果 81')
+    expect((await service.owner('session', 5, { op: 'read' })).snapshot).toEqual(restored)
+    expect((await service.sidebar({ id, op: 'act', action: 'finish' })).error).toBeTruthy()
+    expect(stored()).toBe(old)
+    await expect(service.prepare(msg, 'session', 6, 'function view(){return <p>纯文本</p>}', '静态')).rejects.toThrow()
+    await expect(evaluateLive('function view(){return <script/>}', {}, undefined, undefined, 'restore')).rejects.toThrow()
+    service.revoke(bot.id, 'message')
+    expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+  })
+
+  it.each(['reply first', 'receipt first', 'source', 'other bot', 'normal'])(
+    'checks recalls before binding a Live post and recording its receipt (%s)', async order => {
+      const { service } = await setup()
+      const registry = new TurnStateRegistry({
+        liveAnswers: service, isDisposed: () => false, connections: { isActiveTransport: () => true },
+        store: { listPendingTurns: () => [] },
+      } as never)
+      const started = Promise.withResolvers<void>()
+      const receipt = Promise.withResolvers<{ messageId: string }>()
+      const send = vi.fn<LarkBotTransport['sendReply']>(() => { started.resolve(); return receipt.promise })
+      const transport = { sendReply: send }
+      const record = vi.fn()
+      const source = { ...msg, messageId: 'pending' }
+      const result = deliverLive({ service, msg: source, session: 'session', proposal: { seq: 6, program },
+        transport, signal: new AbortController().signal, cancelled: () => false, record, warn: vi.fn(),
+        empty: false, replyMode: 'reply', text: '测量' }).catch(error => error)
+      await started.promise
+      const post = send.mock.calls[0]![0].post as ReturnType<typeof livePost>
+      const link = post.zh_cn.content[1]![0]!
+      const id = new URL(new URL('href' in link ? link.href : '').searchParams.get('url')!).hash.slice(1)
+      const recall = (who: string, messageId: string) => registry.handleMessageRecalled(who,
+        transport as unknown as LarkBotTransport, { messageId, chatId: msg.chatId } as never,
+        { cancelMessage: () => false } as never)
+      if (order === 'reply first') recall(bot.id, 'late')
+      if (order === 'source') recall(bot.id, source.messageId)
+      if (order === 'other bot') recall('other', 'late')
+      receipt.resolve({ messageId: 'late' })
+      const ended = await result
+      const retired = order === 'reply first' || order === 'source'
+      if (retired) expect(ended).toMatchObject({ retired: true })
+      expect(record).toHaveBeenCalledTimes(retired ? 0 : 1)
+      expect(send).toHaveBeenCalledOnce()
+      if (order === 'receipt first') recall(bot.id, 'late')
+      const visible = !retired && order !== 'receipt first'
+      expect(registry.isMessageRecalled(bot.id, 'late')).toBe(order.includes('first'))
+      expect(!!(await service.sidebar({ id, op: 'read' })).snapshot).toBe(visible)
+      expect(!!(await service.owner('session', 6, { op: 'read' })).snapshot).toBe(visible)
+    })
 })

@@ -1,4 +1,4 @@
-import { liveScope } from '../live.js'
+import { liveAccess } from '../live.js'
 import type { ObservabilityWindow } from '../observability-types.js'
 import { readSessionPreview, type SessionPreviewPayload } from '../session-preview.js'
 import { isSyntheticDreamRecordId } from '../types.js'
@@ -51,7 +51,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
         botId: owner.botId, chatId: owner.chatId, larkAppId: binding?.larkAppId,
         chatType: binding?.chatType ?? (owner.trigger === 'p2p' ? 'p2p' : 'group'),
       }
-      return ok({ ok: true, scope: liveScope(manager.store.getBot(owner.botId), id, origin, manager.store) })
+      return ok({ ok: true, ...liveAccess(manager.store.getBot(owner.botId), id, origin, manager.store) })
     },
   },
   {

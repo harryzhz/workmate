@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { MessageRecalls } from '../message-recalls.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   isGroupEnabled,
@@ -75,8 +76,6 @@ export {
 }
 
 const ACTIVE_TURN_HEARTBEAT_PERSIST_INTERVAL_MS = 15_000
-const RECALLED_MESSAGE_TTL_MS = 10 * 60_000
-const MAX_RECALLED_MESSAGES = 2_000
 
 export function createTraceId(): string {
   return `tr_${randomBytes(4).toString('hex')}`
@@ -368,10 +367,12 @@ export async function closePendingTurnOrphanCot(
 export class TurnStateRegistry {
   readonly activeTurns = new Map<string, ActiveTurnRecord>()
   readonly executingTurnBySession = new Map<string, ExecutingTurnContext>()
-  private readonly recalledMessages = new Map<string, number>()
+  private readonly recalledMessages: MessageRecalls
   private readonly inflightCancels = new Set<InflightCancelEntry>()
 
-  constructor(private readonly host: InboundPipelineHost) {}
+  constructor(private readonly host: InboundPipelineHost) {
+    this.recalledMessages = host?.liveAnswers?.recalls ?? new MessageRecalls()
+  }
 
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
     const sid = sessionId.trim()
@@ -708,41 +709,12 @@ export class TurnStateRegistry {
       .map(({ startedAtMs: _ignore, ...rest }) => rest)
   }
 
-  private recallKey(botId: string, messageId: string): string {
-    return `${botId}:${messageId}`
-  }
-
   isMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
-    const key = this.recallKey(botId, messageId)
-    const ts = this.recalledMessages.get(key)
-    if (ts === undefined) return false
-    if (nowMs - ts > RECALLED_MESSAGE_TTL_MS) {
-      this.recalledMessages.delete(key)
-      return false
-    }
-    return true
+    return this.recalledMessages.has(botId, messageId, nowMs)
   }
 
   markMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
-    const key = this.recallKey(botId, messageId)
-    const existing = this.recalledMessages.get(key)
-    if (existing !== undefined && nowMs - existing <= RECALLED_MESSAGE_TTL_MS) {
-      return false
-    }
-    this.recalledMessages.set(key, nowMs)
-    if (this.recalledMessages.size > MAX_RECALLED_MESSAGES) {
-      for (const [k, ts] of this.recalledMessages) {
-        if (nowMs - ts > RECALLED_MESSAGE_TTL_MS) {
-          this.recalledMessages.delete(k)
-        }
-      }
-      while (this.recalledMessages.size > MAX_RECALLED_MESSAGES) {
-        const oldest = this.recalledMessages.keys().next().value
-        if (!oldest) break
-        this.recalledMessages.delete(oldest)
-      }
-    }
-    return true
+    return this.recalledMessages.mark(botId, messageId, nowMs)
   }
 
   trackInflightController(
@@ -1010,7 +982,7 @@ export class TurnStateRegistry {
     const messageId = event.messageId.trim()
     if (!messageId) return
 
-    const firstSeen = this.markMessageRecalled(botId, messageId)
+    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId) ?? this.markMessageRecalled(botId, messageId)
     this.host.triage?.context.removeMessage(messageId)
     if (!firstSeen) return
 

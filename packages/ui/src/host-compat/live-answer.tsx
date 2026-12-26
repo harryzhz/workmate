@@ -4,7 +4,7 @@ import { bridgeApi } from '../api.js'
 import {
   HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, readProgram, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
 } from '@workmate/live'
-import { liveAccessForSession, useLiveAccess } from '../live/access.js'
+import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
 import { selectionIdentity } from '../live/selection.js'
 import { LivePanel } from '../live/LivePanel.js'
 
@@ -35,7 +35,7 @@ interface ChatSnapshot {
   } | undefined }
 }
 
-export function questionForTurn(snapshot: ChatSnapshot, turn: number): string {
+export function questionForTurn(snapshot: ChatSnapshot, turn: number, includeContext = false): string {
   const ids = snapshot?.locations?.getTurn?.(turn)
   if (!ids || ids.length > 512) return ''
   for (const key of ids) {
@@ -45,10 +45,32 @@ export function questionForTurn(snapshot: ChatSnapshot, turn: number): string {
     if (!Array.isArray(content)) return ''
     const text = content.find(block => block.type === 'text')?.text
     if (!text || text.length > 65536) return ''
-    // Ignore injected instructions, prefetched quotes, attachments and other turns.
-    return liveQuestion(text, 0)?.data.display ?? (text.includes('<system_reminder>') ? '' : text)
+    return includeContext ? text : questionText(text)
   }
   return ''
+}
+
+function questionText(text: string) {
+  // Ignore injected instructions, prefetched quotes, attachments and other turns.
+  return liveQuestion(text, 0)?.data.display ?? (text.includes('<system_reminder>') ? '' : text)
+}
+
+function matchesPlan(access: LiveAccess | null, scope: string, sessionId: string, prompt: string) {
+  if (!access?.scope) return false
+  const old = access.legacy
+  if (scope === access.scope) {
+    // A v1 group label also equals the same session's private-chat label.
+    return !!old || !/^<lark_context [^>]* chat_type="group"/m.test(prompt.split('</system_reminder>', 1)[0]!)
+  }
+  if (!old || old.scope !== scope || !liveQuestion(prompt, 0)) return false
+  // Only the bridge header preceding the question counts. Quoted contexts,
+  // injected text in the question and a rebound session must not match.
+  const header = prompt.slice(0, prompt.indexOf('</system_reminder>'))
+  const tags = header.match(/^<lark_context [^>]*>/gm)
+  if (tags?.length !== 1) return false
+  const attrs = new Map([...tags[0]!.matchAll(/ ([a-z_]+)="([^"]*)"/g)].map(m => [m[1], m[2]]))
+  return attrs.get('chat_type') === 'group' && attrs.get('chat_id') === old.chatId &&
+    attrs.get('bot_id') === old.botId && attrs.get('app_id') === old.appId && attrs.get('session_id') === sessionId
 }
 
 interface Face {
@@ -104,12 +126,12 @@ export function completedProposal(turn: Turn, seq: number): Proposal | undefined
 }
 
 function GrantedAnswer({ face, proposal }: { face: Face; proposal: Proposal }) {
-  const question = face.useChat!(snapshot => questionForTurn(snapshot, proposal.turn))
+  const prompt = face.useChat!(snapshot => questionForTurn(snapshot, proposal.turn, true))
   const allowed = face.useAccess!('session/prompt')
-  const scope = useLiveAccess(face.access)
-  if (allowed !== true || scope !== proposal.answer.plan.scope) return null
+  const access = useLiveAccess(face.access)
+  if (allowed !== true || !matchesPlan(access, proposal.answer.plan.scope, face.sessionId, prompt)) return null
   const { revision } = proposal
-  const answer = readLiveAnswer(proposal.raw, question)
+  const answer = readLiveAnswer(proposal.raw, questionText(prompt))
   if (!answer) return null
   const key = selectionIdentity(face.sessionId, proposal)
   return <LivePanel key={key + (revision ?? '')} answer={answer} identity={key} revision={revision}
@@ -123,7 +145,7 @@ function renderProposal(face: Face, proposal: Proposal | undefined) {
 
 function LiveProgram({ face, seq }: { face: Face; seq: number }) {
   const allowed = face.useAccess!('session/prompt')
-  const scope = useLiveAccess(face.access)
+  const scope = useLiveAccess(face.access)?.scope
   const request = useCallback((body: object, signal: AbortSignal) =>
     bridgeApi.liveAnswer(face.sessionId, seq, body, signal), [face.sessionId, seq])
   return allowed === true && scope ? <Program key={scope} request={request} /> : null

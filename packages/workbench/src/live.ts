@@ -26,12 +26,26 @@ export function routeLive(bot: LarkBotConfig, msg: InboundLarkMessage, decision:
   }
 }
 
-// Public correlation label, never an access credential. Authorization stays with the Owner route.
+// Public correlation labels, never access credentials. Authorization stays with the Owner route.
+function scopeLabel(bot: string, session: string, group?: string) {
+  const identity = group ? [bot, session, group] : [bot, session]
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 16)
+}
+
 export function liveScope(bot: LarkBotConfig | undefined, sessionId: string, origin?: LiveOrigin,
   store?: LiveStore): string | null {
   if (!sessionId || !bot || !liveEnabled(bot, origin, store)) return null
-  const identity = origin?.chatType === 'group' ? [bot.id, sessionId, origin.chatId] : [bot.id, sessionId]
-  return createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 16)
+  return scopeLabel(bot.id, sessionId, origin?.chatType === 'group' ? origin.chatId : undefined)
+}
+
+// v1 group plans used the private-chat label. Only the authenticated conversation
+// may match it, and only against the original turn's bridge context.
+export function liveAccess(bot: LarkBotConfig | undefined, sessionId: string, origin: LiveOrigin, store: LiveStore) {
+  const scope = liveScope(bot, sessionId, origin, store)
+  if (!scope || !bot?.larkAppId || origin.chatType !== 'group') return { scope }
+  return { scope, legacy: {
+    scope: scopeLabel(bot.id, sessionId), botId: bot.id, appId: bot.larkAppId, chatId: origin.chatId,
+  } }
 }
 
 export function liveReminder(bot: LarkBotConfig, sessionId: string | undefined, trigger: string, text = '',
