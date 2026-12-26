@@ -90,15 +90,23 @@ export function Sidebar({ id, ticket }: { id: string; ticket?: string }) {
     const controller = switching.current = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
     try {
-      const result = await post({ op: 'preview', watch: watch.key, view, candidate }, signal)
+      const target = { watch: watch.key, view, candidate }
+      const result = await post({ op: 'preview', ...target }, signal)
       if (signal.aborted || document.hidden) return
       if (result.ended) return end()
       if (!result.snapshot) return offer(result.next)
+      // The first candidate read atomically opens a selected page. Keep the
+      // original Program and watch alive until that response is accepted.
+      const ready = await post({ op: 'read', ...target }, signal)
+      if (signal.aborted || document.hidden) return
+      if (ready.ended) return end()
+      if (!ready.snapshot || !ready.watch) return offer(ready.next)
+      setWatch({ key: ready.watch, expires: watch.expires })
       editing.current = false
       offer(undefined)
-      select({ view: candidate, initial: result.snapshot })
+      select({ view: candidate, initial: ready.snapshot })
     } catch {
-      // A failed preview leaves the active result and all drafts mounted.
+      // A failed switch leaves the active result and all drafts mounted.
       if (!controller.signal.aborted) offer(candidate)
     } finally {
       if (switching.current === controller) switching.current = undefined

@@ -113,7 +113,9 @@ export class LiveService {
     if ('watch' in body || 'view' in body) {
       const selected = this.follow.resolve(body)
       if (!selected) return { ...expired, ended: true }
-      if (body.op === 'preview') return selected.preview(body.candidate)
+      if (body.op === 'preview' || (body.op === 'read' && 'candidate' in body)) {
+        return selected.candidateView(body.candidate, body.op)
+      }
       if (body.op === 'share') return { share: selected.answer.id }
       const result = await this.request(selected.answer, body, selected.valid)
       if (!selected.valid()) return { ...expired, ended: true }

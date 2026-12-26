@@ -164,7 +164,8 @@ function useProgram(request: Request, initial?: LiveSnapshot) {
       const rect = container.current?.getBoundingClientRect()
       if (!document.hidden && rect && rect.bottom >= 0 && rect.top < window.innerHeight) send.current({ op: 'read' })
     }
-    refresh()
+    // An accepted sidebar switch already supplied its first authorized read.
+    if (!initial) refresh()
     const timer = setInterval(refresh, 4000)
     document.addEventListener('visibilitychange', refresh)
     window.addEventListener('focus', refresh)
@@ -176,7 +177,7 @@ function useProgram(request: Request, initial?: LiveSnapshot) {
       document.removeEventListener('visibilitychange', refresh)
       window.removeEventListener('focus', refresh)
     }
-  }, [request])
+  }, [request, initial])
   return { view, notice, busy, container, send }
 }
 

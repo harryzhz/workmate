@@ -237,6 +237,94 @@ it('retains the current cursor when a pending suggestion is replaced or recalled
   expect((await service.sidebar({ op: 'read', watch: other.watch })).snapshot).toBeDefined()
 }, 12000)
 
+it('rechecks an in-flight preview without consuming the current view or cursor on a lost reply', async () => {
+  const { service, publish, open } = fixture()
+  const { watch } = await open(await publish(1))
+  await publish(2)
+  const view = (await service.sidebar({ op: 'read', watch })).next
+  await service.sidebar({ op: 'read', watch, view })
+  const { cursor } = await service.sidebar({ op: 'act', action: 'go', watch, view })
+  const read = () => service.sidebar({ op: 'read', watch, view, cursor })
+  const preview = (candidate?: string) => service.sidebar({ op: 'preview', watch, view, candidate })
+  const select = (candidate?: string) => service.sidebar({ op: 'read', watch, view, candidate })
+
+  await publish(3)
+  const third = (await read()).next
+  expect((await select(third)).watch).toBeUndefined()
+  expect((await preview(third)).snapshot).toBeDefined()
+  service.revoke('partner', 'source-3')
+  expect(await select(third)).toEqual({})
+  expect((await read()).cursor).toBe(cursor)
+
+  await publish(4)
+  const fourth = (await read()).next
+  await preview(fourth)
+  await publish(5)
+  const fifth = (await read()).next
+  expect(fifth).toBeTruthy()
+  expect(await select(fourth)).toEqual({ next: fifth })
+  await preview(fifth)
+  const selected = await select(fifth)
+  expect(selected.watch).toBeTruthy()
+  expect(selected.watch).not.toBe(watch)
+  // No new view mounted yet. A lost confirmation can be retried after another edit.
+  const edit = await service.sidebar({ op: 'act', action: 'go', watch, view, cursor })
+  expect(JSON.stringify(edit.snapshot)).toContain('第4题')
+  expect((await select(fifth)).watch).toBe(selected.watch)
+  expect((await service.sidebar({ op: 'read', watch, view, cursor: edit.cursor })).cursor).toBe(edit.cursor)
+  await service.sidebar({ op: 'leave', watch })
+  expect((await read()).ended).toBe(true)
+  const active = () => service.sidebar({ op: 'read', watch: selected.watch, view: fifth })
+  expect((await active()).snapshot).toEqual(selected.snapshot)
+  await publish(6)
+  expect((await active()).next).toBeTruthy()
+  service.revoke('partner', 'source-5')
+  expect((await active()).ended).toBe(true)
+  expect(JSON.stringify(selected.snapshot)).toContain('第5题')
+  expect(selected.next).toBeUndefined()
+})
+
+it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s before first read',
+  async reason => {
+    const { service, publish, open } = fixture()
+    const { watch } = await open(await publish(1))
+    const { cursor } = await service.sidebar({ op: 'act', watch, action: 'go' })
+    const read = () => service.sidebar({ op: 'read', watch, cursor })
+    await publish(2)
+    const candidate = (await read()).next
+    await service.sidebar({ op: 'preview', watch, candidate })
+    if (reason === 'withdrawn') service.revoke('partner', 'source-2')
+    else await publish(3)
+    const stale = await service.sidebar({ op: 'read', watch, candidate })
+    expect(stale.snapshot).toBeUndefined()
+    expect(stale.watch).toBeUndefined()
+    expect(stale.ended).toBeUndefined()
+    expect(stale.next).toBe((await read()).next)
+    expect((await read()).cursor).toBe(cursor)
+    await publish(4)
+    expect((await read()).next).toBeTruthy()
+  })
+
+it.each(['anchor', 'current', 'permission', 'key', 'leave'])(
+  'ends a pending switch when its %s is revoked', async reason => {
+    const { service, publish, open, config } = fixture()
+    const { watch } = await open(await publish(1))
+    await publish(2)
+    const view = (await service.sidebar({ op: 'read', watch })).next
+    await service.sidebar({ op: 'read', watch, view })
+    await publish(3)
+    const candidate = (await service.sidebar({ op: 'read', watch, view })).next
+    const target = { watch, view, candidate }
+    expect((await service.sidebar({ ...target, op: 'preview' })).snapshot).toBeDefined()
+    if (reason === 'anchor') service.revoke('partner', rootId)
+    if (reason === 'current') service.revoke('partner', 'source-2')
+    if (reason === 'permission') config.guest = false
+    if (reason === 'key') config.secret = randomBytes(32).toString('hex')
+    if (reason === 'leave') await service.sidebar({ op: 'leave', watch })
+    expect(await service.sidebar({ ...target, op: 'read' })).toMatchObject({ ended: true, unavailable: true })
+    expect((await service.sidebar({ op: 'read', watch, view })).snapshot).toBeUndefined()
+  })
+
 it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
   'gives each Live post its own bounded SDK deadline including the replacement tail (%s)', async mode => {
     const { publish, service } = fixture()

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { InboundLarkMessage, SendLarkReplyOptions, SendLarkReplyResult } from '@workmate/channel-lark'
-import type { LiveResponse } from '@workmate/live'
+import type { LiveResponse, LiveSnapshot } from '@workmate/live'
 import { isLoopbackOrigin } from '../session-handoff.js'
 import { parseViewerTicketV2ExpiryMs, signScopedViewerTicketV2, verifyScopedViewerTicketV2 } from '../session-viewer.js'
 import { resolveCanonicalTopicAnchor } from '../topics/topic-service.js'
@@ -8,6 +8,7 @@ import type { Answer, AnswerRepository } from './repository.js'
 
 const DOMAIN = 'workmate-live-follow:v1:'
 const TTL = 30 * 60_000
+const MAX_PAGES = 256
 const nonce = () => randomBytes(24).toString('base64url')
 const ended = { unavailable: true, error: '本次跟随已结束。' }
 
@@ -37,6 +38,7 @@ interface Page {
   highest: number
   current?: Choice
   preview?: Choice
+  successor?: string
   next?: Choice
 }
 
@@ -119,11 +121,17 @@ export class LiveFollow {
     }
   }
 
+  private hasCapacity() {
+    if (this.pages.size < MAX_PAGES) return true
+    const now = Date.now()
+    for (const [key, page] of this.pages) if (page.anchor.expires <= now) this.pages.delete(key)
+    return this.pages.size < MAX_PAGES
+  }
+
   open(id: unknown, ticket: unknown): LiveResponse {
     const anchor = typeof id === 'string' && this.entries.get(id)
     if (!anchor || typeof ticket !== 'string' || !this.valid(anchor, undefined, ticket)) return ended
-    for (const [key, page] of this.pages) if (page.anchor.expires <= Date.now()) this.pages.delete(key)
-    if (this.pages.size >= 256) return ended
+    if (!this.hasCapacity()) return ended
     const watch = nonce()
     this.pages.set(watch, { anchor, highest: this.host.repo.highestSeq(anchor.session) })
     return { watch, expires: anchor.expires }
@@ -131,6 +139,21 @@ export class LiveFollow {
 
   close(key: unknown) {
     if (typeof key === 'string') this.pages.delete(key)
+  }
+
+  // The first read opens a separate, already selected view. Keep the source
+  // usable until the browser actually swaps views and releases it. A lost reply
+  // can be retried without creating a chain of abandoned selections.
+  private openChoice(page: Page, choice: Choice, snapshot: LiveSnapshot): LiveResponse {
+    if (page.successor) {
+      if (this.pages.get(page.successor)?.current === choice) return { snapshot, watch: page.successor }
+      this.pages.delete(page.successor)
+    }
+    if (!this.hasCapacity()) return { next: choice.key }
+    const watch = nonce()
+    this.pages.set(watch, { anchor: page.anchor, highest: page.highest, current: choice })
+    page.successor = watch
+    return { snapshot, watch }
   }
 
   resolve(body: Record<string, unknown>) {
@@ -146,7 +169,7 @@ export class LiveFollow {
       const next = this.entries.get(page.next.id)
       if (!next || !this.valid(next)) page.next = undefined
     }
-    if (body.op === 'read' && body.view) {
+    if (body.op === 'read' && body.view && !('candidate' in body)) {
       const offered = body.view === page.preview?.key ? page.preview : page.next
       if (offered && body.view === offered.key) {
         page.current = offered
@@ -159,16 +182,20 @@ export class LiveFollow {
     const entry = this.entries.get(target.id)
     const answer = this.host.repo.read(target.id)
     if (!entry || !answer || !this.valid(entry, answer)) return
-    // A stale suggestion must not consume the active page or its local cursor.
-    const preview = (candidate: unknown): LiveResponse => {
+    const candidateView = (candidate: unknown, op: 'preview' | 'read'): LiveResponse => {
       const choice = page.next
       if (!choice || choice.key !== candidate) return { next: choice?.key }
+      if (op === 'read' && choice !== page.preview) return { next: choice.key }
       const next = this.host.repo.read(choice.id)
       if (!next || !this.host.admitted(next)) return {}
-      page.preview = choice
-      return { snapshot: { tree: next.tree, summary: '' } }
+      const snapshot = { tree: next.tree, summary: '' }
+      if (op === 'preview') {
+        page.preview = choice
+        return { snapshot }
+      }
+      return this.openChoice(page, choice, snapshot)
     }
-    return { answer, next: page.next?.key, preview, valid: () => this.pages.get(key) === page &&
+    return { answer, next: page.next?.key, candidateView, valid: () => this.pages.get(key) === page &&
       this.valid(page.anchor) && this.valid(entry) && (body.view === undefined || body.view === page.current?.key) }
   }
 }
