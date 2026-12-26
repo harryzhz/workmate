@@ -21,6 +21,11 @@ export type Control = { id: string; label: string; disabled: boolean } & (
 export interface LiveAction { id: string; value?: number }
 export interface LiveSnapshot { tree: LiveNode; summary: string }
 export interface LiveResponse {
+  watch?: string
+  expires?: number
+  next?: string
+  share?: string
+  ended?: boolean
   snapshot?: LiveSnapshot
   cursor?: string
   unavailable?: boolean

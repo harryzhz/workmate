@@ -396,7 +396,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       expect(fx.sentReplies).toHaveLength(2)
       for (const reply of fx.sentReplies) {
         expect(reply.card).toBeUndefined()
-        expect(JSON.stringify(reply.post)).toContain('打开交互')
+        expect(JSON.stringify(reply.post)).toContain('打开 Live 交互')
         expect(JSON.stringify(reply)).not.toContain('function view')
       }
       await send({ ...thread, messageId: 'live-empty', text: '/live' })
@@ -411,12 +411,12 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       await send({ ...thread, messageId: 'live-group-on', text: '/live 旋转' })
       expect(h.triageCalls).toHaveLength(2)
       expect(h.submittedWorkerPrompts.at(-1)).toContain('界面设计')
-      expect(JSON.stringify(fx.sentReplies.at(-1)?.post)).toContain('打开交互')
+      expect(JSON.stringify(fx.sentReplies.at(-1)?.post)).toContain('打开 Live 交互')
       h.store.upsertBot(bot)
       h.store.upsertGroup({ ...room, liveEnabled: 'off' })
       await send({ ...thread, messageId: 'live-group-off', text: '/live 普通提问' })
       expect(h.triageCalls).toHaveLength(3)
-      expect(JSON.stringify(fx.sentReplies.at(-1))).not.toContain('打开交互')
+      expect(JSON.stringify(fx.sentReplies.at(-1))).not.toContain('打开 Live 交互')
       const count = fx.sentReplies.length
       const workers = h.submittedWorkerPrompts.length
       h.store.upsertGroup({ ...room, enabled: false, liveEnabled: 'on' })

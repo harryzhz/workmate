@@ -94,8 +94,8 @@ type Operation = { op: 'read' } | { op: 'reset' } | { op: 'act'; action: string;
 
 // Run actions in order. During a drag only the latest unsent value matters.
 // A reset or a new answer detaches the entire queue, including late responses.
-function useProgram(request: Request) {
-  const [view, update] = useState<LiveSnapshot>()
+function useProgram(request: Request, initial?: LiveSnapshot) {
+  const [view, update] = useState<LiveSnapshot | undefined>(initial)
   const [notice, notify] = useState('')
   const [busy, wait] = useState(false)
   const container = useRef<HTMLElement>(null)
@@ -180,13 +180,16 @@ function useProgram(request: Request) {
   return { view, notice, busy, container, send }
 }
 
-export function Program({ request, sidebar }: { request: Request; sidebar?: boolean }) {
-  const { view, notice, busy, container, send } = useProgram(request)
+export function Program({ request, sidebar, toolbar, initial }: {
+  request: Request; sidebar?: boolean; toolbar?: ReactNode; initial?: LiveSnapshot
+}) {
+  const { view, notice, busy, container, send } = useProgram(request, initial)
   const act: Act = (action, value) => send.current({ op: 'act', action, value })
   return <section className="wm-live wm-program" ref={container} aria-label="WorkMate Live">
     <div className="wm-live-row wm-program-header"><strong>WorkMate Live</strong>
       {view && <button type="button" onClick={() => send.current({ op: 'reset' })}>重置页面</button>}
     </div>
+    {toolbar}
     {view && <div className="wm-program-view" aria-busy={busy}>
       {render(view.tree, act, busy, 'root')}
     </div>}

@@ -380,7 +380,7 @@ export function formatMarkdownForLarkCard(markdown: string): string {
 export function buildLarkPostPayload(
   markdown: string,
   options: LarkPostPayloadOptions = {},
-): Record<string, unknown> {
+) {
   const title = trimInvisibleText(options.title ?? '')
   const normalized = trimInvisibleText(normalizeLineEndings(markdown))
   const emotionParagraphs = buildEmotionAwarePostParagraphs(normalized)

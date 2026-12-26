@@ -6,6 +6,8 @@ export const LIVE_FENCE = 'workmate-live'
 export const HISTORY_FENCE = 'workmate-history'
 export const LIMIT = { backlog: 1_000_000_000, rate: 10_000_000, groups: 10_000, minutes: 1440 }
 export const MAX_LIVE_ANSWER = 32_768
+// A program may accompany a multi-post explanation. Its own sandbox limit stays at 16 KiB.
+export const MAX_PROGRAM_ANSWER = 131_072
 const MAX_BLOCK = 8192
 const MAX_POINTS = 48
 
@@ -126,7 +128,7 @@ function splitAnswer(raw: string) {
 }
 
 export function readProgram(raw: string): string | undefined {
-  if (raw.length > MAX_LIVE_ANSWER || !raw.includes(PROGRAM_FENCE)) return undefined
+  if (raw.length > MAX_PROGRAM_ANSWER || !raw.includes(PROGRAM_FENCE)) return undefined
   const { program, programs, plans, histories } = splitAnswer(raw)
   if (programs === 1 && !plans && !histories && program && program.length <= 16384) return program
   return undefined
@@ -162,8 +164,7 @@ export function publicReply(raw: string): string {
   const summary = trimReplyEdges(text)
   if (!summary && programs) return 'WorkMate Live · 交互演示'
   if (!summary) return '推演数据不完整，请补充积压、流入和处理速率后重试。'
-  // Even a rejected card must fit one ordinary post, including the existing footer.
-  return summary.length <= 2000 ? summary : summary.slice(0, 1999).replace(/[\uD800-\uDBFF]$/, '') + '…'
+  return summary
 }
 
 export function readLiveAnswer(raw: string, question = ''): LiveAnswer | undefined {

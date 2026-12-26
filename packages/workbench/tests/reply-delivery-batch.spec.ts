@@ -257,7 +257,7 @@ describe('single Live post delivery', () => {
       item.activeTurn.live = { seq: 9, program: 'private-program' }
       const delivered = vi.fn(() => true)
       const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
-        { post: { link: '打开交互' }, delivered, available: () => true })
+        { parts: [{ markdown: '公开说明', post: { link: '打开 Live 交互' } }], delivered, available: () => true })
       Object.assign(h.host, {
         liveAnswers: { prepare },
         pendingQuestionForTurn: () => mode === 'question'
@@ -289,8 +289,8 @@ describe('single Live post delivery', () => {
       }
       expect(payload.card).toBeUndefined()
       if (mode === 'explicit' || mode === 'auto') {
-        expect(payload.post).toEqual({ link: '打开交互' })
-        expect(delivered).toHaveBeenCalledExactlyOnceWith('delivered')
+        expect(payload.post).toEqual({ link: '打开 Live 交互' })
+        expect(delivered).toHaveBeenCalledExactlyOnceWith('delivered', [{ messageId: 'delivered' }])
       } else {
         expect(delivered).not.toHaveBeenCalled()
         if (mode === 'stopped' || mode === 'unknown') {
@@ -300,7 +300,7 @@ describe('single Live post delivery', () => {
           return
         }
         expect(JSON.stringify(payload.post)).toContain(mode === 'empty' ? '想探索什么' : '公开说明')
-        expect(JSON.stringify(payload.post)).not.toContain('打开交互')
+        expect(JSON.stringify(payload.post)).not.toContain('打开 Live 交互')
       }
       expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
     })

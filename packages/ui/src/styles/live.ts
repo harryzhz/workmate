@@ -82,6 +82,12 @@ export const LIVE_CSS = `
 .wm-program .wm-program-header button:not(.fb-seg-tab) {
   color: var(--live-muted); font-size: 12px; min-height: 30px; padding: 3px 12px;
 }
+.wm-follow { display: grid; gap: 4px; font-size: 13px; }
+.wm-follow .wm-live-row { flex-wrap: wrap; }
+.wm-follow button:not(.fb-seg-tab) { font-size: 12px; min-height: 30px; padding: 4px 11px; }
+.wm-follow details p { margin: 0 0 9px; }
+.wm-follow input[readonly] { width: 100%; margin-block: 7px; }
+.wm-follow-next { margin-top: 6px; border-top: 1px solid var(--live-rule); padding-top: 10px; }
 .wm-program:has(.wm-program-view[aria-busy=true]) .wm-program-header strong::before { opacity: .55; }
 .wm-program-view { overflow: auto; padding: 4px; margin: -4px; }
 .wm-program-view :is(section,div):not(.wm-live-actions) { display: grid; gap: 16px; align-content: start; }
@@ -141,7 +147,7 @@ export const LIVE_CSS = `
 .wm-program button:not(.fb-seg-tab) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; min-height: 36px;
   font-weight: 540; padding: 6px 14px; }
 .wm-program button.wm-primary:not(.fb-seg-tab) { background: var(--live-ink); border-color: var(--live-ink); color: var(--live-paper); }
-.wm-program button.wm-primary:not(:disabled):hover { background: color-mix(in srgb, var(--live-ink) 85%, var(--live-paper)); }
+.wm-program button.wm-primary:not(:disabled):hover { color: var(--live-paper); background: color-mix(in srgb, var(--live-ink) 85%, var(--live-paper)); }
 .wm-program button[aria-pressed=true]:not(.fb-seg-tab) { background: color-mix(in srgb, var(--live-action) 11%, var(--live-paper));
   border-color: color-mix(in srgb, var(--live-action) 52%, transparent); color: var(--live-action); }
 .wm-program-view button:not(:disabled):active { transform: scale(.975); }

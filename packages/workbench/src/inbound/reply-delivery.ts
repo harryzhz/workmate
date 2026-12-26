@@ -1696,11 +1696,11 @@ export class TurnReplyDelivery {
     const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
     const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision, this.host.store)
     const live = item && item.msg === msg && request && (item.activeTurn.live || request !== 'auto')
-    const sessionUrl = this.host.sessionWebUrl(sessionId)
+    const sessionUrl = live ? undefined : this.host.sessionWebUrl(sessionId)
     const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
     const transmission = live ? await deliverLive({
       service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
-      transport, replyMode: decision.replyMode, text, empty: request === 'empty',
+      transport, sessionMode: decision.sessionMode, replyMode: decision.replyMode, text, empty: request === 'empty',
       signal: AbortSignal.any([item.cancelController.signal, this.host.shutdownSignal]),
       cancelled: () => this.registry.isTurnRecalled(bot.id, item),
       record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
