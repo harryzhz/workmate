@@ -22,6 +22,14 @@ export type TurnAbortKind =
   | 'blocked'
   | 'other'
 
+/** A split reply may have already delivered a prefix before a later post failed. */
+export class PartialReplyError extends Error {
+  constructor(readonly remainingText: string, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    this.name = 'PartialReplyError'
+  }
+}
+
 export class TurnAbortedError extends Error {
   readonly kind: TurnAbortKind
 
@@ -340,7 +348,7 @@ export class TurnFinalReplyTracker {
   private readonly openToolCallIds = new Set<string>()
   private readonly scheduleCallIds = new Set<string>()
   private awaitingScheduleWait = false
-  private readonly failedStandaloneTexts: string[] = []
+  private readonly retryTexts: string[] = []
   private readonly onIntermediate?: (text: string) => void | Promise<void>
   private readonly onStandaloneReply?: (text: string) => void | Promise<void>
   private readonly onMidTurnStandalone?: (text: string) => void
@@ -419,13 +427,13 @@ export class TurnFinalReplyTracker {
         await cb(trimmed)
       })
       .catch((err) => {
-        // Isolate mid-turn delivery errors so the turn itself continues cleanly,
-        // while preserving failed standalone replies for terminal fallback delivery.
+        // Preserve failed standalone replies, but never replay an already sent prefix.
         if (kind === 'standalone') {
           this.sentCount = Math.max(0, this.sentCount - 1)
           this.sentStandaloneCount = Math.max(0, this.sentStandaloneCount - 1)
-          this.failedStandaloneTexts.push(trimmed)
         }
+        if (err instanceof PartialReplyError) this.retryTexts.push(err.remainingText)
+        else if (kind === 'standalone') this.retryTexts.push(trimmed)
         this.onDispatchError?.(kind, err)
       })
   }
@@ -562,13 +570,13 @@ export class TurnFinalReplyTracker {
   }
 
   result(): string {
-    if (this.failedStandaloneTexts.length === 0) {
+    if (this.retryTexts.length === 0) {
       return this.pendingFinalText
     }
     if (this.pendingFinalText && !isSilentReplySentinel(this.pendingFinalText)) {
-      return [...this.failedStandaloneTexts, this.pendingFinalText].join('\n\n')
+      return [...this.retryTexts, this.pendingFinalText].join('\n\n')
     }
-    return this.failedStandaloneTexts.join('\n\n')
+    return this.retryTexts.join('\n\n')
   }
 }
 

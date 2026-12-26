@@ -324,11 +324,166 @@ function questionStream(h: Awaited<ReturnType<typeof startQuestionTurn>>, isSile
     const block = { type: 'text', text }
     const content = kind === 'intermediate' ? [block, { type: 'tool-call', callId: 'step' }] : [block]
     tracker.onEvent({ type: 'assistant/message', data: { message: { content } } } as SessionEvent)
-    if (kind === 'standalone') tracker.onEvent({ type: 'tool/call', data: { callId: 'step' } } as SessionEvent)
+    if (kind === 'standalone') {
+      tracker.onEvent({ type: 'tool/call', data: { callId: 'step' } } as SessionEvent)
+      tracker.onEvent({ type: 'tool/result', data: { message: { toolCallId: 'step' } } } as SessionEvent)
+    }
     return tracker.flush()
   }
   return { emit, settle: () => h.settle(tracker.result()) }
 }
+
+const CARD_REJECTED = () => Object.assign(new Error('invalid card'), { code: 230099 })
+const PROGRESS_PARTS = ['甲', '乙', '丙'].map(value => value.repeat(3999))
+const LONG_PROGRESS = PROGRESS_PARTS.join('\n\n')
+
+describe('question notices on rich-text fallback', () => {
+  describe.each(['intermediate', 'standalone'] as const)('%s receipts', phase => {
+    it.each(['first', 'middle', 'notice', 'all', 'none'] as const)(
+      'uses only the notice receipt when missing %s acknowledgements', async missing => {
+        const h = await startQuestionTurn('failed', 'mention', 1)
+        Object.assign(h.latestItem.decision, { useCard: true })
+        const send = vi.mocked(h.transport.sendReply)
+        let index = 0
+        send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementation(async () => {
+          const part = ['first', 'middle', 'last', 'notice'][index++]
+          if (missing === 'all' || missing === part) return {}
+          return { messageId: `om_part_${index}`, rootId: 'om_fallback_root' }
+        })
+        const stream = questionStream(h)
+        await stream.emit(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`, phase)
+        const posts = send.mock.calls.slice(1).map(([payload]) => payload)
+        expect(posts.map(p => p.text)).toEqual([...PROGRESS_PARTS, FAILED_NOTICE])
+        expect(JSON.stringify(posts.at(-1)?.post)).toContain(FAILED_NOTICE)
+        const root = missing === 'all' || missing === 'first' ? h.latestItem.msg.messageId : 'om_fallback_root'
+        expect(posts.slice(1).every(p => p.replyToMessageId === root)).toBe(true)
+        await stream.emit(CONCLUSION, 'final')
+        await stream.settle()
+        expect(send).toHaveBeenCalledTimes(6)
+        const final = JSON.stringify(send.mock.calls[5]![0].card)
+        expect(final).toContain(CONCLUSION)
+        expect(final.includes(FAILED_NOTICE)).toBe(missing === 'notice' || missing === 'all')
+      },
+    )
+  })
+
+  describe.each(['intermediate', 'standalone', 'final'] as const)('%s delivery', phase => {
+    it.each([
+      ['card', 'arrived'], ['card', 'failed'], ['post', 'arrived'], ['post', 'failed'],
+    ] as const)('updates only the unsent notice during the %s request (%s)', async (when, status) => {
+      const h = await startQuestionTurn('unconfirmed', 'mention', 2)
+      Object.assign(h.latestItem.decision, { useCard: true })
+      Object.assign(h.bot, { dshSessionLinkInCard: true })
+      const progress = when === 'card' ? [PROGRESS, `> ${UNCONFIRMED_NOTICE}`].join('\n') : LONG_PROGRESS
+      const send = vi.mocked(h.transport.sendReply)
+      let changed = false
+      send.mockImplementation(async payload => {
+        if (!changed && (when === 'card' ? payload.card : payload.post)) {
+          changed = true
+          if (status === 'failed') h.receipt.reject(new Error('offline'))
+          else h.receipt.resolve({ messageId: 'om_delayed' })
+          await vi.advanceTimersByTimeAsync(0)
+        }
+        if (payload.card) throw CARD_REJECTED()
+        return { messageId: 'om_progress', rootId: 'om_first_root' }
+      })
+      const stream = questionStream(h)
+      await stream.emit(`${progress}\n\n${UNCONFIRMED_NOTICE}`, phase)
+      await stream.settle()
+      const posts = send.mock.calls.slice(1).map(([payload]) => payload)
+      const expected = status === 'failed' ? `${progress}\n\n${FAILED_NOTICE}` : progress
+      expect(posts.map(p => p.text).join('\n\n')).toBe(expected)
+      expect(posts.every(p => p.post && p.text?.trim())).toBe(true)
+      const wire = JSON.stringify(posts.map(p => p.post))
+      expect(wire.split(UNCONFIRMED_NOTICE)).toHaveLength(when === 'card' ? 2 : 1)
+      expect(wire.split(FAILED_NOTICE)).toHaveLength(status === 'failed' ? 2 : 1)
+      if (phase === 'final') {
+        expect(wire.split('/sessions/sess_1')).toHaveLength(2)
+        expect(h.mocks.recordWorkerReply).toHaveBeenCalledWith(expect.any(String), expected, expect.any(Number), expect.anything())
+        expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+          kind: 'reply', summary: expect.stringContaining(`已回复 ${expected.length} 字`),
+        }))
+      }
+    })
+  })
+
+  it.each([
+    ['mixed', 'standalone'], ['separate', 'standalone'],
+    ['mixed', 'intermediate'], ['separate', 'intermediate'],
+  ] as const)('only retries the unsent suffix when the %s %s notice post throws', async (mode, phase) => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(CARD_REJECTED())
+      .mockResolvedValueOnce({ messageId: 'om_progress', rootId: 'om_first_root' })
+      .mockRejectedValueOnce(new Error('notice post unavailable'))
+    const stream = questionStream(h)
+    const tail = mode === 'mixed' ? [PROGRESS, FAILED_NOTICE] : [FAILED_NOTICE]
+    await stream.emit([PROGRESS_PARTS[0], ...tail].join('\n\n'), phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(4)
+    const final = JSON.stringify(send.mock.calls[3]![0].card)
+    expect(final).not.toContain('甲甲甲')
+    expect(final).toContain(CONCLUSION)
+    expect(final).toContain(FAILED_NOTICE)
+    if (mode === 'mixed') expect(final).toContain(PROGRESS)
+  })
+
+  it('keeps a quoted notice when a delayed receipt arrives before a mixed final chunk', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 2)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      return { messageId: 'om_progress', rootId: 'om_first_root' }
+    })
+    const tail = [PROGRESS, '~~~', UNCONFIRMED_NOTICE, '~~~', CONCLUSION].join('\n')
+    await h.settle([PROGRESS_PARTS[0], tail, UNCONFIRMED_NOTICE].join('\n\n'))
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(send.mock.calls[2]![0]).toMatchObject({ text: tail, replyToMessageId: 'om_first_root' })
+    expect(JSON.stringify(send.mock.calls[2]![0].post).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+  })
+
+  it.each(['intermediate', 'final'] as const)('skips a stale notice-only %s without a phantom delivery', async phase => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockImplementationOnce(async () => {
+      h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      throw CARD_REJECTED()
+    })
+    const stream = questionStream(h)
+    await stream.emit(UNCONFIRMED_NOTICE, phase)
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(h.latestItem.activeTurn.intermediateSentCount).toBe(0)
+    expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining('提问卡片已送达，等待回答'),
+    }))
+  })
+
+  it.each(['recall', 'stop', 'next-execution'])('does not replay the notice after %s during card rejection', async mode => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockImplementationOnce(async () => {
+      if (mode === 'recall') h.latestItem.activeTurn.cancelledByRecall = true
+      else if (mode === 'stop') h.latestItem.activeTurn.cancelledByUser = true
+      else onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, {
+        ...h.envelope.executingTurnCtx, executionId: 'next',
+      }))
+      throw CARD_REJECTED()
+    })
+    await h.settle('')
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    expect(h.mocks.recordEvent).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
+  })
+})
 
 describe('question guidance across process messages and final settlement', () => {
   it.each(['single', 'batch', 'steer', 'error'] as const)('uses the receipt at bubble closure (%s)', async mode => {
@@ -361,11 +516,11 @@ describe('question guidance across process messages and final settlement', () =>
     expect(sent).toEqual(mode === 'stopped' ? [] : [mode === 'failed' ? `${PROGRESS}\n\n${FAILED_NOTICE}` : PROGRESS])
   })
 
-  it.each([true, false])('requires receipts for all fallback chunks before suppressing the final notice (%s)', async ack => {
+  it.each([true, false])('requires a receipt on the last notice chunk before suppressing the final notice (%s)', async ack => {
     const h = await startQuestionTurn('failed', 'mention', 1)
     Object.assign(h.latestItem.decision, { useCard: true })
     const send = vi.mocked(h.transport.sendReply)
-    send.mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
+    send.mockRejectedValueOnce(CARD_REJECTED())
       .mockResolvedValueOnce({ messageId: 'om_first' })
       .mockResolvedValueOnce(ack ? { messageId: 'om_last' } : {})
     const stream = questionStream(h)
