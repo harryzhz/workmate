@@ -21,15 +21,19 @@ import {
 
 const tempDirs: string[] = []
 
-function makeTempHome(): {
+function makeTempHome(parentType?: 'commonjs' | 'module'): {
   readonly homeDir: string
   readonly dataDir: string
   readonly pluginsDir: string
   readonly endpointFile: string
 } {
-  const homeDir = mkdtempSync(join(tmpdir(), 'wm-id-plugin-'))
-  chmodSync(homeDir, 0o700)
-  tempDirs.push(homeDir)
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'wm-id-plugin-'))
+  tempDirs.push(fixtureDir)
+  if (parentType) writeFileSync(join(fixtureDir, 'package.json'), JSON.stringify({ type: parentType }))
+  const homeDir = join(fixtureDir, 'home')
+  mkdirSync(homeDir, { mode: 0o700 })
+  // Keep extensionless plugins in CommonJS without exposing package.json to plugin discovery.
+  writeFileSync(join(homeDir, 'package.json'), JSON.stringify({ type: 'commonjs' }))
   const dataDir = join(homeDir, 'workmate')
   const pluginsDir = join(homeDir, 'identity-plugins')
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
@@ -370,8 +374,8 @@ if (action === 'manifest') {
     }
   })
 
-  it('supports mixed migration (declarative token-exchange backed by a plugin upstream)', async () => {
-    const { dataDir, pluginsDir, endpointFile } = makeTempHome()
+  it.each(['commonjs', 'module'] as const)('runs plugin-backed token exchange under a %s package', async (parentType) => {
+    const { dataDir, pluginsDir, endpointFile } = makeTempHome(parentType)
     writeNodePlugin(
       pluginsDir,
       'up-plugin',
