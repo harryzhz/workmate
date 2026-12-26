@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { classifyLarkCardPatchError, isGroupEnabled, liveCard,
   type CardActionEvent, type CardActionResult, type InboundLarkMessage,
   type LarkBotTransport } from '@workmate/channel-lark'
-import { controlsOf, validInput, type LiveAction, type LiveResponse, type LiveSnapshot } from '@workmate/live'
+import { controlsOf, LiveReviewError, validInput, type LiveAction, type LiveResponse,
+  type LiveReview, type LiveSnapshot } from '@workmate/live'
 import type { LarkBridgeStore } from '../store.js'
 import { AnswerRepository, type Answer } from './repository.js'
 import { LiveTrials } from './trials.js'
@@ -104,23 +105,40 @@ export class LiveService {
       event.chatId === a.chat && event.messageId === a.message && event.operatorOpenId === a.author
   }
 
-  private project(a: Answer, review?: ReturnType<LiveTrials['review']>) {
+  private project(a: Answer, review?: LiveReview) {
     return liveCard(this.host.origin(), a.id, a.separateSummary ? { ...a, summary: expandHint } : a, review)
   }
 
+  private reviewCard(a: Answer, review: LiveReview) {
+    try {
+      return { card: this.project(a, review) }
+    } catch (err) {
+      if (!(err instanceof LiveReviewError)) throw err
+      this.trials.withdraw(a, review.ticket, err.message)
+      return { error: err.message }
+    }
+  }
+
   private reply(a: Answer, event: CardActionEvent, toast: string, toastType: CardActionResult['toastType'],
-    review?: ReturnType<LiveTrials['review']>): CardActionResult {
+    review?: LiveReview): CardActionResult {
     // The SDK may collect this after another click, the final paragraph or a recall.
     // Resolve once at dispatch, never echo the event's old card over a pending write.
     const current = () => {
       const latest = this.repo.read(a.id)
       if (!this.authorized(latest, event) || latest.locked) return
       if (review && latest.revision === a.revision && this.trials.reviewed(latest, review.ticket)) {
-        return this.project(latest, review)
+        const rendered = this.reviewCard(latest, review)
+        if (rendered.card) return rendered.card
+        toast = rendered.error
+        toastType = 'warning'
       }
       return this.project(latest)
     }
-    return { toast, toastType, get card() { return current() } }
+    return {
+      get card() { return current() },
+      get toast() { return toast },
+      get toastType() { return toastType },
+    }
   }
 
   async onCard(event: CardActionEvent): Promise<CardActionResult | undefined> {
@@ -135,24 +153,20 @@ export class LiveService {
     if (revision < a.revision || action === '$pair') {
       return this.reply(a, event, '已刷新原卡，未重复操作。', 'warning')
     }
-    if (action === '$review') {
-      const review = this.trials.review(a)
-      if (review) {
-        try {
-          this.project(a, review)
-        } catch {
-          this.trials.take(a, review.ticket)
-          return this.reply(a, event, '无法完整展示试算结果，请直接在原卡操作。', 'warning')
-        }
-      }
-      return this.reply(a, event, review ? '请核对试算，确认后才会同步。' : '暂无待确认的试算。', 'info', review)
-    }
-    const decision = typeof action === 'string' && /^\$(apply|reject):([\w-]{32})$/.exec(action)
+    const decision = typeof action === 'string' ? /^\$(apply|reject):([\w-]{32})$/.exec(action) : null
     let result: LiveResponse
-    if (decision) {
-      const trial = this.trials.take(a, decision[2]!)
+    if (action === '$review' || decision) {
+      const review = this.trials.review(a, decision?.[2])
+      if (!review) return this.reply(a, event, '暂无待确认的试算。', decision ? 'warning' : 'info')
+      if (decision?.[1] === 'reject') {
+        this.trials.take(a, review.ticket)
+        return this.reply(a, event, '已放弃试算。', 'info')
+      }
+      const { error } = this.reviewCard(a, review)
+      if (error) return this.reply(a, event, error, 'warning')
+      if (!decision) return this.reply(a, event, '请核对试算，确认后才会同步。', 'info', review)
+      const trial = this.trials.take(a, review.ticket)
       if (!trial) return this.reply(a, event, '试算已失效，请重新查看。', 'warning')
-      if (decision[1] === 'reject') return this.reply(a, event, '已放弃试算。', 'info')
       result = await this.publish(a.id, a.revision, { ...trial, revision: a.revision + 1 })
     } else {
       const computed = await this.compute(a, a, action, value)

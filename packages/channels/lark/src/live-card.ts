@@ -1,4 +1,5 @@
-import { describeLive, type Control, type LiveNode, type LiveSnapshot } from '@workmate/live'
+import { LiveReviewError, type Control, type LiveNode, type LiveReview, type LiveSnapshot } from '@workmate/live'
+import { describeLiveReview } from './live-review.js'
 import { formatMarkdownForLarkCard } from './markdown.js'
 
 const plain = (content: string) => ({ tag: 'plain_text', content })
@@ -32,8 +33,7 @@ function row(elements: Element[]): Element {
   })) }
 }
 
-export function liveCard(origin: string, id: string, snapshot: LiveSnapshot,
-  review?: { ticket: string; steps: readonly string[]; tree: LiveNode; submission: number }) {
+export function liveCard(origin: string, id: string, snapshot: LiveSnapshot, review?: LiveReview) {
   const url = new URL('/workmate-live', origin)
   url.hash = id
   const pc = new URL('https://applink.feishu.cn/client/web_url/open')
@@ -83,8 +83,8 @@ export function liveCard(origin: string, id: string, snapshot: LiveSnapshot,
   }
   elements.push({ tag: 'hr' }, ...project(snapshot.tree))
   if (review) {
-    const result = describeLive(review.tree).trim()
-    if (!result) throw Error('Live trial has no reviewable result')
+    const result = describeLiveReview(snapshot.tree, review.tree)
+    if (!result) throw new LiveReviewError('无法完整展示试算变化，请直接在原卡操作。')
     elements.push({ tag: 'hr' },
       text('试算 ' + review.submission + ' · 尚未同步\n任何链接访问者都能提交试算，请核对操作和结果。'),
       text('操作 · ' + review.steps.join(' → ')), text('试算结果\n' + result),
@@ -95,7 +95,9 @@ export function liveCard(origin: string, id: string, snapshot: LiveSnapshot,
     behaviors: [{ type: 'open_url', default_url: url.href, pc_url: pc.href,
       ios_url: url.href, android_url: url.href }],
   }, callback('查看试算', '$review')]))
-  if (review && (bytes(card) > maxBytes || elements.length > maxElements)) throw Error('Live review too large')
+  if (review && (bytes(card) > maxBytes || elements.length > maxElements)) {
+    throw new LiveReviewError('核对内容超出原卡容量，请直接在原卡操作。')
+  }
   fitCard(card, required)
   return card
 }

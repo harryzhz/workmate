@@ -11,6 +11,7 @@ interface Trial extends Result {
   expires: number
   submission?: number
   ticket?: string
+  reviewError?: string
 }
 
 const key = () => randomBytes(24).toString('base64url')
@@ -51,7 +52,7 @@ export class LiveTrials {
   }
 
   view(t: Trial): LiveResponse {
-    return { preview: { id: t.id, tree: t.tree, submission: t.submission, steps: t.steps } }
+    return { error: t.reviewError, preview: { id: t.id, tree: t.tree, submission: t.submission, steps: t.steps } }
   }
 
   save(a: Answer, base: Trial | undefined, step: string, result: Result): LiveResponse {
@@ -70,7 +71,7 @@ export class LiveTrials {
   }
 
   submit(t: Trial) {
-    if (!t.submission) {
+    if (!t.submission && !t.reviewError) {
       t.expires = Date.now() + 3 * 60000
       t.submission = ++this.sequence
     }
@@ -81,9 +82,9 @@ export class LiveTrials {
     this.entries.delete(t.id)
   }
 
-  review(a: Answer) {
+  review(a: Answer, ticket?: string) {
     const pending = this.current(a).filter(t => t.submission)
-    const t = pending.find(t => t.ticket) ?? pending[0]
+    const t = ticket ? pending.find(t => t.ticket === ticket) : pending.find(t => t.ticket) ?? pending[0]
     if (!t?.submission) return
     t.ticket ??= key()
     return { ticket: t.ticket, steps: t.steps, tree: t.tree, submission: t.submission }
@@ -91,6 +92,15 @@ export class LiveTrials {
 
   reviewed(a: Answer, ticket: string) {
     return this.current(a).find(t => t.ticket === ticket)
+  }
+
+  withdraw(a: Answer, ticket: string, error: string) {
+    const t = this.reviewed(a, ticket)
+    if (!t) return
+    // The trial remains private and editable, but the old confirmation is unusable.
+    delete t.ticket
+    delete t.submission
+    t.reviewError = error
   }
 
   take(a: Answer, ticket: string) {

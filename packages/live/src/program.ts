@@ -20,6 +20,8 @@ export type Control = { id: string; label: string; disabled: boolean } & (
 )
 export interface LiveAction { id: string; value?: number }
 export interface LiveSnapshot { revision: number; tree: LiveNode; summary: string; locked?: boolean }
+export interface LiveReview { ticket: string; steps: readonly string[]; tree: LiveNode; submission: number }
+export class LiveReviewError extends Error {}
 export interface LiveResponse {
   snapshot?: LiveSnapshot
   preview?: { id: string; tree: LiveNode; submission?: number; steps: string[] }

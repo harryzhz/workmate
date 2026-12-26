@@ -24,7 +24,7 @@ const bot = { id: 'bot', larkAppId: 'app', enabled: true, experimental: { live: 
 let db: BridgeDatabase
 afterEach(() => { vi.restoreAllMocks(); db?.close() })
 
-async function setup() {
+async function setup(source = program) {
   db = new BridgeDatabase(':memory:')
   const patchMessageCard = vi.fn(async (_message: string, _card: unknown) => {})
   const getBot = vi.fn(() => bot)
@@ -34,7 +34,7 @@ async function setup() {
   const host = { store: store as never, signal: new AbortController().signal,
     origin: () => 'https://example.org', transport: () => ({ patchMessageCard }) }
   const service = new LiveService(host)
-  const ready = (await service.prepare(msg, 'session', 5, program, '调整步长试试。'))!
+  const ready = (await service.prepare(msg, 'session', 5, source, '调整步长试试。'))!
   const serialized = JSON.stringify(ready.card)
   const id = /"id":"([\w-]{32})"/.exec(serialized)![1]!
   const event: CardActionEvent = { botId: 'bot', larkAppId: 'app', chatId: 'chat',
@@ -42,6 +42,16 @@ async function setup() {
     actionValue: { kind: 'live_answer', id, action: 'next', revision: 0 } }
   ready.confirm('message')
   return { service, event, serialized, id, getBot, host, patchMessageCard }
+}
+
+async function submitTrial(service: LiveService, id: string, event: CardActionEvent) {
+  const click = (action: string) => service.onCard({ ...event, actionValue: { ...event.actionValue, action } })
+  const trial = await service.sidebar({ id, op: 'preview', revision: 0, action: 'next' })
+  const draft = trial.preview!.id
+  const submitted = await service.sidebar({ id, op: 'submit', draft, revision: 0 })
+  expect(submitted.preview?.submission).toBeDefined()
+  const review = (await click('$review'))!
+  return { review, click, draft }
 }
 
 describe('generated Live answers', () => {
@@ -248,6 +258,83 @@ describe('generated Live answers', () => {
       expect(patchMessageCard).toHaveBeenCalledTimes(reason === 'newer' ? 1 : 0)
     },
   )
+
+  it.each(['', '<h3>覆盖范围</h3>', '<h3>覆盖 {s.size}</h3>'])(
+    'shows geometry and paint changes before confirming a drawing with heading %s', async heading => {
+      const { service, event, patchMessageCard, id } = await setup(`function view(s) {
+        s.size ??= 12
+        return <section>${heading}<svg viewBox="0 0 100 100">
+          <g><rect width={s.size} height={20}/><circle r={s.size/2} opacity={s.size/100}/></g>
+        </svg><button id="next" onClick={()=>s.size=84}>调整</button></section>
+      }`)
+      const { review, click } = await submitTrial(service, id, event)
+      const card = JSON.stringify(review.card)
+      for (const change of ['宽度 12 → 84', '半径 6 → 42', '透明度 0.12 → 0.84']) expect(card).toContain(change)
+      expect(patchMessageCard).not.toHaveBeenCalled()
+      const action = card.match(/\$apply:[\w-]{32}/)![0]
+      expect((await click(action))?.toastType).toBe('success')
+      expect(patchMessageCard).toHaveBeenCalledOnce()
+      expect(JSON.stringify((await service.sidebar({ id, op: 'read' })).snapshot)).toContain('"width":84')
+    },
+  )
+
+  it('withholds blind approval for path changes and keeps the private trial usable', async () => {
+    const { service, event, patchMessageCard, id } = await setup(`function view(s) {
+      s.n ??= 0
+      return <section><p>方案 {s.n}</p><svg><path d={s.n ? 'M0 0 L20 30' : 'M0 0 L20 10'}/></svg>
+        <button id="next" onClick={()=>s.n++}>调整</button></section>
+    }`)
+    const { review, draft, click } = await submitTrial(service, id, event)
+    expect(review.toastType).toBe('warning')
+    expect(review.toast).toContain('直接在原卡操作')
+    expect(JSON.stringify(review.card)).not.toContain('确认同步')
+    expect(JSON.stringify(review.card)).toContain('方案 0')
+    const base = { id, draft, revision: 0 }
+    const status = await service.sidebar({ ...base, op: 'read' })
+    expect(status.preview?.id).toBe(draft)
+    expect(status.preview?.submission).toBeUndefined()
+    expect(status.error).toContain('无法完整展示')
+    expect((await service.sidebar({ ...base, op: 'submit' })).preview?.submission).toBeUndefined()
+    expect((await click('$review'))?.toast).toContain('暂无')
+    const second = await service.sidebar({ ...base, op: 'preview', action: 'next' })
+    expect(JSON.stringify(second.preview?.tree)).toContain('"2"')
+    expect(second.snapshot?.revision).toBe(0)
+    expect(patchMessageCard).not.toHaveBeenCalled()
+  })
+
+  it.each(['dispatch', 'apply'])('withdraws an oversized review on %s after same-version final text', async phase => {
+    const { service, event, patchMessageCard, id } = await setup(`function view(s) {
+      s.n ??= 0
+      return <section><p>选项 {s.n}</p><button id="next" onClick={()=>s.n++}>切换</button>
+        {Array.from({length:39},()=> <p>{'段'.repeat(90)}</p>)}</section>
+    }`)
+    const { review, click, draft } = await submitTrial(service, id, event)
+    const action = JSON.stringify(review.card).match(/\$apply:[\w-]{32}/)![0]
+    expect(await service.complete(id, 6, '终'.repeat(2000))).toBe('updated')
+    const result = phase === 'dispatch' ? review : await click(action)
+    expect(result?.card).toEqual(patchMessageCard.mock.calls[0]![1])
+    expect(result?.toastType).toBe('warning')
+    expect(result?.toast).toContain('超出原卡容量')
+    expect(JSON.stringify(review.card)).not.toContain('确认同步')
+    expect((await click(action))?.toastType).toBe('warning')
+    expect(patchMessageCard).toHaveBeenCalledOnce()
+    const status = await service.sidebar({ id, op: 'read', draft })
+    expect(status.snapshot).toMatchObject({ revision: 0, summary: '终'.repeat(2000), locked: false })
+    expect(status.preview?.submission).toBeUndefined()
+    expect(status.error).toContain('超出原卡容量')
+  })
+
+  it.each(['recall', 'unknown'])('suppresses a late review entirely on %s', async reason => {
+    const { service, event, patchMessageCard, id } = await setup()
+    const { review } = await submitTrial(service, id, event)
+    if (reason === 'recall') service.revoke('bot', 'message')
+    else {
+      patchMessageCard.mockRejectedValueOnce(Error('lost acknowledgement'))
+      expect(await service.complete(id, 6, '终答')).toBe('unconfirmed')
+      expect((await service.sidebar({ id, op: 'read' })).snapshot?.locked).toBe(true)
+    }
+    expect(review.card).toBeUndefined()
+  })
 
   it.each(['before', 'after'])('keeps the selection when a paragraph arrives %s a click', async order => {
     const { service, host, patchMessageCard } = await setup()
