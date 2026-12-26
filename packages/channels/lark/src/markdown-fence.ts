@@ -59,7 +59,7 @@ function stripQuotePrefix(
   return { depth, rest: line.slice(cursor) }
 }
 
-function matchOpeningFence(line: string): OpenFenceInfo | undefined {
+export function matchOpeningFence(line: string): OpenFenceInfo | undefined {
   let cursor = 0
   let quoteDepth = 0
   while (true) {
@@ -88,7 +88,7 @@ function matchOpeningFence(line: string): OpenFenceInfo | undefined {
   }
 }
 
-function matchClosingFence(line: string, opening: OpenFenceInfo): boolean {
+export function matchClosingFence(line: string, opening: OpenFenceInfo): boolean {
   const { depth, rest } = stripQuotePrefix(line, opening.quoteDepth)
   if (depth !== opening.quoteDepth) return false
   const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(rest)

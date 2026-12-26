@@ -4,6 +4,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { isQuestionReceipt, watchQuestionAdmission, withdrawQueuedAnswer } from './question-admission.js'
 import { loadSessionEventsForRecovery } from './turn-recovery.js'
 import {
+  ASK_USER_DELIVERY_NOTICE,
   SILENT_REPLY_SENTINEL,
   buildAskUserPresentation,
   buildAskUserStatusCard,
@@ -54,10 +55,10 @@ export { DEFAULT_ASK_USER_TIMEOUT_MS } from '@workmate/channel-lark'
 const MAX_RECENT_QUESTIONS = 50
 const ASK_SUBMIT_BUTTON_NAME_RE = /^ask_submit_([a-zA-Z0-9_]+)$/
 
-function questionDelivery(record: WaitingQuestion): PendingQuestionDelivery {
-  if (record.cardDeliveryError) return { delivered: false, notice: '提问卡片发送失败，请在 WorkMate 控制台回复。' }
-  if (!record.cardMessageId?.trim()) return { delivered: false, notice: '提问卡片未确认送达，请在 WorkMate 控制台回复。' }
-  return { delivered: true }
+function questionDeliveryNotice(record: WaitingQuestion): string | undefined {
+  if (record.cardDeliveryError) return ASK_USER_DELIVERY_NOTICE.failed
+  if (!record.cardMessageId?.trim()) return ASK_USER_DELIVERY_NOTICE.unconfirmed
+  return undefined
 }
 
 const EXPIRED_SESSION = '原会话已失效，请在新对话中让数字伙伴重新提问。'
@@ -89,6 +90,7 @@ interface PendingQuestionRecord extends WaitingQuestion {
   agent?: WeakRef<object>
   cardMessageId?: string
   cardDeliveryError?: string
+  unconfirmedAtTimeout?: boolean
   settled: boolean
   submission?: QuestionSubmission
   previous?: QuestionSubmission
@@ -472,10 +474,11 @@ export class FeishuAskUserService {
         rejectError: createCodedQuestionError('保存待答提问失败', 'ASK_ABORTED') })
       return
     }
-    const delivery = questionDelivery(record)
-    const message = (delivery.delivered
-      ? `提问卡片已送达，原卡仍可作答。不再另发等待提醒或复述选项。仅当本轮只有这条输入、无中途补充且无新信息时，只输出 ${SILENT_REPLY_SENTINEL}。`
-      : delivery.notice) + '停止依赖答案的操作并结束本轮，不猜答案、不重问、不轮询。收到回复后按实际回答续办，跳过不代表授权。'
+    const notice = questionDeliveryNotice(record)
+    record.unconfirmedAtTimeout = notice === ASK_USER_DELIVERY_NOTICE.unconfirmed
+    const message = (notice ??
+      `提问卡片已送达，原卡仍可作答。不再另发等待提醒或复述选项。仅当本轮只有这条输入、无中途补充且无新信息时，只输出 ${SILENT_REPLY_SENTINEL}。`
+    ) + '停止依赖答案的操作并结束本轮，不猜答案、不重问、不轮询。收到回复后按实际回答续办，跳过不代表授权。'
     this.releaseWait(record, { questionId: id, status: 'pending', answers: [], message },
       createCodedQuestionError(message, record.waitCallId ? 'ASK_TIMED_OUT' : 'ASK_PENDING'))
   }
@@ -484,16 +487,23 @@ export class FeishuAskUserService {
     const turn = this.host.getExecutingTurnContext(sessionId)
     // The last active turn owns the message captured when the question was issued.
     if (!turn?.executionId || turn.cancelSignal?.aborted || turn.activeTurnIds?.at(-1) !== activeTurnId) return
+    const { executionId } = turn
     let result: PendingQuestionDelivery | undefined
     for (const record of this.pending.values()) {
       if (record.view.sessionId !== sessionId || record.view.mode !== 'continued' ||
-          record.target.executionId !== turn.executionId || record.target.messageId !== turn.messageId) continue
-      result = questionDelivery(record)
-      // A delivered card must not hide a second question that failed to reach Feishu.
-      if (!result.delivered) return result
+          record.target.executionId !== executionId || record.target.messageId !== turn.messageId) continue
+      const notice = questionDeliveryNotice(record)
+      // One console entry covers the whole turn. A confirmed failure takes precedence over uncertainty.
+      if (notice === ASK_USER_DELIVERY_NOTICE.failed) return { executionId, delivered: false, notice }
+      if (notice) result = { executionId, delivered: false, notice }
+      else if (!result || (result.delivered && record.unconfirmedAtTimeout)) {
+        result = {
+          executionId, delivered: true, unconfirmedAtTimeout: !!record.unconfirmedAtTimeout,
+          canSkipEmptyReply: !turn.steered && turn.activeTurnIds.length === 1,
+        }
+      }
     }
-    // A batch or a steer may need a separate reply even if the original card arrived.
-    return turn.steered || turn.activeTurnIds.length !== 1 ? undefined : result
+    return result
   }
 
   hasPending(sessionId: string): boolean {

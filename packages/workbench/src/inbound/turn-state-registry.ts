@@ -187,6 +187,8 @@ export interface ActiveTurnRecord {
    */
   unsentSubstantiveReply?: string
   intermediateSentCount: number
+  /** Only a Feishu receipt for an actual console notice counts, and only in this execution. */
+  questionNoticeExecutionId?: string
   recoveryAttempts: number
   gracefulRecoveryAttempts: number
   lastActivityAtMs: number

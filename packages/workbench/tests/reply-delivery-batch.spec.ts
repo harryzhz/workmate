@@ -10,6 +10,7 @@ import type {
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { FeishuAskUserService } from '../src/ask-user-service.js'
+import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
 import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
@@ -289,7 +290,8 @@ async function startQuestionTurn(
     sessionId, questions: [{ id: 'color', question: '选择颜色' }], timeoutMs: 5000,
   })
   await vi.advanceTimersByTimeAsync(5000)
-  expect((await result).status).toBe('pending')
+  const expired = await result
+  expect(expired.status).toBe('pending')
   const finish = vi.fn(async () => {})
   latestItem.activeTurn.cotController = { finish, isSettled: true, isRemotelyClosed: true } as never
   const settle = async (replyText: string) => {
@@ -300,12 +302,172 @@ async function startQuestionTurn(
     })
     return vi.mocked(h.transport.sendReply).mock.calls.map(([message]) => message.text)
   }
-  return { ...h, sessionId, latestItem, envelope, finish, settle, receipt }
+  return { ...h, bot, batchItems, sessionId, latestItem, envelope, finish, settle, receipt, expired }
 }
 
+const DELIVERED_CARD = {
+  executionId: 'current', delivered: true, canSkipEmptyReply: true, unconfirmedAtTimeout: false,
+} as const
+const FAILED_NOTICE = '提问卡片发送失败，请在 WorkMate 控制台回复。'
+const UNCONFIRMED_NOTICE = '提问卡片未确认送达，请在 WorkMate 控制台回复。'
+const PROGRESS = '检查已完成，仍有风险。'
+const CONCLUSION = '已保留变更清单。'
+
+function questionStream(h: Awaited<ReturnType<typeof startQuestionTurn>>, isSilenced = () => false) {
+  const hooks = createTurnExecutionHooks({
+    ...h, decision: { ...h.latestItem.decision, sendIntermediateMessages: true },
+    executingTurnCtx: h.envelope.executingTurnCtx, cancelSignal: h.latestItem.cancelController.signal,
+    isSilenced, isBatchCancelled: () => false, onRoutePromoted: () => {},
+  })
+  const tracker = new TurnFinalReplyTracker(hooks)
+  const emit = (text: string, kind: 'intermediate' | 'standalone' | 'final') => {
+    const block = { type: 'text', text }
+    const content = kind === 'intermediate' ? [block, { type: 'tool-call', callId: 'step' }] : [block]
+    tracker.onEvent({ type: 'assistant/message', data: { message: { content } } } as SessionEvent)
+    if (kind === 'standalone') tracker.onEvent({ type: 'tool/call', data: { callId: 'step' } } as SessionEvent)
+    return tracker.flush()
+  }
+  return { emit, settle: () => h.settle(tracker.result()) }
+}
+
+describe('question guidance across process messages and final settlement', () => {
+  it.each(['single', 'batch', 'steer', 'error'] as const)('uses the receipt at bubble closure (%s)', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', mode === 'batch' ? 2 : 1)
+    if (mode === 'steer') h.registry.taintExecutingTurnForSteer(h.sessionId, h.latestItem.msg)
+    const stream = questionStream(h)
+    expect(h.expired.message).toContain(UNCONFIRMED_NOTICE)
+    await stream.emit(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`, 'final')
+    h.finish.mockImplementationOnce(async () => {
+      if (mode === 'error') h.receipt.reject(new Error('offline'))
+      else h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(await stream.settle()).toEqual([mode === 'error' ? `${PROGRESS}\n\n${FAILED_NOTICE}` : PROGRESS])
+  })
+
+  it.each(['arrived', 'failed', 'stopped'])('rechecks the card after resolving the model footer (%s)', async mode => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    Object.assign(h.bot, { replyFooterEnabled: true, replyFooterModel: true })
+    const resolveAgentLaunch = vi.fn(async () => {
+      if (mode === 'stopped') h.latestItem.activeTurn.cancelledByUser = true
+      else if (mode === 'failed') h.receipt.reject(new Error('offline'))
+      else h.receipt.resolve({ messageId: 'om_delayed' })
+      await vi.advanceTimersByTimeAsync(0)
+      return { model: 'test-model', provider: 'test' }
+    })
+    Object.assign(h.host.runtimes, { resolveAgentLaunch })
+    const sent = await h.settle(`${PROGRESS}\n\n${UNCONFIRMED_NOTICE}`)
+    expect(resolveAgentLaunch).toHaveBeenCalledOnce()
+    expect(sent).toEqual(mode === 'stopped' ? [] : [mode === 'failed' ? `${PROGRESS}\n\n${FAILED_NOTICE}` : PROGRESS])
+  })
+
+  it.each([true, false])('requires receipts for all fallback chunks before suppressing the final notice (%s)', async ack => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
+      .mockResolvedValueOnce({ messageId: 'om_first' })
+      .mockResolvedValueOnce(ack ? { messageId: 'om_last' } : {})
+    const stream = questionStream(h)
+    await stream.emit(`${'x'.repeat(11999)}\n\n${FAILED_NOTICE}`, 'intermediate')
+    expect(send).toHaveBeenCalledTimes(3)
+    expect(send.mock.calls[2]![0].text).toBe(FAILED_NOTICE)
+    await stream.settle()
+    expect(send).toHaveBeenCalledTimes(ack ? 3 : 4)
+    if (!ack) expect(JSON.stringify(send.mock.calls.at(-1)![0].card)).toContain(FAILED_NOTICE)
+  })
+
+  it('counts the late card alone when the whole reply was its stale notice', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await h.settle(UNCONFIRMED_NOTICE)).toEqual([])
+  })
+
+  it.each(['standalone', 'intermediate'] as const)('keeps only the acknowledged %s notice across later text', async kind => {
+    const h = await startQuestionTurn('failed', 'active-thread', 2)
+    const stream = questionStream(h)
+    await stream.emit(`${PROGRESS}\n\n${FAILED_NOTICE}`, kind)
+    await stream.emit(FAILED_NOTICE, 'intermediate')
+    await stream.emit(`${CONCLUSION}\n\n${FAILED_NOTICE}`, 'final')
+    expect(await stream.settle()).toEqual([`${PROGRESS}\n\n${FAILED_NOTICE}`, CONCLUSION])
+  })
+
+  it('does not repeat an acknowledged notice when the card later fails and the final reply is empty', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    const stream = questionStream(h)
+    await stream.emit(UNCONFIRMED_NOTICE, 'standalone')
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await stream.settle()).toEqual([UNCONFIRMED_NOTICE])
+  })
+
+  it('keeps explicit silence and cancels staged handoff after an acknowledged notice', async () => {
+    const h = await startQuestionTurn('failed', 'active-thread', 2)
+    const stream = questionStream(h)
+    await stream.emit(FAILED_NOTICE, 'intermediate')
+    h.latestItem.activeTurn.pendingHandoff = { summary: '无需续接' } as never
+    expect(h.registry.markSessionTurnSilent(h.sessionId).allowSilent).toBe(true)
+    expect(await h.settle('不应发送的正文')).toEqual([FAILED_NOTICE])
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.latestItem.activeTurn.pendingHandoff).toBeUndefined()
+  })
+
+  it('does not consume a notice from a card whose tool never reported uncertainty', async () => {
+    const h = await startQuestionTurn('delivered', 'mention', 1)
+    const example = `故障复盘中的原始提示如下。\n${UNCONFIRMED_NOTICE}`
+    expect(await h.settle(example)).toEqual([example])
+  })
+
+  it('updates duplicated stale guidance before process delivery and keeps the other text', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    const stream = questionStream(h)
+    h.receipt.reject(new Error('offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    await stream.emit([PROGRESS, UNCONFIRMED_NOTICE, FAILED_NOTICE].join('\n\n'), 'intermediate')
+    await stream.emit(CONCLUSION, 'final')
+    expect(await stream.settle()).toEqual([`${PROGRESS}\n\n${FAILED_NOTICE}`, CONCLUSION])
+  })
+
+  it.each(['unrelated', 'suppressed', 'error', 'standalone-error', 'missing', 'blank'] as const)(
+    'retains the final notice after an unacknowledged or unrelated step (%s)', async mode => {
+      const h = await startQuestionTurn('failed', 'active-thread', 2)
+      const send = vi.mocked(h.transport.sendReply)
+      if (mode === 'error' || mode === 'standalone-error') send.mockRejectedValueOnce(new Error('offline'))
+      if (mode === 'missing') send.mockResolvedValueOnce({})
+      if (mode === 'blank') send.mockResolvedValueOnce({ messageId: '  ' })
+      const stream = questionStream(h, () => mode === 'suppressed')
+      const text = mode === 'unrelated' ? PROGRESS : `${PROGRESS}\n\n${FAILED_NOTICE}`
+      await stream.emit(text, mode === 'standalone-error' ? 'standalone' : 'intermediate')
+      const messages = await stream.settle()
+      expect(messages.at(-1)).toBe(mode === 'standalone-error' ? text : FAILED_NOTICE)
+      expect(messages).toHaveLength(mode === 'suppressed' ? 1 : 2)
+      if (mode === 'unrelated') expect(messages[0]).toBe(PROGRESS)
+    },
+  )
+
+  it('preserves quoted text, examples and explanations without treating them as delivered guidance', async () => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    const stream = questionStream(h)
+    const quote = [`> ${FAILED_NOTICE}`, '~~~', FAILED_NOTICE, '~~~', `旧版提示为「${FAILED_NOTICE}」`].join('\n')
+    await stream.emit(quote, 'intermediate')
+    await stream.emit(`${CONCLUSION}\n\n${quote}`, 'final')
+    expect(await stream.settle()).toEqual([quote, `${CONCLUSION}\n\n${quote}\n\n${FAILED_NOTICE}`])
+  })
+
+  it('leaves identical text untouched when the pending card belongs to a previous execution', async () => {
+    const h = await startQuestionTurn('unconfirmed', 'mention', 1)
+    h.receipt.resolve({ messageId: 'om_delayed' })
+    await vi.advanceTimersByTimeAsync(0)
+    const next = { ...h.envelope.executingTurnCtx, executionId: 'next' }
+    onTestFinished(h.registry.registerExecutingTurnContext(h.sessionId, next))
+    expect(await h.settle(UNCONFIRMED_NOTICE)).toEqual([UNCONFIRMED_NOTICE])
+  })
+})
+
 describe.each([
-  ['failed', '提问卡片发送失败，请在 WorkMate 控制台回复。'],
-  ['unconfirmed', '提问卡片未确认送达，请在 WorkMate 控制台回复。'],
+  ['failed', FAILED_NOTICE],
+  ['unconfirmed', UNCONFIRMED_NOTICE],
 ] as const)('pending question with %s delivery', (delivery, notice) => {
   it.each([
     ['mention', 2, ''],
@@ -386,7 +548,7 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
     const finish = vi.fn(async () => {})
     item.activeTurn.sessionId = 'sess_1'
     item.activeTurn.cotController = { finish } as never
-    Object.assign(h.host, { pendingQuestionForTurn: () => ({ delivered: true }) })
+    Object.assign(h.host, { pendingQuestionForTurn: () => DELIVERED_CARD })
     await h.delivery.closeBatchCot([item], 'silent')
     expect(finish).toHaveBeenCalledExactlyOnceWith('done', {})
   })
@@ -396,7 +558,7 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
   ] as const)('counts the question card itself as the reply without a fallback (%s, %s)', async (trigger, replyText) => {
     const h = createHarness()
     const item = h.makeItem({ trigger })
-    const pending = vi.fn(() => ({ delivered: true }))
+    const pending = vi.fn(() => DELIVERED_CARD)
     Object.assign(h.host, { pendingQuestionForTurn: pending })
     const result = await h.delivery.settleBatchReply({
       bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
@@ -423,7 +585,7 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
     const item = h.makeItem()
     const batchItems = mode === 'batch' ? [h.makeItem({ messageId: 'om_other' }), item] : [item]
     Object.assign(h.host, { pendingQuestionForTurn: () =>
-      mode === 'unconfirmed' ? { delivered: false, notice: expected } : { delivered: true } })
+      mode === 'unconfirmed' ? { executionId: 'current', delivered: false, notice: expected } : DELIVERED_CARD })
     await h.delivery.settleBatchReply({
       bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
       batchItems, effectiveDecision: item.decision, startedMs: Date.now(),

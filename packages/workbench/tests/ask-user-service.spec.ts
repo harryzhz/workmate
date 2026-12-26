@@ -1232,12 +1232,16 @@ it.each(['cli', 'native'] as const)('only counts a delivered pending card for it
   expect(await result).toMatchObject({
     status: source === 'cli' ? 'pending' : 'ASK_PENDING', message: expect.stringMatching(/已送达.*不再.*等待.*<no_reply\/>/),
   })
-  expect(service.pendingQuestionForTurn('s1', 'turn')).toEqual({ delivered: true })
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toEqual({
+    delivered: true, executionId: current.executionId, canSkipEmptyReply: true, unconfirmedAtTimeout: false,
+  })
   expect(service.pendingQuestionForTurn('s1', 'other')).toBeUndefined()
   expect(service.pendingQuestionForTurn('other', 'turn')).toBeUndefined()
-  for (const patch of [{ steered: true }, { executionId: 'next' }, { activeTurnIds: ['first', 'turn'] }]) {
+  getExecutingTurnContext.mockReturnValueOnce({ ...current, executionId: 'next' })
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
+  for (const patch of [{ steered: true }, { activeTurnIds: ['first', 'turn'] }]) {
     getExecutingTurnContext.mockReturnValueOnce({ ...current, ...patch })
-    expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
+    expect(service.pendingQuestionForTurn('s1', 'turn')).toMatchObject({ delivered: true, canSkipEmptyReply: false })
   }
   service.cancelMatching({ sessionId: 's1' })
   expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
@@ -1263,7 +1267,9 @@ it.each(['failed', 'missing', 'slow'])('keeps the console path until a valid car
   if (mode === 'slow') {
     receipt.resolve({ messageId: 'om_ask' })
     await vi.advanceTimersByTimeAsync(0)
-    expect(service.pendingQuestionForTurn('s1', 'turn')).toEqual({ delivered: true })
+    expect(service.pendingQuestionForTurn('s1', 'turn')).toMatchObject({
+      delivered: true, canSkipEmptyReply: true, unconfirmedAtTimeout: true,
+    })
   }
   service.dispose()
 })
