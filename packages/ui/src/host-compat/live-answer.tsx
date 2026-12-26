@@ -2,7 +2,7 @@ import { useCallback, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
-  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, escapeXmlAttr, readProgram, MAX_LIVE_ANSWER, readLiveAnswer, type LiveAnswer,
+  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, escapeXmlAttr, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer, type LiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
 import { selectionIdentity } from '../live/selection.js'
@@ -107,7 +107,7 @@ function blockText(blocks: Block[] | undefined) {
   let raw = ''
   for (const block of blocks) {
     if (block?.kind !== 'text' || typeof block.text !== 'string') continue
-    if (raw.length + block.text.length > MAX_LIVE_ANSWER) return undefined
+    if (raw.length + block.text.length > MAX_PROGRAM_ANSWER) return undefined
     raw += (raw ? '\n' : '') + block.text
   }
   return raw

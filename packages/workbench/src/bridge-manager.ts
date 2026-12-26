@@ -193,7 +193,7 @@ export class LarkBridgeManager {
     this.runtimes = new RuntimeCatalog(ctx)
     this.workspaces = new WorkspaceGrouping(ctx, store)
     this.platform = new LarkPlatformManager(config.dataDir)
-    this.sessionViewer = new LarkSessionViewerService(ctx, store)
+    this.sessionViewer = new LarkSessionViewerService(ctx, store, all => this.liveAnswers?.follow.invalidate(all))
     this.topicBoardViewer = new TopicBoardViewerService(store, () => this.sessionViewer)
     this.directoryEnricher = new LarkDirectoryEnricher(this.platform, () => this.store.listBots())
     this.cliAuth = ensureCliAuthEndpoint(config.dataDir, config.publicBaseUrl, { deferWrite: true })
@@ -249,6 +249,10 @@ export class LarkBridgeManager {
     this.liveAnswers = new LiveService({
       store, signal: this.shutdownController.signal,
       origin: () => this.getAdvertisedWebOrigin(),
+      follow: {
+        secret: () => store.getViewerTicketSecret(),
+        canView: id => this.sessionViewer.canViewSession(id),
+      },
     })
     this.connections = new BotConnectionPool({
       ctx,

@@ -1,0 +1,389 @@
+import { randomBytes } from 'node:crypto'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
+import { BridgeDatabase } from '../src/storage/database.js'
+import { LiveService } from '../src/live/service.js'
+import { deliverLive } from '../src/live/delivery.js'
+import { verifyScopedViewerTicketV2 } from '../src/session-viewer.js'
+
+const threadId = 'omt_demo'
+const rootId = 'root'
+const code = (seq: number) => `function view(s){s.n??=${seq}; return <button id="go" onClick={()=>s.n++}>第{s.n}题</button>}`
+
+function fixture() {
+  const db = new BridgeDatabase(':memory:')
+  onTestFinished(() => { vi.restoreAllMocks(); db.close() })
+  const bot = { id: 'partner', larkAppId: 'app', enabled: true, experimental: { live: true } }
+  const binding = { botId: bot.id, sessionId: 'session', chatType: 'group', chatId: 'room', larkAppId: bot.larkAppId }
+  const config = { origin: 'https://example.org', guest: true, secret: randomBytes(32).toString('hex') }
+  const host = {
+    store: { db, getBot: () => bot, getEffectiveGroup: () => ({ enabled: true }),
+      getBindingBySessionId: () => binding, getManagedSession: () => binding } as never,
+    signal: new AbortController().signal, origin: () => config.origin,
+    follow: { secret: () => config.secret, canView: (id: string) => config.guest && id === binding.sessionId },
+  }
+  const service = new LiveService(host)
+  async function publish(seq: number, options: {
+    source?: Partial<InboundLarkMessage>; receipt?: SendLarkReplyResult; mode?: string
+    text?: string; send?: (args: SendLarkReplyOptions, index: number) => Promise<SendLarkReplyResult>
+    cancel?: AbortController; record?: (id: string) => void
+  } = {}) {
+    const msg = { ...binding, messageId: seq === 1 ? rootId : 'source-' + seq, senderType: 'user',
+      senderOpenId: 'author', ...(seq !== 1 && { threadId, rootId }), ...options.source } as InboundLarkMessage
+    const calls: SendLarkReplyOptions[] = []
+    const transport = { sendReply: async (args: SendLarkReplyOptions) => {
+      const index = calls.push(args) - 1
+      if (options.send) return options.send(args, index)
+      return { messageId: 'result-' + seq + '-' + index, rootId, threadId, ...options.receipt }
+    } }
+    const delivery = await deliverLive({ service, transport, msg, text: options.text ?? '仅在原聊天显示的说明 ' + seq,
+      session: binding.sessionId, proposal: { seq, program: code(seq) }, empty: false,
+      sessionMode: options.mode ?? 'thread', replyMode: seq === 1 ? 'new-topic' : 'reply',
+      signal: (options.cancel ?? new AbortController()).signal, cancelled: () => false,
+      record: options.record ?? vi.fn(), warn: vi.fn() })
+    const rows = (calls.at(-1)!.post as { zh_cn: { content: { tag: string; href: string }[][] } }).zh_cn.content
+    const link = rows.flat().find(node => node.tag === 'a')
+    const fragment = link && new URL(new URL(link.href).searchParams.get('url')!).hash.slice(1)
+    const [id, ticket] = fragment?.split('~') ?? []
+    return { id, ticket, delivery, calls }
+  }
+  const open = async ({ id, ticket }: { id?: string; ticket?: string }) =>
+    service.sidebar({ op: 'follow', id, ticket })
+  return { service, publish, open, bot, binding, config, db, host }
+}
+
+it('follows only future confirmed demos in the original conversation, never prior text or credentials', async () => {
+  const { service, publish, open, config } = fixture()
+  const first = await publish(1)
+  expect(first.ticket).toMatch(/^v2\./)
+  expect(verifyScopedViewerTicketV2(config.secret, 'lark-viewer:v1:', 'session', first.ticket)).toBe(false)
+  expect((await open({ id: first.id })).watch).toBeUndefined()
+  expect((await open({ ...first, ticket: first.ticket + 'a' })).watch).toBeUndefined()
+  const old = await publish(2)
+  expect((await open({ ...first, ticket: old.ticket })).watch).toBeUndefined()
+  const { watch, expires } = await open(first)
+  expect(watch).toBeTruthy()
+  expect(expires! - Date.now()).toBeLessThanOrEqual(30 * 60000)
+  const poll = (view?: string) => service.sidebar({ op: 'read', watch, view })
+  expect((await poll()).next).toBeUndefined()
+  await publish(3, { source: { senderOpenId: 'other' } })
+  await publish(4, { source: { threadId: 'omt_else' }, receipt: { threadId: 'omt_else' } })
+  await publish(5, { source: { rootId: 'other' }, receipt: { rootId: 'other' } })
+  await publish(6, { receipt: { threadId: undefined } })
+  await publish(7, { receipt: { rootId: 'other' } })
+  await publish(8, { source: { rootId: undefined, threadId: undefined } })
+  expect((await poll()).next).toBeUndefined()
+  const next = await publish(10)
+  await publish(9)
+  const preview = await poll()
+  expect(preview.next).toBeTruthy()
+  expect(JSON.stringify(preview)).not.toContain(next.id)
+  expect((await service.sidebar({ op: 'read', id: first.id })).next).toBeUndefined()
+  expect((await service.sidebar({ op: 'read', id: preview.next })).unavailable).toBe(true)
+  const active = await poll(preview.next)
+  expect(active.snapshot?.summary).toBe('')
+  expect(JSON.stringify(active)).toContain('第10题')
+  for (const field of ['author', 'partner', 'room', 'session', threadId, next.id!, next.ticket!]) {
+    expect(JSON.stringify(active)).not.toContain(field)
+  }
+  const shared = await service.sidebar({ op: 'share', watch, view: preview.next })
+  expect(shared).toEqual({ share: next.id })
+  expect((await open({ id: shared.share })).watch).toBeUndefined()
+  const act = await service.sidebar({ op: 'act', action: 'go', watch, view: preview.next })
+  expect(JSON.stringify(act)).toContain('第11题')
+  expect(act.snapshot?.summary).toBe('')
+  expect(JSON.stringify(await service.owner('session', 10, { op: 'read' }))).toContain('第10题')
+  const reopen = await open(first)
+  expect((await service.sidebar({ op: 'read', watch: reopen.watch })).next).toBeUndefined()
+  service.revoke('partner', 'result-10-0')
+  expect((await poll(preview.next)).ended).toBe(true)
+}, 15000)
+
+it.each(['disabled', 'guest', 'rotation', 'rebound', 'app', 'expired', 'revoked', 'restart'])(
+  'denies a stale subscription and pending operations after %s', async reason => {
+    const { service, publish, open, bot, binding, config, host } = fixture()
+    const first = await publish(1)
+    const { watch, expires } = await open(first)
+    expect(watch).toBeTruthy()
+    const read = () => service.sidebar({ watch, op: 'read' })
+    await publish(2)
+    const view = (await read()).next
+    expect(view).toBeTruthy()
+    await service.sidebar({ op: 'read', watch, view })
+    const pending = service.sidebar({ op: 'act', action: 'go', watch, view })
+    if (reason === 'disabled') bot.experimental.live = false
+    if (reason === 'guest') config.guest = false
+    if (reason === 'rotation') config.secret = randomBytes(32).toString('hex')
+    if (reason === 'rebound') binding.chatId = 'another'
+    if (reason === 'app') bot.larkAppId = 'another'
+    if (reason === 'expired') vi.spyOn(Date, 'now').mockReturnValue(expires!)
+    if (reason === 'revoked') service.revoke(bot.id, rootId)
+    if (reason === 'restart') {
+      const fresh = new LiveService(host)
+      expect((await fresh.sidebar({ op: 'follow', id: first.id, ticket: first.ticket })).watch).toBeUndefined()
+      expect((await fresh.sidebar({ op: 'read', watch })).ended).toBe(true)
+      service.follow.invalidate(true)
+    }
+    expect((await pending).snapshot).toBeUndefined()
+    expect((await read()).ended).toBe(true)
+    expect((await service.sidebar({ op: 'share', watch, view })).share).toBeUndefined()
+    config.guest = bot.experimental.live = true
+    expect((await open(first)).watch).toBeUndefined()
+  })
+
+it('does not sign a private, chat-wide, loopback or guest-disabled post', async () => {
+  const { binding, config, publish } = fixture()
+  expect((await publish(1, { mode: 'chat' })).ticket).toBeUndefined()
+  config.guest = false
+  expect((await publish(2)).ticket).toBeUndefined()
+  config.origin = 'http://127.0.0.1:9000'
+  config.guest = true
+  expect((await publish(3)).ticket).toBeUndefined()
+  config.origin = 'https://example.org'
+  binding.chatType = 'p2p'
+  expect((await publish(4)).ticket).toBeUndefined()
+})
+
+it('delivers complete Markdown in bounded posts, with one styled final link and no long public copy', async () => {
+  const { publish, service } = fixture()
+  const record = vi.fn()
+  const text = ['**首段** [依据](https://example.org/guide)', '- 条目一\n- 条目二', '```js\nconst n = 1\n```',
+    '中🌕'.repeat(5000), '最后一段', 'https://example.org/api/workmate/open?session=private&ticket=private',
+    'https://example.org/?launchToken=private', '```workmate-live-jsx\nsecret-body\n```'].join('\n\n')
+  const { id, calls } = await publish(1, { text, record })
+  expect(calls.length).toBeGreaterThan(1)
+  expect(record).toHaveBeenCalledTimes(calls.length)
+  const posts = calls.map(c => JSON.stringify(c.post))
+  expect(posts.every(p => Buffer.byteLength(p) <= 12000)).toBe(true)
+  expect(posts.slice(0, -1).join('')).not.toContain('打开 Live 交互')
+  expect(posts.at(-1)).toContain('限时跟随本话题')
+  expect(posts.at(-1)).toContain('最后一段')
+  expect(posts.at(-1)).toContain('"style":["bold"]')
+  expect(posts.join('')).toContain('**首段**')
+  expect(posts.join('')).toContain('https://example.org/guide')
+  expect(posts.join('')).toContain('const n = 1')
+  expect(posts.join('').match(/🌕/gu)).toHaveLength(5000)
+  expect(posts.join('')).not.toMatch(/private|secret-body|launchToken|workmate-live-jsx|�/)
+  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('')
+  service.revoke('partner', 'result-1-0')
+  expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+})
+
+it.each(['rejected', 'unknown', 'cancel', 'recall'])(
+  'never replays delivered paragraphs when the linked tail is %s', async mode => {
+    const { publish, service } = fixture()
+    const cancel = new AbortController()
+    const record = vi.fn()
+    const sent: string[] = []
+    const text = '一次性正文' + 'x'.repeat(8000) + '\n\n最后一段' + 'y'.repeat(5000)
+    const delivery = publish(1, { text, cancel, record, send: async (args, index) => {
+      sent.push(JSON.stringify(args.post))
+      if (!index) return { messageId: 'first', rootId, threadId }
+      if (mode === 'unknown') return {}
+      if (mode === 'cancel') cancel.abort()
+      if (mode === 'recall') service.revoke('partner', 'first')
+      if (mode === 'rejected' && index === 1) {
+        args.onAttemptState?.('rejected')
+        throw Error('rejected')
+      }
+      return { messageId: 'last', rootId, threadId }
+    } })
+    if (mode === 'rejected') {
+      expect((await delivery).delivery.text).toContain('交互链接发送失败')
+      expect(sent[2]).toContain('最后一段')
+      expect(sent[2]).not.toContain('打开 Live 交互')
+    } else await expect(delivery).rejects.toMatchObject({ retired: mode === 'cancel' || mode === 'recall' })
+    expect(sent.join('').match(/一次性正文/g)).toHaveLength(1)
+    expect(sent).toHaveLength(mode === 'rejected' ? 3 : 2)
+    expect(record).toHaveBeenCalledTimes(mode === 'rejected' ? 2 : 1)
+    expect((await service.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+  }, 10000)
+
+it('retains the current cursor when a pending suggestion is replaced or recalled before viewing', async () => {
+  const { service, publish, open } = fixture()
+  const first = await publish(1)
+  const { watch } = await open(first)
+  const other = await open(first)
+  await publish(6)
+  const view = (await service.sidebar({ op: 'read', watch })).next
+  await service.sidebar({ op: 'read', watch, view })
+  const { cursor } = await service.sidebar({ op: 'act', action: 'go', watch, view })
+  const read = () => service.sidebar({ op: 'read', watch, view, cursor })
+  const preview = (candidate?: string) => service.sidebar({ op: 'preview', watch, view, candidate })
+  await publish(7)
+  const seventh = (await read()).next
+  await publish(8)
+  const stale = await preview(seventh)
+  expect(stale.snapshot).toBeUndefined()
+  expect(stale.ended).toBeUndefined()
+  expect(stale.next).toBeTruthy()
+  expect(stale.next).not.toBe(seventh)
+  expect((await read()).cursor).toBe(cursor)
+  service.revoke('partner', 'source-8')
+  expect(await preview(stale.next)).toEqual({})
+  expect((await read()).cursor).toBe(cursor)
+  await publish(9)
+  const ninth = (await read()).next
+  expect(JSON.stringify((await preview(ninth)).snapshot)).toContain('第9题')
+  expect((await read()).cursor).toBe(cursor)
+  await publish(10)
+  const selected = await service.sidebar({ op: 'read', watch, view: ninth })
+  expect(JSON.stringify(selected.snapshot)).toContain('第9题')
+  expect(selected.next).toBeTruthy()
+  const independent = await service.sidebar({ op: 'read', watch: other.watch })
+  expect(independent.next).not.toBe(selected.next)
+  await service.sidebar({ op: 'leave', watch })
+  expect((await read()).ended).toBe(true)
+  expect((await service.sidebar({ op: 'read', watch: other.watch })).snapshot).toBeDefined()
+}, 12000)
+
+it('rechecks an in-flight preview without consuming the current view or cursor on a lost reply', async () => {
+  const { service, publish, open } = fixture()
+  const { watch } = await open(await publish(1))
+  await publish(2)
+  const view = (await service.sidebar({ op: 'read', watch })).next
+  await service.sidebar({ op: 'read', watch, view })
+  const { cursor } = await service.sidebar({ op: 'act', action: 'go', watch, view })
+  const read = () => service.sidebar({ op: 'read', watch, view, cursor })
+  const preview = (candidate?: string) => service.sidebar({ op: 'preview', watch, view, candidate })
+  const select = (candidate?: string) => service.sidebar({ op: 'read', watch, view, candidate })
+
+  await publish(3)
+  const third = (await read()).next
+  expect((await select(third)).watch).toBeUndefined()
+  expect((await preview(third)).snapshot).toBeDefined()
+  service.revoke('partner', 'source-3')
+  expect(await select(third)).toEqual({})
+  expect((await read()).cursor).toBe(cursor)
+
+  await publish(4)
+  const fourth = (await read()).next
+  await preview(fourth)
+  await publish(5)
+  const fifth = (await read()).next
+  expect(fifth).toBeTruthy()
+  expect(await select(fourth)).toEqual({ next: fifth })
+  await preview(fifth)
+  const selected = await select(fifth)
+  expect(selected.watch).toBeTruthy()
+  expect(selected.watch).not.toBe(watch)
+  // No new view mounted yet. A lost confirmation can be retried after another edit.
+  const edit = await service.sidebar({ op: 'act', action: 'go', watch, view, cursor })
+  expect(JSON.stringify(edit.snapshot)).toContain('第4题')
+  expect((await select(fifth)).watch).toBe(selected.watch)
+  expect((await service.sidebar({ op: 'read', watch, view, cursor: edit.cursor })).cursor).toBe(edit.cursor)
+  await service.sidebar({ op: 'leave', watch })
+  expect((await read()).ended).toBe(true)
+  const active = () => service.sidebar({ op: 'read', watch: selected.watch, view: fifth })
+  expect((await active()).snapshot).toEqual(selected.snapshot)
+  await publish(6)
+  expect((await active()).next).toBeTruthy()
+  service.revoke('partner', 'source-5')
+  expect((await active()).ended).toBe(true)
+  expect(JSON.stringify(selected.snapshot)).toContain('第5题')
+  expect(selected.next).toBeUndefined()
+})
+
+it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s before first read',
+  async reason => {
+    const { service, publish, open } = fixture()
+    const { watch } = await open(await publish(1))
+    const { cursor } = await service.sidebar({ op: 'act', watch, action: 'go' })
+    const read = () => service.sidebar({ op: 'read', watch, cursor })
+    await publish(2)
+    const candidate = (await read()).next
+    await service.sidebar({ op: 'preview', watch, candidate })
+    if (reason === 'withdrawn') service.revoke('partner', 'source-2')
+    else await publish(3)
+    const stale = await service.sidebar({ op: 'read', watch, candidate })
+    expect(stale.snapshot).toBeUndefined()
+    expect(stale.watch).toBeUndefined()
+    expect(stale.ended).toBeUndefined()
+    expect(stale.next).toBe((await read()).next)
+    expect((await read()).cursor).toBe(cursor)
+    await publish(4)
+    expect((await read()).next).toBeTruthy()
+  })
+
+it.each(['anchor', 'current', 'permission', 'key', 'leave'])(
+  'ends a pending switch when its %s is revoked', async reason => {
+    const { service, publish, open, config } = fixture()
+    const { watch } = await open(await publish(1))
+    await publish(2)
+    const view = (await service.sidebar({ op: 'read', watch })).next
+    await service.sidebar({ op: 'read', watch, view })
+    await publish(3)
+    const candidate = (await service.sidebar({ op: 'read', watch, view })).next
+    const target = { watch, view, candidate }
+    expect((await service.sidebar({ ...target, op: 'preview' })).snapshot).toBeDefined()
+    if (reason === 'anchor') service.revoke('partner', rootId)
+    if (reason === 'current') service.revoke('partner', 'source-2')
+    if (reason === 'permission') config.guest = false
+    if (reason === 'key') config.secret = randomBytes(32).toString('hex')
+    if (reason === 'leave') await service.sidebar({ op: 'leave', watch })
+    expect(await service.sidebar({ ...target, op: 'read' })).toMatchObject({ ended: true, unavailable: true })
+    expect((await service.sidebar({ op: 'read', watch, view })).snapshot).toBeUndefined()
+  })
+
+it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
+  'gives each Live post its own bounded SDK deadline including the replacement tail (%s)', async mode => {
+    const { publish, service } = fixture()
+    const text = '起点' + 'x'.repeat(mode === 'overall' ? 180000 : 8000) + '\n\n末段' + 'y'.repeat(5000)
+    const record = vi.fn()
+    const cancel = new AbortController()
+    const deadlines: number[] = []
+    const calls: SendLarkReplyOptions[] = []
+    const started = Promise.withResolvers<void>()
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const run = publish(1, { text, cancel, record, send: async (args, i) => {
+      calls.push(args)
+      deadlines.push(args.httpDeadlineMs! - Date.now())
+      started.resolve()
+      if (i && mode === 'offline') return new Promise(() => {})
+      await new Promise(resolve => setTimeout(resolve, mode === 'overall' ? 4100 : 4000))
+      if (i === 1 && mode === 'rejected') {
+        args.onAttemptState?.('rejected')
+        throw Error('rejected')
+      }
+      if (i === 1 && mode === 'recall') service.revoke('partner', 'part-0')
+      return { messageId: 'part-' + i, rootId, threadId }
+    } })
+    const outcome = run.then(() => 'ok', e => e.retired ? 'stopped' : 'unknown')
+    await started.promise
+    await vi.advanceTimersByTimeAsync(6000)
+    if (mode === 'stop') cancel.abort()
+    await vi.advanceTimersByTimeAsync(60000)
+    if (mode === 'overall') {
+      expect(await outcome).toBe('unknown')
+      expect(calls).toHaveLength(15)
+      expect(record).toHaveBeenCalledTimes(14)
+      expect(deadlines.at(-1)).toBe(2600)
+      expect(calls.at(-1)!.signal?.aborted).toBe(true)
+      return
+    }
+    expect(deadlines).toEqual(mode === 'rejected' ? [5000, 5000, 5000] : [5000, 5000])
+    expect(calls[0]!.signal).not.toBe(calls[1]!.signal)
+    const delivered = mode === 'success' || mode === 'rejected'
+    expect(await outcome).toBe(delivered ? 'ok' : mode === 'offline' ? 'unknown' : 'stopped')
+    expect(record).toHaveBeenCalledTimes(delivered ? 2 : 1)
+    if (mode === 'stop' || mode === 'offline') expect(calls[1]!.signal?.aborted).toBe(true)
+    if (mode === 'rejected') expect(JSON.stringify(calls[2]!.post)).toContain('交互链接发送失败')
+    const saved = await service.owner('session', 1, { op: 'read' })
+    expect(!!saved.snapshot).toBe(mode === 'success')
+  })
+
+it('strips nested application links, local paths and loose viewer credentials before any part is sent', async () => {
+  const { publish, service } = fixture()
+  const hidden = 'https://example.org/workmate-live#private'
+  const wrapped = 'https://example.org/open?url=' + encodeURIComponent(encodeURIComponent(hidden))
+  const loose = ['v2', '1234567890', 'a'.repeat(43)].join('.')
+  const path = ['', 'home', 'private', 'file'].join('/')
+  const text = ['普通说明', 'x'.repeat(11990), wrapped, loose, path, '公开 https://example.org/guide'].join('\n\n')
+  const { id, calls } = await publish(1, { text })
+  const visible = calls.map(c => JSON.stringify(c.post)).join('')
+  expect(visible).not.toContain(loose)
+  expect(visible).not.toContain('private')
+  expect(visible).toContain('https://example.org/guide')
+  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('普通说明')
+})

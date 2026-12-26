@@ -693,4 +693,4 @@ export {
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
-export { livePost } from './live-post.js'
+export { livePost, liveReplyParts, liveReplyText } from './live-post.js'

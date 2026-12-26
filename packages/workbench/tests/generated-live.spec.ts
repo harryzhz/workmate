@@ -139,13 +139,14 @@ describe('generated Live answers', () => {
     await expect(pending).rejects.toThrow()
   }, 15000)
 
-  it('sends one short native link with no session, credentials or navigation parameters', () => {
+  it('keeps full text and sends one native link with no session, credentials or navigation parameters', () => {
     const id = 'a'.repeat(32)
     const { content } = livePost('https://example.org/private?secret=bad', id, '简短结论'.repeat(200)).zh_cn
-    expect(content).toHaveLength(2)
-    expect(content[0]![0]!.text.length).toBeLessThanOrEqual(140)
-    const link = content[1]![0]!
-    expect(link).toMatchObject({ tag: 'a', text: '打开交互' })
+    expect(content).toHaveLength(3)
+    expect(content[1]).toEqual([{ tag: 'hr' }])
+    expect(content[0]![0]).toEqual({ tag: 'md', text: '简短结论'.repeat(200) })
+    const link = content[2]![0]!
+    expect(link).toMatchObject({ tag: 'a', text: '打开 Live 交互' })
     const target = new URL('href' in link ? link.href : '')
     expect(target.origin + target.pathname).toBe('https://applink.feishu.cn/client/web_url/open')
     expect(target.searchParams.get('mode')).toBe('sidebar-semi')
@@ -273,7 +274,7 @@ describe('generated Live answers', () => {
         empty: false, replyMode: 'reply', text: '测量' }).catch(error => error)
       await started.promise
       const post = send.mock.calls[0]![0].post as ReturnType<typeof livePost>
-      const link = post.zh_cn.content[1]![0]!
+      const link = post.zh_cn.content[2]![0]!
       const id = new URL(new URL('href' in link ? link.href : '').searchParams.get('url')!).hash.slice(1)
       const recall = (who: string, messageId: string) => registry.handleMessageRecalled(who,
         transport as unknown as LarkBotTransport, { messageId, chatId: msg.chatId } as never,

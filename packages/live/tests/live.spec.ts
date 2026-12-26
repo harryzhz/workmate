@@ -323,6 +323,6 @@ describe('Live proposal boundary', () => {
     expect(publicReply(fence({ v: 9 }))).toContain('不完整')
     const long = '摘要'.repeat(4000)
     expect(publicReply(long)).toBe(long)
-    expect(publicReply(long + '\n' + fence(plan)).length).toBeLessThanOrEqual(2000)
+    expect(publicReply(long + '\n' + fence(plan))).toBe(long)
   })
 })

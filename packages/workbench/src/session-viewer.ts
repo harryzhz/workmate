@@ -683,6 +683,7 @@ export class LarkSessionViewerService {
   constructor(
     private readonly ctx: Context,
     private readonly store: LarkBridgeStore,
+    private readonly invalidateLive?: (all: boolean) => void,
   ) {}
 
   attachToHost(): void {
@@ -779,6 +780,7 @@ export class LarkSessionViewerService {
    * changes or secret rotation, disposing any peers that are no longer allowed.
    */
   invalidateAccess(disposeAllPeers = false): void {
+    this.invalidateLive?.(disposeAllPeers)
     this.remoteAccess()?.invalidate()
     for (const [sid, entry] of [...this.peers.entries()]) {
       if (disposeAllPeers || !this.canViewSession(sid)) {

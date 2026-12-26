@@ -13,6 +13,7 @@ export interface Answer extends LiveSnapshot {
   program: string
   state: object
   message: string
+  preceding?: string[]
   expires: number
 }
 
@@ -38,6 +39,11 @@ export class AnswerRepository {
     return undefined
   }
 
+  highestSeq(session: string) {
+    const row = this.db.prepare('SELECT MAX(seq) AS seq FROM live_answers WHERE session=?').get(session)
+    return Number(row?.seq ?? -1)
+  }
+
   locate(session: string, seq: number) {
     const row = this.db.prepare('SELECT id FROM live_answers WHERE session=? AND seq=? AND expires>?')
       .get(session, seq, Date.now())
@@ -45,7 +51,8 @@ export class AnswerRepository {
   }
 
   revoke(bot: string, message: string) {
-    return this.db.prepare('DELETE FROM live_answers WHERE bot=? AND (source=? OR message=?) RETURNING id')
-      .all(bot, message, message)
+    return this.db.prepare(`DELETE FROM live_answers WHERE bot=? AND (source=? OR message=? OR
+      EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value=?)) RETURNING id`)
+      .all(bot, message, message, message)
   }
 }

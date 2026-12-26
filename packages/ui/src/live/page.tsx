@@ -1,21 +1,13 @@
 import { createRoot } from 'react-dom/client'
-import type { LiveResponse } from '@workmate/live'
-import { Program } from './Program.js'
+import { Sidebar } from './Sidebar.js'
 import { LIVE_CSS } from '../styles/live.js'
 
-// The fragment identifies this public answer only. No Owner cookie or console API.
+// Remove the optional limited grant before mounting. The remaining address shares one answer.
 const root = createRoot(document.querySelector('main')!)
+let generation = 0
 function mount() {
-  const id = location.hash.slice(1)
-  async function request(body: object, signal: AbortSignal): Promise<LiveResponse> {
-    const response = await fetch('/workmate-live', {
-      method: 'POST', credentials: 'omit', signal,
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, id }),
-    })
-    if (!response.ok) throw Error('Live unavailable')
-    return response.json()
-  }
-
+  const [id = '', ticket, extra] = location.hash.slice(1).split('~')
+  if (location.hash.includes('~')) history.replaceState(null, '', location.pathname + '#' + id)
   root.render(<>
     <style>{`
       :root {
@@ -32,7 +24,7 @@ function mount() {
       main { padding: clamp(16px, 4vw, 44px); max-width: 800px; margin-inline: auto; }
       ${LIVE_CSS}
     `}</style>
-    <Program key={id} request={request} sidebar />
+    <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />
   </>)
 }
 

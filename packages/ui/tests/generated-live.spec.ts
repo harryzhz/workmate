@@ -3,6 +3,7 @@ import { act, createElement } from 'react'
 import { expect, it, vi } from 'vitest'
 import type { LiveSnapshot } from '@workmate/live'
 import { Program } from '../src/live/Program.js'
+import { Sidebar } from '../src/live/Sidebar.js'
 
 function setupWindow() {
   const win = createWindow('<html><body><main></main></body></html>')
@@ -104,3 +105,66 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
     vi.unstubAllGlobals()
   }
 })
+
+it.each(['recalled', 'offline', 'edited', 'denied', 'read-offline', 'read-edited', 'read-recalled'])(
+  'keeps the active sidebar mounted until a preview is confirmed (%s)', async reason => {
+    const { win } = setupWindow()
+    const { createRoot } = await import('react-dom/client')
+    const root = createRoot(document.querySelector('main')!)
+    const hold = Promise.withResolvers<object>()
+    let next: string | undefined = 'second'
+    const snapshot = (view = 'first', value = 1) => ({
+      tree: { tag: 'button', attrs: {}, style: {}, children: [],
+        control: { id: 'add', kind: 'button', label: view + ' ' + value, disabled: false } },
+      summary: '',
+    })
+    const delayed = vi.fn(async () => hold.promise)
+    const readPending = reason.startsWith('read-')
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { op, view, cursor, candidate } = JSON.parse(String(init.body))
+      if (op === 'follow') return Response.json({ watch: 'watch', expires: Date.now() + 60000 })
+      if (op === 'preview') return Response.json(candidate === 'third' && !readPending
+        ? await delayed() : { snapshot: snapshot(candidate) })
+      if (op === 'read' && candidate) return Response.json(candidate === 'third' && readPending
+        ? await delayed() : { snapshot: snapshot(candidate), watch: 'watch-' + candidate })
+      if (op === 'leave') return Response.json({})
+      const n = Number(cursor ?? 1) + (op === 'act' ? 1 : 0)
+      return Response.json({ snapshot: snapshot(view, n), cursor: String(n), next: view === next ? undefined : next })
+    })
+    const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
+    const refresh = () => act(async () => { win.dispatchEvent(new win.Event('focus')) })
+    try {
+      await act(async () => root.render(createElement(Sidebar, { id: 'first', ticket: 'fixture' })))
+      await act(async () => button('second 1').click())
+      next = 'third'
+      await refresh()
+      const active = button('second 2')
+      expect(active).toBeDefined()
+      await act(async () => button('查看新题').click())
+      expect(delayed).toHaveBeenCalledOnce()
+      expect(button('second 2')).toBe(active)
+      if (reason.endsWith('edited')) await act(async () => active.click())
+      next = undefined
+      await act(async () => {
+        if (reason.endsWith('offline')) hold.reject(Error('connection lost'))
+        else if (reason === 'denied') hold.resolve({ ended: true, unavailable: true })
+        else if (reason === 'read-edited') hold.resolve({ watch: 'late', snapshot: snapshot('third') })
+        else hold.resolve(reason === 'edited' ? { snapshot: snapshot('third') } : {})
+      })
+      if (reason === 'denied') {
+        expect(document.body.textContent).toContain('跟随已结束')
+        expect(button('first 1')).toBeDefined()
+        return
+      }
+      next = 'fourth'
+      await refresh()
+      expect(button(reason.endsWith('edited') ? 'second 3' : 'second 2')).toBe(active)
+      expect(button('暂停跟随')).toBeDefined()
+      await act(async () => button('查看新题').click())
+      expect(button('fourth 1')).toBeDefined()
+    } finally {
+      await act(async () => root.unmount())
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
