@@ -206,7 +206,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
         optionIndex: 1,
       },
     })
-    expect(okClick?.toastType).toBe('success')
+    expect(okClick).toMatchObject({ toastType: 'success', toast: '已收到你的回答' })
     expect(okClick?.card).toBeDefined()
     expect((okClick?.card as { header?: { template?: string } }).header?.template).toBe('green')
     expect(JSON.stringify(okClick?.card)).toContain('严谨模式')
@@ -229,7 +229,7 @@ describe('FeishuAskUserService interactive AskUser closed loop', () => {
         optionIndex: 0,
       },
     })
-    expect(repeatClick?.toastType).toBe('info')
+    expect(repeatClick).toMatchObject({ toastType: 'info', toast: '回答已提交，请勿重复提交' })
     expect(repeatClick?.card).toBeDefined()
 
     // Second Feishu question: multi-question + multi-select + required + button name fallback
@@ -1218,6 +1218,113 @@ it('releases CLI wait once, leaves the original card alone and resumes the same 
   service.dispose()
 })
 
+it.each(['cli', 'native'] as const)('only counts a delivered pending card for its own execution (%s)', async source => {
+  const { service, fake, host, input, getExecutingTurnContext } = memberQuestion({ activeTurnIds: ['turn'] })
+  Object.assign(host, { defaultTimeoutMs: 5000 })
+  const current = getExecutingTurnContext()
+  const result = source === 'cli' ? service.requestForSession(input) : fake.dispatchWaterfall(
+    'user-questions/request', { agent: { session: { id: 's1' } }, questions: input.questions },
+    async () => ({ answers: [] }),
+  ).catch(error => ({ status: error.code, message: error.message }))
+  await vi.advanceTimersByTimeAsync(1)
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
+  await vi.advanceTimersByTimeAsync(4999)
+  expect(await result).toMatchObject({
+    status: source === 'cli' ? 'pending' : 'ASK_PENDING', message: expect.stringMatching(/已送达.*不再.*等待.*<no_reply\/>/),
+  })
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toEqual({ delivered: true })
+  expect(service.pendingQuestionForTurn('s1', 'other')).toBeUndefined()
+  expect(service.pendingQuestionForTurn('other', 'turn')).toBeUndefined()
+  for (const patch of [{ steered: true }, { executionId: 'next' }, { activeTurnIds: ['first', 'turn'] }]) {
+    getExecutingTurnContext.mockReturnValueOnce({ ...current, ...patch })
+    expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
+  }
+  service.cancelMatching({ sessionId: 's1' })
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toBeUndefined()
+  expect(host.sendOriginCard).toHaveBeenCalledOnce()
+  service.dispose()
+})
+
+it.each(['failed', 'missing', 'slow'])('keeps the console path until a valid card receipt (%s)', async mode => {
+  const { service, host, input } = memberQuestion({ activeTurnIds: ['turn'] })
+  const receipt = Promise.withResolvers<{ messageId: string }>()
+  if (mode === 'failed') host.sendOriginCard.mockRejectedValueOnce(new Error('unavailable'))
+  else if (mode === 'missing') host.sendOriginCard.mockResolvedValueOnce({ messageId: '  ' })
+  else host.sendOriginCard.mockReturnValueOnce(receipt.promise)
+  const result = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  const pending = await result
+  expect(pending.message).toContain('控制台')
+  expect(pending.message).not.toContain('原卡')
+  expect(pending.message).not.toContain('<no_reply/>')
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toMatchObject({
+    delivered: false, notice: expect.stringContaining(mode === 'slow' ? '未确认' : '失败'),
+  })
+  if (mode === 'slow') {
+    receipt.resolve({ messageId: 'om_ask' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(service.pendingQuestionForTurn('s1', 'turn')).toEqual({ delivered: true })
+  }
+  service.dispose()
+})
+
+it('keeps a second failed delivery visible even when the first card has a receipt', async () => {
+  const { service, host, input } = memberQuestion({ activeTurnIds: ['turn'] })
+  const first = service.requestForSession(input)
+  host.sendOriginCard.mockRejectedValueOnce(new Error('offline'))
+  const second = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(5000)
+  await Promise.all([first, second])
+  expect(service.pendingQuestionForTurn('s1', 'turn')).toMatchObject({
+    delivered: false, notice: expect.stringContaining('失败'),
+  })
+  service.dispose()
+})
+
+it('acknowledges a skip without claiming to have received an answer', async () => {
+  vi.useFakeTimers()
+  const { service, input, click } = lateFixture()
+  const req = service.requestForSession(input)
+  await vi.advanceTimersByTimeAsync(0)
+  const action = click(service.listPending()[0]!.id)
+  const skip = { ...action, actionValue: { ...action.actionValue, mode: 'skip' } }
+  const response = await service.handleCardAction(skip)
+  expect(response?.toast).toBe('已跳过本次提问')
+  expect(JSON.stringify(response?.card)).toContain('已跳过')
+  expect((await req).status).toBe('skipped')
+  expect((await service.handleCardAction(skip))?.toast).toBe('跳过请求已提交，请勿重复提交')
+  service.dispose()
+})
+
+it('keeps the form on rejection, ignores duplicate and stale callbacks, and patches once on admission', async () => {
+  const { service, host, wait } = memberQuestion()
+  const action = await wait()
+  host.resumeQuestion.mockImplementationOnce(job => { job.onRejected(); return true })
+  expect(await service.handleCardAction(action)).toEqual({
+    toast: '暂未送达，请稍后在这张卡上重试。', toastType: 'warning',
+  })
+  expect(service.listPending()[0]?.queued).toBeUndefined()
+  const skip = { ...action, actionValue: { ...action.actionValue, mode: 'skip' } }
+  expect(await service.handleCardAction(skip)).toEqual({ toast: '已提交跳过请求，无需重复操作', toastType: 'info' })
+  expect((await service.handleCardAction(action))?.toast).toBe('跳过请求已提交，请勿重复提交')
+  host.resumeQuestion.mock.calls[0]![0].onAccepted()
+  expect(host.patchOriginCard).not.toHaveBeenCalled()
+  const job = host.resumeQuestion.mock.calls[1]![0]
+  job.onRejected()
+  expect(service.listPending()[0]?.resumeError).toContain('重新提交')
+  expect(host.patchOriginCard).not.toHaveBeenCalled()
+  expect((await service.handleCardAction(action))?.toast).toBe('已提交，无需重复操作')
+  job.onAccepted()
+  expect(host.patchOriginCard).not.toHaveBeenCalled()
+  const accepted = host.resumeQuestion.mock.calls[2]![0]
+  accepted.onAccepted()
+  accepted.onAccepted()
+  expect(host.patchOriginCard).toHaveBeenCalledOnce()
+  expect(JSON.stringify(host.patchOriginCard.mock.calls[0])).toContain('已收到你的回答')
+  expect(service.listPending()).toHaveLength(0)
+  service.dispose()
+})
+
 it('revalidates the actual card, actor and binding and only accepts one Owner/Feishu answer during name lookup', async () => {
   vi.useFakeTimers()
   const { service, host, input, click } = lateFixture()
@@ -1257,11 +1364,13 @@ it('restores a continued card across restart, survives admission failure, and ne
   expect(restored.listPending()[0]).toMatchObject({ id, cardMessageId: 'om_ask', mode: 'continued' })
   expect(host.sendOriginCard).toHaveBeenCalledTimes(1)
   host.resumeQuestion.mockReturnValueOnce(false)
-  expect((await restored.handleCardAction(click(id)))?.toast).toContain('重试')
+  expect((await restored.handleCardAction(click(id)))?.toast).toBe('暂未送达，请稍后在这张卡上重试。')
   expect(restored.listPending()).toHaveLength(1)
   expect(host.onInteractionSettled).not.toHaveBeenCalled()
   host.store.upsertBinding({ ...binding, sessionId: 'other' })
-  expect((await restored.handleCardAction(click(id)))?.toastType).toBe('warning')
+  expect(await restored.handleCardAction(click(id))).toMatchObject({
+    toastType: 'warning', toast: expect.stringMatching(/原会话已失效.*重新提问/),
+  })
   expect(host.resumeQuestion).toHaveBeenCalledTimes(1)
   expect(restored.listPending()).toHaveLength(0)
   restored.dispose()
@@ -1274,7 +1383,11 @@ it('keeps a queued claim until followup admission, retries on rejection, cancels
   const first = service.requestForSession(input)
   await vi.advanceTimersByTimeAsync(5000)
   const id = (await first).questionId!
-  expect((await service.handleCardAction(click(id)))?.toast).toContain('排队')
+  const submitted = await service.handleCardAction(click(id))
+  expect(submitted).toEqual({ toast: '已提交，无需重复操作', toastType: 'info' })
+  expect((await service.handleCardAction(click(id)))?.toast).toBe('回答已提交，请勿重复提交')
+  expect(host.resumeQuestion).toHaveBeenCalledOnce()
+  expect(host.patchOriginCard).not.toHaveBeenCalled()
   const job = host.resumeQuestion.mock.calls[0]![0]
   expect(job.canSubmit()).toBe(true)
   expect(service.listPending()[0]?.queued).toBe(true)
@@ -1425,7 +1538,7 @@ it.each([
   if (by === 'owner') {
     expect(service.answerFromOwnerWeb(next.id, { answers: [{ id: 'q', selected: ['青色'] }] }).ok).toBe(true)
   } else {
-    expect((await answer('ou_peer'))?.toastType).toBe(late ? 'info' : 'success')
+    expect(await answer('ou_peer')).toMatchObject({ toastType: 'success', toast: '已收到你的回答' })
   }
   expect((await second).status).toBe(late ? 'pending' : 'answered')
   expect(service.listRecent()[0]).toMatchObject({ id: next.id, status: 'answered' })
@@ -1588,7 +1701,8 @@ it.each(['sync', 'discard', 'restart', 'cancel'] as const)(
     await vi.advanceTimersByTimeAsync(5000)
     await expired
     const id = service.listPending()[0]!.id
-    await service.handleCardAction(click(id))
+    const result = await service.handleCardAction(click(id))
+    expect(result?.toast).toBe(when === 'sync' ? '已收到你的回答' : '已提交，无需重复操作')
     expect(answer).toHaveBeenCalledOnce()
     if (when === 'restart') {
       service.dispose()

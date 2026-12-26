@@ -17,5 +17,3 @@ export function createQuestionWait(parent: AbortSignal) {
     },
   }
 }
-
-export const QUESTION_PENDING_NOTICE = '\n请在原提问卡片上回复，收到答案后继续处理。'

@@ -4,6 +4,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { isQuestionReceipt, watchQuestionAdmission, withdrawQueuedAnswer } from './question-admission.js'
 import { loadSessionEventsForRecovery } from './turn-recovery.js'
 import {
+  SILENT_REPLY_SENTINEL,
   buildAskUserPresentation,
   buildAskUserStatusCard,
   parseAskUserFormSubmission,
@@ -28,6 +29,7 @@ import {
   isStrictApprovalQuestionBatch,
   normalizeAskUserQuestions,
   type FeishuAskUserServiceHost,
+  type PendingQuestionDelivery,
   type PendingUserQuestionView,
   type ResolvedUserQuestionView,
 } from './ask-user-model.js'
@@ -51,6 +53,25 @@ export { DEFAULT_ASK_USER_TIMEOUT_MS } from '@workmate/channel-lark'
 
 const MAX_RECENT_QUESTIONS = 50
 const ASK_SUBMIT_BUTTON_NAME_RE = /^ask_submit_([a-zA-Z0-9_]+)$/
+
+function questionDelivery(record: WaitingQuestion): PendingQuestionDelivery {
+  if (record.cardDeliveryError) return { delivered: false, notice: '提问卡片发送失败，请在 WorkMate 控制台回复。' }
+  if (!record.cardMessageId?.trim()) return { delivered: false, notice: '提问卡片未确认送达，请在 WorkMate 控制台回复。' }
+  return { delivered: true }
+}
+
+const EXPIRED_SESSION = '原会话已失效，请在新对话中让数字伙伴重新提问。'
+const RETRY_SUBMISSION = '暂未送达，请稍后在这张卡上重试。'
+
+function duplicateToast(status: QuestionSubmission['status']): string {
+  return status === 'skipped' ? '跳过请求已提交，请勿重复提交' : '回答已提交，请勿重复提交'
+}
+
+function receivedAnswer(status: QuestionSubmission['status']): CardActionResult {
+  return status === 'skipped'
+    ? { toast: '已跳过本次提问', toastType: 'info' }
+    : { toast: '已收到你的回答', toastType: 'success' }
+}
 
 interface UserQuestionServiceLike {
   answer?: (agent: unknown, callId: string, answer: LarkAskUserAnswer) => boolean
@@ -390,7 +411,7 @@ export class FeishuAskUserService {
       }
       const sent = await this.host.sendOriginCard(origin, card)
       if (this.disposed) return
-      if (!sent.messageId) throw new Error('飞书没有返回卡片标识，请在控制台回复')
+      if (!sent.messageId?.trim()) throw new Error('飞书没有返回卡片标识，请在控制台回复')
       record.cardMessageId = sent.messageId
       if (record.settled) {
         const done = this.recent.find((r) => r.id === questionId)
@@ -451,10 +472,27 @@ export class FeishuAskUserService {
         rejectError: createCodedQuestionError('保存待答提问失败', 'ASK_ABORTED') })
       return
     }
-    const message = (record.cardDeliveryError ? '飞书投递失败，请在控制台回复。' : '原卡仍可作答。') +
-      '停止依赖答案的操作并结束本轮，不重问、不轮询。收到回复后自动续办。'
+    const delivery = questionDelivery(record)
+    const message = (delivery.delivered
+      ? `提问卡片已送达，原卡仍可作答。不再另发等待提醒或复述选项。仅当本轮只有这条输入、无中途补充且无新信息时，只输出 ${SILENT_REPLY_SENTINEL}。`
+      : delivery.notice) + '停止依赖答案的操作并结束本轮，不猜答案、不重问、不轮询。收到回复后按实际回答续办，跳过不代表授权。'
     this.releaseWait(record, { questionId: id, status: 'pending', answers: [], message },
       createCodedQuestionError(message, record.waitCallId ? 'ASK_TIMED_OUT' : 'ASK_PENDING'))
+  }
+
+  pendingQuestionForTurn(sessionId: string, activeTurnId: string): PendingQuestionDelivery | undefined {
+    const turn = this.host.getExecutingTurnContext(sessionId)
+    if (!turn?.executionId || turn.steered || turn.cancelSignal?.aborted ||
+        turn.activeTurnIds?.length !== 1 || turn.activeTurnIds[0] !== activeTurnId) return
+    let result: PendingQuestionDelivery | undefined
+    for (const record of this.pending.values()) {
+      if (record.view.sessionId !== sessionId || record.view.mode !== 'continued' ||
+          record.target.executionId !== turn.executionId || record.target.messageId !== turn.messageId) continue
+      result = questionDelivery(record)
+      // A delivered card must not hide a second question that failed to reach Feishu.
+      if (!result.delivered) return result
+    }
+    return result
   }
 
   hasPending(sessionId: string): boolean {
@@ -546,7 +584,8 @@ export class FeishuAskUserService {
                 ? '已超时'
                 : '已取消'
         return {
-          toast: `该提问已结束（${label}）`,
+          toast: done.questions.every(q => !q.intent) && (done.status === 'answered' || done.status === 'skipped')
+            ? duplicateToast(done.status) : `该提问已结束（${label}）`,
           toastType: 'info',
           card: buildAskUserStatusCard({
             questions: done.questions,
@@ -561,6 +600,7 @@ export class FeishuAskUserService {
       return { toast: '该提问已过期或已处理', toastType: 'info' }
     }
 
+    if (record.submission) return { toast: duplicateToast(record.submission.status), toastType: 'info' }
     const operatorLabel = sanitizeAskUserTextForCard(
       await this.resolveOperatorLabel(record, action.operatorOpenId), 60,
     )
@@ -703,14 +743,17 @@ export class FeishuAskUserService {
     if (record.view.mode === 'blocking' && Date.now() >= record.view.expiresAtMs) this.expireWait(record)
     const { view } = record
     if (record.settled || record.submission || this.pending.get(view.id) !== record) {
-      return { toast: '该提问已提交或已结束', toastType: 'warning' }
+      const status = record.settled ? this.recent.find(r => r.id === view.id)?.status : record.submission?.status
+      const duplicate = view.questions.every(q => !q.intent) && (status === 'answered' || status === 'skipped')
+      return { toast: duplicate ? duplicateToast(status) : '该提问已结束', toastType: 'warning' }
     }
     if (syncCard && !this.authorized(view, options?.operatorOpenId)) {
       return { toast: '当前无权作答', toastType: 'warning' }
     }
     if (!isQuestionCurrent(this.host.store, record)) {
       this.cancel(record)
-      return { toast: '原会话已失效，请在当前会话重新发起提问', toastType: 'warning' }
+      const toast = view.questions.some(q => q.intent) ? '原会话已失效，请在当前会话重新发起提问' : EXPIRED_SESSION
+      return { toast, toastType: 'warning' }
     }
     if (isStrictApprovalQuestionBatch(view.questions)) {
       const [answer] = answers
@@ -741,9 +784,10 @@ export class FeishuAskUserService {
       syncCard && settled
         ? this.buildStatusCardForRecord(record, status, answers, operatorLabel, settled.resolvedAtMs)
         : undefined
-    return status === 'skipped'
-      ? { toast: '已跳过本次提问', toastType: 'info', ...(card ? { card } : {}) }
-      : { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success', ...(card ? { card } : {}) }
+    const feedback = status === 'answered' && record.view.questions.some(q => q.intent)
+      ? { toast: '已提交回答，数字伙伴将继续处理', toastType: 'success' as const }
+      : receivedAnswer(status)
+    return card ? { ...feedback, card } : feedback
   }
 
   private rejectDelivery(record: PendingQuestionRecord, submission: QuestionSubmission): void {
@@ -859,11 +903,19 @@ export class FeishuAskUserService {
     const canSubmit = () => !this.disposed && this.pending.get(id) === record &&
       record.submission === submission && isQuestionCurrent(this.host.store, record) &&
       (!submission.operatorOpenId || this.authorized(view, submission.operatorOpenId))
-    const queued = { toast: '回答已排队，将在原会话继续处理', toastType: 'info' } as const
-    const retry = { toast: '原会话暂未受理，请稍后在此卡重试', toastType: 'warning' } as const
+    // Both dispatchers may synchronously acknowledge or reject before returning.
+    const feedback = (): CardActionResult => {
+      if (record.settled) {
+        const status = this.recent.find(r => r.id === id)?.status
+        if (status === 'answered' || status === 'skipped') return receivedAnswer(status)
+        return { toast: EXPIRED_SESSION, toastType: 'warning' }
+      }
+      if (record.submission !== submission) return { toast: RETRY_SUBMISSION, toastType: 'warning' }
+      return { toast: submission.status === 'skipped' ? '已提交跳过请求，无需重复操作' : '已提交，无需重复操作', toastType: 'info' }
+    }
     try {
       if (canSubmit() && this.tryNative(record, submission)) {
-        return record.submission === submission ? queued : retry
+        return feedback()
       }
       const answeringMember = canSubmit() ? selfAnsweredMember(this.host.store, record, submission) : undefined
       this.persist(record)
@@ -880,12 +932,12 @@ export class FeishuAskUserService {
         },
         onRejected: () => this.rejectDelivery(record, submission),
         onAccepted: (previous) => this.acceptDelivery(record, submission, previous),
-      })) return queued
+      })) return feedback()
     } catch (err) {
       this.recordAudit(botId, chatId, sessionId, `晚答续办失败：${sanitizeAskUserTextForCard(String(err), 120)}`, true)
     }
     this.rejectDelivery(record, submission)
-    return retry
+    return feedback()
   }
 
   private settlePending(

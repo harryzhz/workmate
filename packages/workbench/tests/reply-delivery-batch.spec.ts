@@ -238,6 +238,58 @@ function createHarness(options: {
 }
 
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
+  it('closes a pending question’s activity bubble without a misleading silent notice', async () => {
+    const h = createHarness()
+    const item = h.makeItem({ trigger: 'active-thread' })
+    const finish = vi.fn(async () => {})
+    item.activeTurn.sessionId = 'sess_1'
+    item.activeTurn.cotController = { finish } as never
+    Object.assign(h.host, { pendingQuestionForTurn: () => ({ delivered: true }) })
+    await h.delivery.closeBatchCot([item], 'silent')
+    expect(finish).toHaveBeenCalledExactlyOnceWith('done', {})
+  })
+
+  it.each([
+    ['mention', ''], ['p2p', '<no_reply/>'], ['active-thread', ''], ['mention', '<no_reply/>'],
+  ] as const)('counts the question card itself as the reply without a fallback (%s, %s)', async (trigger, replyText) => {
+    const h = createHarness()
+    const item = h.makeItem({ trigger })
+    const pending = vi.fn(() => ({ delivered: true }))
+    Object.assign(h.host, { pendingQuestionForTurn: pending })
+    const result = await h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [item], effectiveDecision: item.decision, replyText, startedMs: Date.now(),
+    })
+    expect(pending).toHaveBeenCalledWith('sess_1', item.activeTurn.id)
+    expect(h.transport.sendReply).not.toHaveBeenCalled()
+    expect(h.mocks.markBindingReplied).toHaveBeenCalledOnce()
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'reply', summary: expect.stringContaining('提问卡片已送达，等待回答'),
+    }))
+    expect(h.mocks.recordMetric).toHaveBeenCalledWith(expect.objectContaining({ kind: 'replied' }))
+    expect(h.mocks.logger.warn).not.toHaveBeenCalled()
+    expect(result).toEqual({ dispose: false, archive: false })
+  })
+
+  it.each([
+    ['progress', '已完成检查，请在原卡回答。风险仍存在。'],
+    ['final', '已收到回答，已完成验证。'],
+    ['batch', UNEXPECTED_SILENT_SENTINEL_FALLBACK],
+    ['unconfirmed', '提问卡片未确认送达，请在控制台回复。'],
+  ])('preserves useful content, unrelated messages and delivery guidance (%s)', async (mode, expected) => {
+    const h = createHarness()
+    const item = h.makeItem()
+    const batchItems = mode === 'batch' ? [h.makeItem({ messageId: 'om_other' }), item] : [item]
+    Object.assign(h.host, { pendingQuestionForTurn: () =>
+      mode === 'unconfirmed' ? { delivered: false, notice: expected } : { delivered: true } })
+    await h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems, effectiveDecision: item.decision, startedMs: Date.now(),
+      replyText: mode === 'batch' || mode === 'unconfirmed' ? '<no_reply/>' : expected!,
+    })
+    expect(h.transport.sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: expected }))
+  })
+
   it.each(['live', 'recall', 'cancel', 'other-topic', 'other-chat', 'recall-tail', 'stop-tail'])('checks the live topic source after sending to a stale tail (%s)', async mode => {
     const h = createHarness()
     const recordReplyDelivery = vi.fn(async (_input: unknown) => undefined)

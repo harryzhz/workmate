@@ -37,6 +37,7 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
     expect(card.header.title.content).toContain('发布方式')
 
     const serialized = JSON.stringify(card)
+    expect(serialized).toContain('在这张卡片上回答即可，稍后也能提交。')
     expect(serialized).toContain('[单选]')
     expect(serialized).not.toContain('demo@example.com')
     expect(serialized).not.toContain('13800138000')
@@ -214,6 +215,7 @@ describe('Feishu Card JSON 2.0 AskUser cards and form parser', () => {
       elements: Array<Record<string, unknown>>
     }
     expect(form).toBeDefined()
+    expect(JSON.stringify(card)).toContain('在这张卡片上回答即可，稍后也能提交。')
     expect(form.elements.some((el) => el.tag === 'multi_select_static' && el.name === 'sel_0')).toBe(true)
     expect(form.elements.some((el) => el.tag === 'input' && el.name === 'custom_0')).toBe(true)
   })
@@ -251,6 +253,7 @@ it('redacts and escapes free text, preserves long descriptions and provides the 
   const { card, attachment } = buildAskUserPresentation({ questions: large, questionId: 'ask_big' })
   expect(Buffer.byteLength(JSON.stringify(card))).toBeLessThan(18_000)
   expect(JSON.stringify(card)).toContain('ask_big.txt')
+  expect(JSON.stringify(card)).toContain('在这张卡片上回答即可，稍后也能提交。')
   expect(attachment).toContain('尾部15')
   expect(attachment).toContain('选项 20')
   expect(attachment).not.toContain('secret_xyz')

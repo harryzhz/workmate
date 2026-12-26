@@ -105,6 +105,7 @@ interface FailureTargetContext {
 }
 
 interface BatchReplyOutcome {
+  readonly cardAlreadyDelivered: boolean
   readonly silencedItem: QueuedWorkerTurnItem | undefined
   readonly interceptedSilentSentinel: boolean
   readonly normalizedReply: string
@@ -125,29 +126,31 @@ interface DeliverBatchReplyParams {
 }
 
 function resolveBatchReplyOutcome(
-  batchItems: readonly QueuedWorkerTurnItem[],
-  replyText: string,
+  host: InboundPipelineHost,
+  { batchItems, replyText, acquired }: SettleBatchReplyInput,
   intermediateSentCount: number,
 ): BatchReplyOutcome {
   const allowSilentTurn = canSilenceTurnBatch(batchItems.map((i) => i.activeTurn))
   const silencedItem = allowSilentTurn
     ? batchItems.find((i) => i.activeTurn.silencedByControl)
     : undefined
+  const body = silencedItem ? '' : normalizeReplyText(replyText, { allowSilentSentinel: true })
+  const pending = !body && !silencedItem && batchItems.length === 1
+    ? host.pendingQuestionForTurn?.(acquired.sessionId, batchItems[0]!.activeTurn.id)
+    : undefined
+  const normalizedReply = pending?.delivered === false ? pending.notice : body
   const interceptedSilentSentinel =
+    !pending &&
     !silencedItem &&
     !allowSilentTurn &&
     intermediateSentCount === 0 &&
     isSilentReplySentinel(replyText)
-  const normalizedReply = silencedItem
-    ? ''
-    : normalizeReplyText(replyText, {
-        allowSilentSentinel: true,
-      })
   const hasFinalText = normalizedReply.length > 0
   const isSilentSkip =
-    (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
+    !pending && (Boolean(silencedItem) || (allowSilentTurn && !hasFinalText)) &&
     intermediateSentCount === 0
   return {
+    cardAlreadyDelivered: pending?.delivered === true,
     silencedItem,
     interceptedSilentSentinel,
     normalizedReply,
@@ -157,6 +160,7 @@ function resolveBatchReplyOutcome(
 }
 
 function buildBatchReplyAuditSummary(input: {
+  readonly cardAlreadyDelivered: boolean
   readonly intermediateSentCount: number
   readonly sendIntermediateMessages: boolean
   readonly hasFinalText: boolean
@@ -175,6 +179,10 @@ function buildBatchReplyAuditSummary(input: {
   ]
   const batchSuffix = replyTags.length > 0 ? `（${replyTags.join('；')}）` : ''
   const midTurnLabel = input.sendIntermediateMessages ? '过程消息' : '阶段回复'
+  if (input.cardAlreadyDelivered) {
+    const progress = input.intermediateSentCount ? `已发送 ${input.intermediateSentCount} 条${midTurnLabel}，` : ''
+    return progress + '提问卡片已送达，等待回答' + batchSuffix
+  }
   const replySummary =
     input.intermediateSentCount > 0
       ? `已发送 ${input.intermediateSentCount} 条${midTurnLabel}${input.hasFinalText ? ` + 最终回复 ${input.normalizedReplyLength} 字` : ''}`
@@ -308,6 +316,12 @@ export class TurnReplyDelivery {
         Boolean(item.activeTurn.cotId && item.activeTurn.cotMessageId),
     )
     if (withCot.length === 0) return
+    const turn = items.length === 1 ? items[0]!.activeTurn : undefined
+    if (status === 'silent' && turn?.sessionId && !turn.silencedByControl &&
+        this.host.pendingQuestionForTurn?.(turn.sessionId, turn.id)) {
+      await this.closeTurnCot(turn, 'done', options)
+      return
+    }
     const batchSilenceReason =
       status === 'silent'
         ? items.find((item) => item.activeTurn.silenceReason?.trim())?.activeTurn.silenceReason?.trim()
@@ -514,7 +528,6 @@ export class TurnReplyDelivery {
       acquired,
       batchItems,
       effectiveDecision,
-      replyText,
       startedMs,
       queueWaitMs = 0,
       execMs = 0,
@@ -541,7 +554,7 @@ export class TurnReplyDelivery {
       false,
     )
 
-    const outcome = resolveBatchReplyOutcome(batchItems, replyText, intermediateSentCount)
+    const outcome = resolveBatchReplyOutcome(this.host, input, intermediateSentCount)
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
       transport,
@@ -872,7 +885,7 @@ export class TurnReplyDelivery {
       input,
       latestItem,
       deliveryItem,
-      outcome: { normalizedReply, hasFinalText, interceptedSilentSentinel },
+      outcome: { normalizedReply, hasFinalText, interceptedSilentSentinel, cardAlreadyDelivered },
       intermediateSentCount,
       replySender,
       latencyMs,
@@ -895,7 +908,7 @@ export class TurnReplyDelivery {
     }
     let deliveredRouteKey = effectiveDecision.routeKey
     let sentReply: SendLarkReplyResult | undefined
-    if (hasFinalText || intermediateSentCount === 0) {
+    if (hasFinalText || (!cardAlreadyDelivered && intermediateSentCount === 0)) {
       const sendResult = await this.sendFinalBatchReplyOrHandleRecall(
         input,
         deliveryItem,
@@ -938,6 +951,7 @@ export class TurnReplyDelivery {
       durationMs: latencyMs,
       kind: 'reply',
       summary: buildBatchReplyAuditSummary({
+        cardAlreadyDelivered,
         intermediateSentCount,
         sendIntermediateMessages: effectiveDecision.sendIntermediateMessages,
         hasFinalText,
