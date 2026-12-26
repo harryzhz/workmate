@@ -9,13 +9,27 @@ const layout = new Set(['display', 'gridTemplateColumns', 'flexWrap', 'flexDirec
   'justifyContent', 'gap', 'padding', 'textAlign', 'fontWeight'])
 const invalid = (): never => { throw Error('Invalid Live view') }
 
+const paint = /^(?:none|currentColor|transparent|#[\da-f]{3,4}|#[\da-f]{6}|#[\da-f]{8})$/i
+const alpha = /^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?|\.\d{1,6})$/
+const dash = /^(?:none|\d{1,3}(?:[ ,]+\d{1,3}){0,11})$/
+
 function attributes(input: Record<string, unknown>, svg: boolean) {
   const out: Record<string, string | number> = {}
   for (const [key, value] of Object.entries(input)) {
-    if (svg && ['stroke', 'fill'].includes(key) && ['none', 'currentColor'].includes(String(value))) {
-      out[key] = String(value)
-    } else if ((svg ? geometry : layout).has(key) && (typeof value === 'number' || typeof value === 'string')) {
-      const str = String(value)
+    if (typeof value !== 'string' && typeof value !== 'number') continue
+    const str = String(value)
+    if (svg && ['stroke', 'fill'].includes(key)) {
+      if (!paint.test(str)) return invalid()
+      out[key] = str
+    } else if (!svg && key === 'color' && paint.test(str) && str.startsWith('#')) {
+      out[key] = str
+    } else if (svg && ['opacity', 'fillOpacity', 'strokeOpacity'].includes(key) && alpha.test(str)) {
+      out[key] = Number(str)
+    } else if (svg && key === 'textAnchor' && ['start', 'middle', 'end'].includes(str)) {
+      out[key] = str
+    } else if (svg && key === 'strokeDasharray' && dash.test(str)) {
+      out[key] = str
+    } else if ((svg ? geometry : layout).has(key)) {
       if (svg ? /^[0-9a-zA-Z., +\-]{1,2048}$/.test(str) : /^[a-zA-Z0-9. %\-]{1,64}$/.test(str)) out[key] = value
     }
   }

@@ -1,6 +1,24 @@
 import { createHash } from 'node:crypto'
 import { HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, liveRequest } from '@workmate/live'
-import type { LarkBotConfig } from '@workmate/channel-lark'
+import type { AgentDecision } from './session-coordinator.js'
+import type { InboundLarkMessage, LarkBotConfig, EffectiveRouterConfig } from '@workmate/channel-lark'
+
+export function directLive(bot: LarkBotConfig, msg: InboundLarkMessage, decision: AgentDecision) {
+  if (!bot.enabled || !bot.experimental?.live || msg.senderType !== 'user' || !msg.senderOpenId ||
+      msg.botId !== bot.id || msg.larkAppId !== bot.larkAppId || msg.localBusSynthetic ||
+      !['mention', 'p2p', 'active-thread'].includes(decision.trigger)) return undefined
+  return liveRequest(decision.userText)
+}
+
+// Called only after channel admission and multi-mention arbitration.
+export function routeLive(bot: LarkBotConfig, msg: InboundLarkMessage, decision: AgentDecision, router: EffectiveRouterConfig) {
+  const mode = directLive(bot, msg, decision)
+  if (!mode || mode === 'auto') return { decision, router }
+  return {
+    decision: { ...decision, steerMode: undefined, allowSilentEmptyReply: false, useCard: true },
+    router: { ...router, enabled: false, coalesceQueuedMessages: false },
+  }
+}
 
 // Public correlation label, never an access credential. Authorization stays with the Owner route.
 export function liveScope(bot: LarkBotConfig | undefined, sessionId: string): string | null {
@@ -24,7 +42,7 @@ export function liveReminder(bot: LarkBotConfig, sessionId: string | undefined, 
     'function view(s) { s.n ??= 0; return <section><h3>当前值 {s.n}</h3><button id="next" onClick={()=>s.n++}>下一步</button></section> }',
     '```',
     '仅在可直接发给提问人的最终回答使用 // live:publish，闭合围栏即发布，不在草稿或工具步骤中使用。',
-    '请按问题重新设计，不照搬示例。纯同步 JS + JSX。s 为本回答可变 JSON 状态，初始化用 ??=，事件只修改 s，每次自动重绘。支持数组、条件、map、自定义函数。标签 section/div/p/h3/strong/span/ul/li/table/tr/th/td、row（横排）、bar（value 为 0–100）、svg（viewBox，搭配 g/path/line/rect/circle/polyline/text）。可用 style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}。交互必须有唯一稳定英文 id，button onClick={()=>...}，input type="number" 或 "range" 需 label/value/min/max/step 和 onChange={v=>s.n=v}（直接传数字）。用按钮实现选择。不得使用浏览器 API、异步、导入、随机数或时间。程序完成后可继续补充文字。不要把源码写在围栏外。',
+    '请按问题重新设计，不照搬示例。纯同步 JS + JSX。s 为本回答可变 JSON 状态，初始化用 ??=，事件只修改 s，每次自动重绘。支持数组、条件、map、自定义函数。标签 section/div/p/h3/strong/span/ul/li/table/tr/th/td、row（横排）、bar（value 为 0–100）、svg（viewBox，搭配 g/path/line/rect/circle/polyline/text；fill、stroke 仅十六进制颜色、none、currentColor，支持 opacity、textAnchor、strokeDasharray，变化同时用文字标明）。可用 style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}。交互必须有唯一稳定英文 id，button onClick={()=>...}，input type="number" 或 "range" 需 label/value/min/max/step 和 onChange={v=>s.n=v}（直接传数字）。用按钮实现选择。不得使用浏览器 API、异步、导入、随机数或时间。程序完成后可继续补充文字。不要把源码写在围栏外。',
     '旧版积压推演仅在用户要求原采样回放或交接单时使用，显式交互优先新程序，不混用围栏。若已知起点、积压、单组处理速率、流入和目标，在同一条最终回答中先用简短文字给出结论、依据及假设，再输出下面的 Markdown 围栏。数据不全时只用文字说明缺项，不要编造。推演不调用发送或提问工具，不声称已执行。',
     '仅使用本次问题和可核实的采样。数字均为整数，速率单位为条/秒。groups 为用户选择或按目标推算的最少组数，cap 未设为 null。净速率=min(组数×单组速率,写入上限)−流入。上限不足时说明差额，只加组数无效。',
     '```' + LIVE_FENCE,

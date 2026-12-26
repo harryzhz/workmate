@@ -80,7 +80,7 @@ export class LiveService {
   async onCard(event: CardActionEvent): Promise<CardActionResult | undefined> {
     const { id, kind, action, revision, value } = event.actionValue
     if (kind !== 'live_answer') return undefined
-    const a = typeof id === 'string' ? this.repo.read(id) : undefined
+    const a = typeof id === 'string' ? await this.settled(id) : undefined
     if (!this.active(a) || event.botId !== a.bot || event.larkAppId !== a.app ||
         event.chatId !== a.chat || event.messageId !== a.message || event.operatorOpenId !== a.author) {
       return { toast: '仅原提问人可在有效原卡上操作。', toastType: 'warning' }
@@ -95,6 +95,12 @@ export class LiveService {
     return result.error ? { toast: result.error, toastType: 'warning' } : { toast: '已更新', toastType: 'success' }
   }
 
+  private async settled(id: string) {
+    const pending = this.writes.get(id)
+    if (pending) await pending
+    return this.repo.read(id)
+  }
+
   owner(session: string, seq: number, body: Record<string, unknown>) {
     return this.request(this.repo.locate(session, seq), body)
   }
@@ -107,6 +113,8 @@ export class LiveService {
   private async request(a: Answer | undefined, body: Record<string, unknown>): Promise<LiveResponse> {
     if (!this.active(a)) return { error: expired }
     if (body.op === 'read') return { snapshot: snapshot(a) }
+    if (a.locked) a = await this.settled(a.id)
+    if (!this.active(a)) return { error: expired }
     if (a.locked) return { error: uncertain }
     if (body.op === 'pair') {
       const pair = this.codes.get(a.id)

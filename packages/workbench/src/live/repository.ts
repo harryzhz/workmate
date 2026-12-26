@@ -56,7 +56,7 @@ export class AnswerRepository {
       .run(answer.id, answer.revision, Date.now()).changes === 1
   }
 
-  commit(next: Answer, previous = next.revision - 1) {
+  commit(next: Answer, previous: number) {
     const result = this.db.prepare(`UPDATE live_answers SET pending=0, revision=?, seq=?, payload=?
       WHERE id=? AND revision=? AND pending=1 AND expires>?`)
       .run(next.revision, next.seq, JSON.stringify(next), next.id, previous, Date.now())

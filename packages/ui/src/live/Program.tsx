@@ -34,8 +34,27 @@ function render(n: LiveNode, act: Act, blocked: boolean, key: string): ReactNode
   const tag = n.tag === 'row' ? 'div' : n.tag
   const items = n.children.map((item, i) => render(item, act, blocked, key + '.' + i))
   const children = tag === 'table' ? <tbody>{items}</tbody> : items
-  return createElement(tag, { key, ...n.attrs, style: n.style,
+  const style = n.style.color ? { ...n.style,
+    color: 'color-mix(in srgb, ' + n.style.color + ' 65%, var(--dsw-alias-label-primary))' } : n.style
+  return createElement(tag, { key, ...n.attrs, style,
     className: n.tag === 'row' ? 'wm-live-actions' : undefined }, children)
+}
+
+function downloadResult(view: LiveSnapshot) {
+  function describe(n: LiveNode): string {
+    if (typeof n === 'string') return n
+    if (n.control) return n.control.kind === 'button' ? '' : n.control.label + ' ' + n.control.value
+    if (n.tag === 'bar') return n.attrs.value + '%'
+    const inline = n.children.every(child => typeof child === 'string')
+    return n.children.map(describe).filter(Boolean).join(inline ? '' : n.tag === 'tr' ? ' · ' : '\n')
+  }
+  const body = ['WorkMate Live', describe(view.tree), '', '初始说明', view.summary].join('\n')
+  const url = URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' }))
+  const link = document.createElement('a')
+  link.download = 'workmate-live.txt'
+  link.href = url
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 export function Program({ request, sidebar }: { request: Request; sidebar?: boolean }) {
@@ -113,9 +132,12 @@ export function Program({ request, sidebar }: { request: Request; sidebar?: bool
           placeholder="8 位编辑码" onChange={e => enter(e.target.value)} /></label>
       <button type="submit" disabled={busy || code.length !== 8}>确认</button>
     </form>}
-    {view && sidebar && <p>{view.summary.replace(/\*\*([^*]+)\*\*/g, '$1')}</p>}
+    {view && sidebar && <p><small>初始说明 · </small>{view.summary.replace(/\*\*([^*]+)\*\*/g, '$1')}</p>}
     {view && <div className="wm-program-view" key={view.revision}>
       {render(view.tree, act, busy || !!view.locked || !grant, 'root')}
+    </div>}
+    {view && !sidebar && <div className="wm-live-actions">
+      <button type="button" disabled={busy || view.locked} onClick={() => downloadResult(view)}>导出当前结果</button>
     </div>}
     {!view && !notice && <small>正在连接原卡…</small>}
     {(view?.locked || notice) && <div role="status" className="wm-live-row">

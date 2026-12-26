@@ -1,4 +1,4 @@
-import { liveRequest } from '@workmate/live'
+import { directLive } from '../live.js'
 import { LiveStream } from '../live/stream.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
@@ -101,9 +101,8 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
   const isSuppressed = () => isSilenced() || isBatchCancelled()
 
   const { msg } = latestItem
-  const liveStream = host.liveAnswers && bot.experimental?.live && batchItems.length === 1 &&
-    ['mention', 'p2p', 'active-thread'].includes(decision.trigger) && msg.senderType === 'user' &&
-    msg.botId === bot.id && msg.larkAppId === bot.larkAppId && liveRequest(decision.userText) === 'explicit'
+  const liveStream = host.liveAnswers && batchItems.length === 1 &&
+    directLive(bot, msg, decision) === 'explicit' && transport.state?.cardCallback?.status !== 'missing'
     ? new LiveStream({
       service: host.liveAnswers, bot, msg, session: sessionId, transport, replyMode: decision.replyMode,
       signal: cancelSignal, suppressed: () => isSuppressed() || host.isDisposed(),

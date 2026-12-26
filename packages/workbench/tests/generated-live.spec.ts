@@ -6,7 +6,7 @@ import { evaluateLive } from '../src/live/sandbox.js'
 import { LiveStream } from '../src/live/stream.js'
 import { LiveService } from '../src/live/service.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
-import { liveReminder } from '../src/live.js'
+import { liveReminder, routeLive } from '../src/live.js'
 
 const program = `function view(s) {
   s.pos ??= 0
@@ -47,7 +47,7 @@ async function setup() {
 describe('generated Live answers', () => {
   it('recognizes direct prefixes only and strips complete and truncated guest programs', () => {
     for (const s of ['/live 调一下', ' 交互演示：试试', '交互演示:试试']) expect(liveRequest(s)).toBe('explicit')
-    for (const s of ['/lively', '> /live 示例', '讲讲 /live', '```\n/live 示例']) expect(liveRequest(s)).toBe('auto')
+    for (const s of ['/lively', '    /live 示例', '> /live 示例', '讲讲 /live', '```\n/live 示例']) expect(liveRequest(s)).toBe('auto')
     expect(liveRequest('/live')).toBe('empty')
     expect(liveReminder(bot as never, 'session', 'mention', '/live 调一下')).toContain('必须生成')
     expect(readProgram(raw)).toBe(program)
@@ -56,6 +56,35 @@ describe('generated Live answers', () => {
     expect(readProgram(raw.slice(0, -2))).toBeUndefined()
     expect(publicReply(raw.slice(0, -2))).toBe('从起点开始。')
     expect(publicReply(raw + '\n补充')).toBe('从起点开始。\n\n补充')
+  })
+
+  it('routes only explicit, authorized human requests into an independent non-silent turn', () => {
+    const router = { enabled: true, coalesceQueuedMessages: true }
+    const route = (text: string, trigger = 'mention', source = msg) => routeLive(bot as never, source, {
+      userText: text, trigger, steerMode: 'auto', allowSilentEmptyReply: true, useCard: false,
+    } as never, router as never)
+    for (const text of ['/live', '/live 调整', '交互演示：调一下']) {
+      expect(route(text, 'active-thread')).toMatchObject({
+        router: { enabled: false, coalesceQueuedMessages: false },
+        decision: { steerMode: undefined, allowSilentEmptyReply: false, useCard: true },
+      })
+    }
+    expect(route('/live x', 'listener').router).toBe(router)
+    expect(route('/live x', 'mention', { ...msg, senderType: 'bot' }).router).toBe(router)
+    expect(route('> /live x').router).toBe(router)
+    expect(route('普通问题').router).toBe(router)
+  })
+
+  it('retains safe drawing properties and rejects active paint references', async () => {
+    const paint = '#' + '4b82ce'
+    const draw = (fill: string) => 'function view(){return <section><svg viewBox="0 0 100 100">' +
+      '<circle fill="' + fill + '" opacity="0.25" strokeDasharray="4 3" />' +
+      '<text textAnchor="middle">位置</text></svg><button id="a" onClick={()=>0}>试试</button></section>}'
+    const { tree } = await evaluateLive(draw(paint), {})
+    expect(tree).toMatchObject({ children: [{ children: [
+      { attrs: { fill: paint, opacity: .25, strokeDasharray: '4 3' } }, { attrs: { textAnchor: 'middle' } },
+    ] }, { tag: 'button' }] })
+    await expect(evaluateLive(draw('url(https://example.org)'), {})).rejects.toThrow()
   })
 
   it('keeps the public conclusion separate and drops superseded/interrupted proposals', () => {
@@ -162,6 +191,19 @@ describe('generated Live answers', () => {
     expect(JSON.stringify(patchMessageCard.mock.calls.at(-1))).toContain('补充说明')
     expect(JSON.stringify(patchMessageCard.mock.calls.at(-1))).toContain('位置 1')
     expect(sendReply).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits for a known explanation write before authorizing the same-version click', async () => {
+    const { service, event, patchMessageCard, id } = await setup()
+    let confirm!: () => void
+    patchMessageCard.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve }))
+    const pending = service.complete(id, 5, '新说明')
+    const click = service.onCard(event)
+    confirm()
+    await pending
+    expect((await click)?.toastType).toBe('success')
+    expect((await service.owner('session', 5, { op: 'read' })).snapshot)
+      .toMatchObject({ summary: '新说明', revision: 1 })
   })
 
   it('never advertises an unacknowledged patch as committed or retries over it', async () => {

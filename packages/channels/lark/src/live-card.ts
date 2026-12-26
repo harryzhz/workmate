@@ -18,7 +18,7 @@ export function liveCard(origin: string, id: string, snapshot: LiveSnapshot) {
   pc.searchParams.set('mode', 'sidebar-semi')
   pc.searchParams.set('max_width', '900')
   pc.searchParams.set('url', url.href)
-  const elements: Element[] = [{ tag: 'markdown', content: formatMarkdownForLarkCard(snapshot.summary) }]
+  const elements: Element[] = [{ tag: 'markdown', content: formatMarkdownForLarkCard('**初始说明** · ' + snapshot.summary) }]
   const card = { schema: '2.0', config: { update_multi: true, width_mode: 'fill' }, body: { elements } }
   const callback = (label: string, action: string, disabled = false, value?: number) => ({
     tag: 'button', text: plain(label), type: 'default', size: 'small', disabled,
@@ -37,11 +37,13 @@ export function liveCard(origin: string, id: string, snapshot: LiveSnapshot) {
   function project(n: LiveNode): Element[] {
     if (typeof n === 'string') return n.trim() ? [text(n)] : []
     if (n.control) return [renderControl(n.control)]
-    if (n.tag === 'svg') return []
+    if (n.tag === 'svg' || n.tag === 'g') return n.children.flatMap(project)
+    if (['circle', 'line', 'rect', 'path', 'polyline'].includes(n.tag)) return []
     if (n.tag === 'bar') {
       const units = Math.round(Number(n.attrs.value) / 10)
       return [text('▰'.repeat(units) + '▱'.repeat(10 - units) + '  ' + n.attrs.value + '%')]
     }
+    if (!n.children.length) return []
     if (n.children.every(child => typeof child === 'string')) return [text(n.children.join(''))]
     const items = n.children.flatMap(project)
     if ((n.tag === 'row' || n.tag === 'tr') && items.length > 0 && items.length <= 5 &&

@@ -1,4 +1,4 @@
-import { liveRequest } from '@workmate/live'
+import { directLive } from '../live.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -1549,14 +1549,16 @@ export class TurnReplyDelivery {
           )
         : ''
     const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
-    const direct = item && item.msg === msg && msg.botId === bot.id && msg.larkAppId === bot.larkAppId && ['mention', 'active-thread', 'p2p'].includes(decision.trigger)
-    const request = direct ? liveRequest(decision.userText) : 'auto'
+    const request = directLive(bot, msg, decision)
+    const direct = item && item.msg === msg && !!request
     const proposal = direct && item.activeTurn.live
     const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text) : undefined
     if (streamed?.messageId) this.hydrator.recordSentLarkMessage(sessionId, session, streamed.messageId)
     let live
-    if (!streamed && direct && bot.experimental?.live && request !== 'empty' && msg.senderType === 'user') {
-      if (proposal) {
+    if (direct && request === 'empty') text = '想探索什么？请在 /live 后写下问题和希望调整的条件。'
+    if (!streamed && direct && request !== 'empty') {
+      const missing = transport.state?.cardCallback?.status === 'missing'
+      if (proposal && !missing) {
         try {
           live = await this.host.liveAnswers?.prepare(msg, sessionId, proposal.seq, proposal.program,
             text, item.cancelController.signal)
@@ -1564,7 +1566,10 @@ export class TurnReplyDelivery {
           this.host.ctx.logger.warn('[workmate] Live program rejected, preserving text reply')
         }
       }
-      if (!live && (proposal || request === 'explicit')) text += '\n\n未生成可用交互，请补充条件后用 /live 重试。'
+      if (!live && (proposal || request === 'explicit')) {
+        text += missing ? '\n\n飞书卡片回调未开启，请管理员启用卡片回传交互后重试。'
+          : '\n\n未生成可用交互，请补充条件后用 /live 重试。'
+      }
       if (this.registry.isTurnRecalled(bot.id, item) || item.cancelController.signal.aborted) {
         return { routeKey: decision.routeKey }
       }

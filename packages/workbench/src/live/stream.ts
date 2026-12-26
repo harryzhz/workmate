@@ -34,6 +34,7 @@ export class LiveStream {
     if (frame.type === 'start') {
       if (this.receipt) return this.cancel()
       this.attempt = String(frame.attemptId)
+      this.seq = undefined
       this.raw = ''
       return
     }
@@ -52,7 +53,7 @@ export class LiveStream {
     if (this.raw.length + chunk.text.length > MAX_LIVE_ANSWER) return this.cancel()
     this.raw += chunk.text
     if (!chunk.text.includes('\n') || !this.raw.includes('// live:publish')) return
-    const src = readProgram(this.raw.slice(0, this.raw.lastIndexOf('\n')))
+    const src = readProgram(this.raw.slice(0, this.raw.lastIndexOf('\n')).replaceAll('\r\n', '\n'))
     if (!src?.startsWith('// live:publish\n')) return
     this.program = src
     this.receipt = this.start(src, turn).catch(() => {
@@ -87,7 +88,7 @@ export class LiveStream {
   }
 
   async finish(proposal: LiveProposal | undefined, summary: string) {
-    if (!proposal || this.program !== proposal.program || this.target.suppressed() ||
+    if (!proposal || this.program !== proposal.program.replaceAll('\r\n', '\n') || this.target.suppressed() ||
         (this.seq !== undefined && this.seq !== proposal.seq)) {
       this.cancel()
       return undefined
