@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
-import { contactRequest, createLarkHttpInstance, type LarkContactRequest } from './lark-contact-request.js'
+import { contactRequest, createLarkHttpInstance, replyRequest, type LarkContactRequest } from './lark-contact-request.js'
 import {
   createReadyCardCallbackStatus,
   createUnknownCardCallbackStatus,
@@ -177,8 +177,10 @@ export interface LarkTransportCallbacks {
 }
 
 export interface SendLarkReplyOptions {
-  /** Cancels pending attempts, including the rate-limit wait. Does not revoke an in-flight request. */
+  /** Cancels pending attempts, including the rate-limit wait. */
   readonly signal?: AbortSignal
+  /** Opt in to cancelling in-flight HTTP with this signal and an absolute deadline. */
+  readonly httpDeadlineMs?: number
   /** Recheck the destination after a confirmed rate limit. No target cancels the retry. */
   readonly resolveRetryTarget?: () => string | undefined
   readonly chatId: string
@@ -1302,7 +1304,12 @@ export class LarkBotTransport {
       }
     }
 
-    return await this.runWithRateLimitRetry(performSend, options.chatId, options.signal)
+    const send = () => this.runWithRateLimitRetry(performSend, options.chatId, options.signal)
+    if (options.httpDeadlineMs === undefined) return send()
+    if (!options.signal || !Number.isFinite(options.httpDeadlineMs) || options.httpDeadlineMs <= Date.now()) {
+      throw Error('Invalid or expired reply deadline')
+    }
+    return replyRequest.run({ signal: options.signal, deadlineMs: options.httpDeadlineMs }, send)
   }
 
   private async runWithRateLimitRetry<T>(

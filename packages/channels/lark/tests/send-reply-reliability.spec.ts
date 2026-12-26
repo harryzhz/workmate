@@ -1,3 +1,6 @@
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { Client } from '@larksuiteoapi/node-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   LarkBotConfigSchema,
@@ -112,6 +115,62 @@ describe('Lark error classification & post chunking helpers', () => {
 })
 
 describe('LarkBotTransport.sendReply response checking & rate-limit retry', () => {
+  it.each(['reply', 'credential', 'deadline'])('closes a stalled SDK %s socket only for the bounded send', async phase => {
+    const { transport } = createTransport()
+    const client = (transport as unknown as { client: Client }).client
+    const entered = Promise.withResolvers<string>()
+    const closed = Promise.withResolvers<void>()
+    let requests = 0
+    const server = createServer((req, res) => {
+      req.resume()
+      if (++requests === 1) {
+        res.once('close', () => closed.resolve())
+        entered.resolve(req.url!)
+        return
+      }
+      res.setHeader('Content-Type', 'application/json')
+      if (req.url?.includes('/contact/')) {
+        res.end(JSON.stringify({ code: 0, data: { user: { open_id: 'peer' } } }))
+      } else {
+        res.end(JSON.stringify({ code: 0, data: { message_id: 'sent' } }))
+      }
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('Missing test listener')
+    const base = 'http://127.0.0.1:' + address.port
+    // The SDK's path template expansion treats a port as a parameter.
+    client.domain = 'http://127.0.0.1'
+    client.tokenManager.domain = base
+    const request = client.httpInstance.request
+    client.httpInstance.request = options =>
+      request({ ...options, url: base + new URL(options.url!).pathname })
+    client.disableTokenCache = phase !== 'credential'
+    const input = { chatId: 'room', replyMode: 'reply' as const, text: 'public', replyToMessageId: 'card' }
+    const stop = new AbortController()
+    try {
+      const pending = transport.sendReply({ ...input, signal: stop.signal,
+        httpDeadlineMs: Date.now() + (phase === 'deadline' ? 500 : 5000) })
+      const failed = expect(pending).rejects.toThrow()
+      expect(await entered.promise).toContain(phase === 'credential' ? '/tenant_access_token/' : '/reply')
+      client.disableTokenCache = true
+      const regular = transport.sendReply(input)
+      const lookup = transport.verifyUserIdentity('peer', 'cli_alpha_001', {
+        signal: new AbortController().signal, deadlineMs: Date.now() + 5000,
+      })
+      if (phase !== 'deadline') stop.abort()
+      await Promise.all([failed, closed.promise,
+        expect(regular).resolves.toMatchObject({ messageId: 'sent' }),
+        expect(lookup).resolves.toEqual({ openId: 'peer' })])
+      expect(requests).toBe(3)
+    } finally {
+      stop.abort()
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
   it('throws on non-zero Feishu business code for both im.message.reply and im.message.create', async () => {
     const { transport, internals } = createTransport()
 
@@ -190,7 +249,7 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     expect(logs.filter((l) => l.message.includes('rate-limited'))).toHaveLength(2)
   })
 
-  it('aborts a pending retry immediately and refuses an already cancelled send', async () => {
+  it.each([false, true])('aborts a pending retry and refuses an already cancelled send (bounded HTTP %s)', async bounded => {
     vi.useFakeTimers()
     const { transport, internals } = createTransport()
     const controller = new AbortController()
@@ -199,6 +258,7 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     const send = () => transport.sendReply({
       chatId: 'oc_team', replyToMessageId: 'om_msg', replyMode: 'reply',
       text: 'test', signal: controller.signal,
+      ...(bounded ? { httpDeadlineMs: Date.now() + 5000 } : {}),
     })
     const pending = send()
     await vi.advanceTimersByTimeAsync(25)

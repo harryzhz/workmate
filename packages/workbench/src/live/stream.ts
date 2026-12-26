@@ -23,6 +23,7 @@ export class LiveDeliveryError extends Error {
 }
 
 const retired = () => new LiveDeliveryError('Live 原卡已失效或生成已取消，已停止投递', true)
+const followUpTimeoutMs = 5000
 
 // At most one explicitly published, complete program per direct user request.
 // Never send the surrounding draft or reasoning. A new attempt cannot inherit a click.
@@ -93,6 +94,38 @@ export class LiveStream {
     }).catch(() => this.target.warn('Live preview retirement failed'))
   }
 
+  private async sendFollowUp(receipt: Receipt, text: string, cancelled: () => boolean) {
+    const { service, transport, msg, replyMode } = this.target
+    const tracked = service.trackFollowUp(receipt.id)
+    const limit = new AbortController()
+    const signal = AbortSignal.any([this.target.signal, tracked.signal, limit.signal])
+    const httpDeadlineMs = Date.now() + followUpTimeoutMs
+    const timer = setTimeout(() => limit.abort(), followUpTimeoutMs)
+    const target = () => cancelled() || signal.aborted || Date.now() >= httpDeadlineMs
+      ? undefined : receipt.sent.messageId
+    let onAbort: (() => void) | undefined
+    try {
+      if (!target()) throw retired()
+      // Also bound callers whose transport ignores cancellation. The SDK gets
+      // the same signal for its HTTP socket, token retrieval and retry waits.
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      const sent = await Promise.race([aborted, transport.sendReply({
+        chatId: msg.chatId, replyToMessageId: receipt.sent.messageId, signal, httpDeadlineMs,
+        replyMode: replyMode === 'new-topic' ? replyMode : 'reply', text, resolveRetryTarget: target,
+      })])
+      signal.throwIfAborted()
+      if (Date.now() >= httpDeadlineMs) throw Error('Live follow-up timeout')
+      return sent
+    } finally {
+      clearTimeout(timer)
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+      tracked.dispose()
+    }
+  }
+
   async finish(proposal: LiveProposal | undefined, summary: string,
     record: (message: string) => void = () => {}) {
     if (!proposal || this.program !== proposal.program.replaceAll('\r\n', '\n') ||
@@ -109,8 +142,9 @@ export class LiveStream {
       this.cancel()
       return undefined
     }
-    const { service, signal, suppressed, transport, msg, replyMode } = this.target
+    const { service, signal, suppressed } = this.target
     const cancelled = () => this.stopped || signal.aborted || suppressed()
+    const invalid = () => cancelled() || !service.available(receipt.id)
     record(receipt.sent.messageId)
     try {
       const result = await service.complete(receipt.id, proposal.seq, summary, cancelled)
@@ -123,21 +157,18 @@ export class LiveStream {
       // explanation in that case. A definite rejection permits one text reply.
       const unknown = result === 'unconfirmed'
       const text = unknown ? '原卡更新未确认，已暂停修改。请在原卡点「展开交互」查看完整说明。' : summary
-      const sent = await transport.sendReply({
-        chatId: msg.chatId, replyToMessageId: receipt.sent.messageId, signal,
-        replyMode: replyMode === 'new-topic' ? replyMode : 'reply', text,
-        resolveRetryTarget: () => cancelled() ? undefined : receipt.sent.messageId,
-      })
+      const sent = await this.sendFollowUp(receipt, text, invalid)
+      if (invalid()) throw retired()
       if (sent?.messageId?.trim()) record(sent.messageId)
       if (unknown) throw new LiveDeliveryError('Live 原卡更新回执未确认，已暂停修改，完整说明已保存')
       if (!sent?.messageId?.trim()) throw new LiveDeliveryError('Live 文字回复回执未确认')
       return receipt.sent
     } catch (err) {
-      if (err instanceof LiveDeliveryError) throw err
-      if (cancelled() || isLarkMessageRecalledError(err)) {
+      if (invalid() || isLarkMessageRecalledError(err)) {
         service.revoke(this.target.bot.id, receipt.sent.messageId)
         throw retired()
       }
+      if (err instanceof LiveDeliveryError) throw err
       throw new LiveDeliveryError('Live 最终说明投递未确认，未重复发送')
     } finally {
       this.stopped = true

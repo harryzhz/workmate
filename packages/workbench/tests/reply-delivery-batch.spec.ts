@@ -415,6 +415,65 @@ describe('settlement of a published Live reply', () => {
     h.audit('reply')
   })
 
+  describe.each(['text', 'pointer'])('Live %s follow-up', mode => {
+    async function pendingFollowUp() {
+      const h = await startedPreview()
+      h.patch.mockRejectedValueOnce(mode === 'text' ? { code: 230025 } : Error('connection lost'))
+      const started = Promise.withResolvers<AbortSignal>()
+      const receipt = Promise.withResolvers<{ messageId: string }>()
+      h.send.mockImplementationOnce(options => {
+        expect(options.text).toEqual(mode === 'text' ? h.summary : expect.stringContaining('展开交互'))
+        started.resolve(options.signal!)
+        return receipt.promise
+      })
+      return { ...h, receipt, started }
+    }
+
+    it.each(['stop', 'question recall', 'card recall', 'suppressed'])('ignores success after %s', async reason => {
+      const h = await pendingFollowUp()
+      const settling = h.settle()
+      const signal = await h.started.promise
+      if (reason === 'stop') h.item.cancelController.abort(new TurnAbortedError('user', '停止'))
+      if (reason === 'question recall') h.service.revoke(h.bot.id, h.item.msg.messageId)
+      if (reason === 'card recall') h.service.revoke(h.bot.id, 'preview')
+      if (reason === 'suppressed') h.item.activeTurn.cancelledByRecall = true
+      else {
+        expect(signal.aborted).toBe(true)
+        await settling
+      }
+      h.receipt.resolve({ messageId: 'late' })
+      await settling
+      expect(await h.read()).toBeUndefined()
+      expect((await h.click(1))?.toastType).toBe('warning')
+      expect(h.send).toHaveBeenCalledTimes(2)
+      expect(h.patch).toHaveBeenCalledTimes(2)
+      expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+      expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+      h.audit('lifecycle')
+    })
+
+    it('bounds a stalled send even when a transport ignores abort, without changing the action lock', async () => {
+      const h = await pendingFollowUp()
+      vi.useFakeTimers()
+      try {
+        const settling = h.settle()
+        const signal = await h.started.promise
+        await vi.advanceTimersByTimeAsync(5000)
+        await settling
+        expect(signal.aborted).toBe(true)
+        h.receipt.resolve({ messageId: 'late' })
+        await h.checkSaved(mode === 'pointer')
+        expect(h.send).toHaveBeenCalledTimes(2)
+        expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+        expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+        expect(vi.getTimerCount()).toBe(0)
+        h.audit('error')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
   it.each(['stop', 'recall', 'revoked', 'remote recall', 'in-flight recall'])('does not resurrect a preview on %s', async mode => {
     const h = await startedPreview()
     if (mode === 'stop') h.item.cancelController.abort(new TurnAbortedError('user', '停止'))

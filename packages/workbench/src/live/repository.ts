@@ -47,7 +47,8 @@ export class AnswerRepository {
   }
 
   revoke(bot: string, message: string) {
-    this.db.prepare('DELETE FROM live_answers WHERE bot=? AND (source=? OR message=?)').run(bot, message, message)
+    return this.db.prepare('DELETE FROM live_answers WHERE bot=? AND (source=? OR message=?) RETURNING id')
+      .all(bot, message, message)
   }
 
   // The model's public answer is independent of the remote action acknowledgement.

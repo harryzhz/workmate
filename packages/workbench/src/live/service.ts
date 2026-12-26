@@ -36,6 +36,7 @@ function boundedSet<T>(map: Map<string, T>, id: string, value: T) {
 export class LiveService {
   private readonly repo: AnswerRepository
   private readonly writes = new Map<string, Promise<LiveResponse>>()
+  private readonly followUps = new Map<string, AbortController>()
   private readonly codes = new Map<string, Pairing>()
   private readonly grants = new Map<string, Grant>()
 
@@ -44,13 +45,30 @@ export class LiveService {
   }
 
   revoke(bot: string, message: string) {
-    this.repo.revoke(bot, message)
+    for (const { id } of this.repo.revoke(bot, message)) {
+      this.followUps.get(String(id))?.abort()
+    }
+  }
+
+  available(id: string) {
+    return this.active(this.repo.read(id))
+  }
+
+  // A recall of the card itself need not abort the original question's signal.
+  trackFollowUp(id: string) {
+    if (this.followUps.has(id) || this.followUps.size >= 64) throw Error('Live follow-up unavailable')
+    const controller = new AbortController()
+    this.followUps.set(id, controller)
+    return {
+      signal: AbortSignal.any([this.host.signal, controller.signal]),
+      dispose: () => this.followUps.delete(id),
+    }
   }
 
   retirePreview(id: string) {
     const answer = this.repo.read(id)
     if (!answer) return false
-    this.repo.revoke(answer.bot, answer.message)
+    this.revoke(answer.bot, answer.message)
     return !answer.locked
   }
 
@@ -170,7 +188,7 @@ export class LiveService {
     if (!this.active(a) || cancelled()) return 'retired'
     if (!this.repo.saveExplanation(a, seq, summary)) throw Error('Live explanation unavailable')
     const result = await this.publish(id, undefined, { separateSummary: false })
-    if (!this.active(this.repo.read(id)) || cancelled()) return 'retired'
+    if (!this.available(id) || cancelled()) return 'retired'
     if (result.unconfirmed) return 'unconfirmed'
     return result.error ? 'text' : 'updated'
   }
@@ -211,11 +229,11 @@ export class LiveService {
     } catch (err) {
       const outcome = classifyLarkCardPatchError(err)
       if (outcome === 'recalled') {
-        this.repo.revoke(a.bot, a.message)
+        this.revoke(a.bot, a.message)
         return { error: expired }
       }
       if (outcome === 'rejected') {
-        if (!this.active(this.repo.read(a.id))) return { error: expired }
+        if (!this.available(a.id)) return { error: expired }
         this.repo.commit(a, a.revision)
         return { error: '原卡更新被拒绝，已保留上次结果。' }
       }
@@ -224,7 +242,7 @@ export class LiveService {
     } finally {
       clearTimeout(timer)
     }
-    if (!this.active(this.repo.read(a.id))) return { error: expired }
+    if (!this.available(a.id)) return { error: expired }
     this.repo.commit(next, a.revision)
     return { snapshot: snapshot(next) }
   }
