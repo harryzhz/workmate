@@ -59,7 +59,7 @@ it('renders drawing semantics, labels the original text, and exports only the co
   }
 })
 
-it('starts a private trial immediately, submits only its handle and follows the confirmed card on focus', async () => {
+it.each([true, false])('explains group visibility before trial submission and follows the confirmed card (sidebar=%s)', async sidebar => {
   const { win } = setupWindow()
   const render = (n: number): LiveSnapshot['tree'] => ({
     tag: 'section', attrs: {}, style: {}, children: ['数量 ' + n,
@@ -79,16 +79,21 @@ it('starts a private trial immediately, submits only its handle and follows the 
   })
   const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
   try {
-    await act(async () => root.render(createElement(Program, { request, sidebar: true })))
+    await act(async () => root.render(createElement(Program, { request, sidebar })))
     expect(document.querySelectorAll('form,input')).toHaveLength(0)
     expect(button('加 2').disabled).toBe(false)
     await act(async () => button('加 2').click())
     expect(document.querySelector('.wm-program-view')?.textContent).toContain('数量 2')
     expect(document.querySelector('details')?.textContent).toContain('数量 0')
     expect(document.body.textContent).toContain('个人试算 · 未同步')
-    await act(async () => button('提交试算').click())
+    const submit = button('提交试算')
+    const hint = document.getElementById(submit.getAttribute('aria-describedby')!)
+    expect(hint?.textContent).toContain('原提问人点「查看试算」后，即使还没点「确认同步」，全群也能看到操作和结果')
+    expect(document.querySelectorAll('dialog,[role="dialog"]')).toHaveLength(0)
+    await act(async () => submit.click())
     expect(request).toHaveBeenCalledWith({ op: 'submit', draft: 'private', revision: 0 }, expect.anything())
     expect(document.body.textContent).toContain('试算 7 · 待确认')
+    expect(document.body.textContent).not.toContain('全群也能看到操作和结果')
     expect(button('加 2').disabled).toBe(true)
     approved = true
     await act(async () => { win.dispatchEvent(new win.Event('focus')) })

@@ -1,4 +1,4 @@
-import { createElement, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createElement, useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { describeLive, validInput, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 
 type Request = (body: object, signal: AbortSignal) => Promise<LiveResponse>
@@ -57,6 +57,7 @@ export function Program({ request, sidebar }: { request: Request; sidebar?: bool
   const [busy, wait] = useState(false)
   const current = useRef<{ controller: AbortController; read: boolean } | null>(null)
   const container = useRef<HTMLElement>(null)
+  const visibilityHint = useId()
   const draft = preview?.id
   const send = useCallback(async (op: string, input: object = {}) => {
     const read = op === 'read'
@@ -117,9 +118,12 @@ export function Program({ request, sidebar }: { request: Request; sidebar?: bool
       {!preview && <small>可直接试算，仅原提问人能在飞书原卡确认同步。</small>}
       {preview && <>
         <small>{preview.steps.join(' → ')}</small>
-        {pending && <small>请原提问人在 3 分钟内点飞书原卡的「查看试算」，核对试算 {pending} 后点「确认同步」。</small>}
+        {pending
+          ? <small>请原提问人在 3 分钟内点飞书原卡的「查看试算」，核对试算 {pending} 后点「确认同步」。</small>
+          : <small id={visibilityHint}>群聊中，原提问人点「查看试算」后，即使还没点「确认同步」，全群也能看到操作和结果。</small>}
         <div className="wm-live-actions">
-          {!pending && <button type="button" disabled={busy} onClick={() => void send('submit')}>提交试算</button>}
+          {!pending && <button type="button" aria-describedby={visibilityHint} disabled={busy}
+            onClick={() => void send('submit')}>提交试算</button>}
           <button type="button" disabled={busy} onClick={() => void send('discard')}>{pending ? '撤销提交' : '恢复原卡'}</button>
         </div>
         <details><summary>原卡已同步结果</summary><p>{describeLive(view.tree)}</p></details>
