@@ -1,5 +1,6 @@
 import { randomBytes, randomInt } from 'node:crypto'
-import { isGroupEnabled, liveCard, type CardActionEvent, type CardActionResult, type InboundLarkMessage,
+import { classifyLarkCardPatchError, isGroupEnabled, liveCard,
+  type CardActionEvent, type CardActionResult, type InboundLarkMessage,
   type LarkBotTransport } from '@workmate/channel-lark'
 import { controlsOf, validInput, type LiveAction, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 import type { LarkBridgeStore } from '../store.js'
@@ -19,6 +20,8 @@ const key = () => randomBytes(24).toString('base64url')
 const expired = '交互已失效，请重新发起 /live。'
 const stale = '内容已更新，请在最新版本上操作。'
 const uncertain = '原卡更新结果未知，已暂停修改，请重新发起 /live。'
+export const expandHint = '点「展开交互」查看本次说明。'
+type PatchResult = LiveResponse & { unconfirmed?: boolean }
 
 function snapshot({ revision, tree, summary, locked }: Answer): LiveSnapshot {
   return { revision, tree, summary, locked }
@@ -42,6 +45,13 @@ export class LiveService {
 
   revoke(bot: string, message: string) {
     this.repo.revoke(bot, message)
+  }
+
+  retirePreview(id: string) {
+    const answer = this.repo.read(id)
+    if (!answer) return false
+    this.repo.revoke(answer.bot, answer.message)
+    return !answer.locked
   }
 
   private active(answer: Answer | undefined): answer is Answer {
@@ -152,14 +162,22 @@ export class LiveService {
     return this.publish(a.id, a.revision, { state: next.state, tree: next.tree, revision: next.revision })
   }
 
-  async complete(id: string, seq: number, summary: string) {
-    const result = await this.publish(id, undefined, { seq, summary })
-    if (result.error) throw Error(result.error)
+  async complete(id: string, seq: number, summary: string, cancelled = () => false) {
+    // Save the public text before sending it. Even a late/lost PATCH can then be
+    // handled without resending its body or exposing an unconfirmed selection.
+    while (this.writes.has(id)) await this.writes.get(id)
+    const a = this.repo.read(id)
+    if (!this.active(a) || cancelled()) return 'retired'
+    if (!this.repo.saveExplanation(a, seq, summary)) throw Error('Live explanation unavailable')
+    const result = await this.publish(id, undefined, { separateSummary: false })
+    if (!this.active(this.repo.read(id)) || cancelled()) return 'retired'
+    if (result.unconfirmed) return 'unconfirmed'
+    return result.error ? 'text' : 'updated'
   }
 
   // A trailing paragraph has no action revision of its own. Merge it into the
   // latest acknowledged snapshot, even if an action was already in flight.
-  private async publish(id: string, revision: number | undefined, change: Partial<Answer>): Promise<LiveResponse> {
+  private async publish(id: string, revision: number | undefined, change: Partial<Answer>): Promise<PatchResult> {
     const previous = this.writes.get(id)
     if (previous) await previous
     const a = this.repo.read(id)
@@ -174,12 +192,12 @@ export class LiveService {
     }
   }
 
-  private async patch(a: Answer, next: Answer): Promise<LiveResponse> {
+  private async patch(a: Answer, next: Answer): Promise<PatchResult> {
     const transport = this.host.transport(a.bot)
     if (!transport) return { error: expired }
     let card
     try {
-      card = liveCard(this.host.origin(), a.id, next)
+      card = liveCard(this.host.origin(), a.id, next.separateSummary ? { ...next, summary: expandHint } : next)
     } catch {
       return { error: '交互内容超出飞书卡片限制。' }
     }
@@ -187,17 +205,27 @@ export class LiveService {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
-        transport.patchMessageCard(a.message, card, { throwOnError: true }),
+        transport.patchMessageCard(a.message, card, { throwOnError: true, requireAck: true }),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('timeout')), 1000) }),
       ])
-      if (!this.active(a)) return { error: expired }
-      this.repo.commit(next, a.revision)
-      return { snapshot: snapshot(next) }
-    } catch {
+    } catch (err) {
+      const outcome = classifyLarkCardPatchError(err)
+      if (outcome === 'recalled') {
+        this.repo.revoke(a.bot, a.message)
+        return { error: expired }
+      }
+      if (outcome === 'rejected') {
+        if (!this.active(this.repo.read(a.id))) return { error: expired }
+        this.repo.commit(a, a.revision)
+        return { error: '原卡更新被拒绝，已保留上次结果。' }
+      }
       // A late remote success is possible. The durable reservation blocks stale writes.
-      return { error: uncertain }
+      return { error: uncertain, unconfirmed: true }
     } finally {
       clearTimeout(timer)
     }
+    if (!this.active(this.repo.read(a.id))) return { error: expired }
+    this.repo.commit(next, a.revision)
+    return { snapshot: snapshot(next) }
   }
 }

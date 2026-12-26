@@ -5,7 +5,11 @@ import type {
   LarkBotConfig,
   LarkBotTransport,
 } from '@workmate/channel-lark'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { publicReply, readProgram } from '@workmate/live'
+import { BridgeDatabase } from '../src/storage/database.js'
+import { LiveService } from '../src/live/service.js'
+import { LiveStream } from '../src/live/stream.js'
 import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
 import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
@@ -236,6 +240,197 @@ function createHarness(options: {
     },
   }
 }
+
+// A valid preview close to the card limit. The public explanation alone fits
+// one post, but adding it to the unabridged card exceeds the byte budget.
+async function startedPreview(inseparable = false) {
+  const bot = makeBot({ experimental: { live: true } })
+  const h = createHarness({ bot })
+  const item = h.makeItem()
+  const { msg, activeTurn, cancelController, decision } = item
+  Object.assign(msg, { botId: bot.id, larkAppId: bot.larkAppId })
+  Object.assign(decision, { userText: '/live 估算用时', useCard: true })
+  const acquired = makeAcquired()
+  const db = new BridgeDatabase(':memory:')
+  onTestFinished(() => db.close())
+  const send = vi.mocked(h.transport.sendReply)
+  send.mockResolvedValueOnce({ messageId: 'preview' }).mockResolvedValue({ messageId: 'followup' })
+  const patch = vi.fn<LarkBotTransport['patchMessageCard']>().mockResolvedValue(undefined)
+  Object.assign(h.transport, { patchMessageCard: patch })
+  const store = { ...h.host.store, db, getEffectiveGroup: () => ({ enabled: true }),
+    getBindingBySessionId: () => ({ sessionId: acquired.sessionId, botId: bot.id, chatId: msg.chatId }),
+    getManagedSession: () => undefined }
+  const host = { store: store as never, signal: h.host.shutdownSignal, origin: () => 'https://example.org',
+    transport: () => h.transport }
+  const service = new LiveService(host)
+  Object.assign(h.host, { liveAnswers: service })
+  const stream = new LiveStream({
+    service, session: acquired.sessionId, signal: cancelController.signal, bot, msg,
+    transport: h.transport, replyMode: decision.replyMode, suppressed: () => activeTurn.cancelledByRecall, warn: vi.fn(),
+  })
+  activeTurn.liveStream = stream
+  const source = `// live:publish
+function view(s) {
+  s.rate ??= 3
+  return <section><h3>需要 {12 / s.rate} 小时</h3>
+    <row><button id="faster" onClick={()=>s.rate++}>速度加一</button>
+      {${inseparable} ? <p>{'排'.repeat(5600)}</p> : null}</row>
+    {${inseparable} ? null : Array.from({length:60}, () => <p>{'排'.repeat(79)}</p>)}
+    {Array.from({length:${inseparable ? 8 : 10}}, (_,i) => <input id={'box'+i} type="number" label={'箱'+i}
+      min={1} max={6} step={1} value={s['box'+i]??3} onChange={v=>s['box'+i]=v}/>)}
+  </section>
+}`
+  const prefix = ['```workmate-live-jsx', source, '```', ''].join('\n')
+  const raw = prefix + '每箱重量按估计计算。'.repeat(210)
+  const summary = publicReply(raw)
+  const seq = 25
+  expect(summary).toHaveLength(2000)
+  stream.observe({ type: 'start', attemptId: 'attempt' } as never, 9)
+  stream.observe({ type: 'chunk', attemptId: 'attempt', chunk: { type: 'text-delta', text: prefix } } as never, 9)
+  await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1), { timeout: 3000 })
+  const preview = JSON.stringify(send.mock.calls[0]![0].card)
+  expect(Buffer.byteLength(preview)).toBeGreaterThan(24000)
+  expect(preview).toContain('展开交互')
+  expect(preview).not.toMatch(/正在补充|function view|live:publish/)
+  const id = /"id":"([\w-]{32})"/.exec(preview)![1]!
+  const click = (revision: number) => service.onCard({
+    botId: bot.id, larkAppId: bot.larkAppId, chatId: msg.chatId, messageId: 'preview',
+    operatorOpenId: msg.senderOpenId, actionValue: { kind: 'live_answer', id, action: 'faster', revision },
+  })
+  expect((await click(0))?.toastType).toBe('success')
+  expect(JSON.stringify(patch.mock.calls[0]![1])).toContain('需要 3 小时')
+  stream.observe({ type: 'end', attemptId: 'attempt',
+    outcome: { kind: 'committed', eventType: 'assistant/message', seq } } as never, 9)
+  activeTurn.live = { program: readProgram(raw)!, seq }
+  const settle = () => h.delivery.settleBatchReply({
+    bot, transport: h.transport, groupConfig: undefined, acquired, batchItems: [item], effectiveDecision: decision,
+    replyText: raw, startedMs: Date.now(),
+  })
+  const audit = (kind: string) => {
+    expect(h.mocks.recordEvent).toHaveBeenCalledTimes(1)
+    expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind, traceId: item.traceId }))
+    expect(h.mocks.recordMetric.mock.calls.map(([m]) => m.kind))
+      .toEqual(kind === 'lifecycle' ? [] : [kind === 'reply' ? 'replied' : 'error'])
+    expect(JSON.stringify([send.mock.calls, patch.mock.calls, h.mocks.recordEvent.mock.calls]))
+      .not.toMatch(/function view|workmate-live-jsx|live:publish|launchToken/)
+  }
+  const read = async () => (await service.sidebar({ id, op: 'read' })).snapshot
+  const checkSaved = async (locked: boolean) => {
+    const snapshot = await read()
+    expect(snapshot).toMatchObject({ revision: 1, summary, locked })
+    expect(JSON.stringify(snapshot!.tree)).toContain('"3"')
+    const reopened = new LiveService(host)
+    expect((await reopened.owner(acquired.sessionId, seq, { op: 'read' })).snapshot).toEqual(snapshot)
+  }
+  return { settle, send, patch, click, read, checkSaved, audit, summary, item, service, bot, mocks: h.mocks }
+}
+
+describe('settlement of a published Live reply', () => {
+  it('fits the complete explanation and current controls onto the same card once', async () => {
+    const h = await startedPreview()
+    await h.settle()
+    await h.settle()
+    expect(h.send).toHaveBeenCalledTimes(1)
+    expect(h.patch).toHaveBeenCalledTimes(2)
+    const [message, card] = h.patch.mock.calls[1]!
+    expect(message).toBe('preview')
+    const visible = JSON.stringify(card)
+    expect(Buffer.byteLength(visible)).toBeLessThanOrEqual(28000)
+    expect(visible.split(h.summary)).toHaveLength(2)
+    expect(visible).toContain('需要 3 小时')
+    expect(visible).toContain('已折叠')
+    expect(visible.match(/"revision":1/g)).toHaveLength(22)
+    await h.checkSaved(false)
+    h.audit('reply')
+    expect((await h.click(1))?.toastType).toBe('success')
+    expect(JSON.stringify(h.patch.mock.calls[2]![1])).toContain(h.summary)
+  })
+
+  it('sends one public post on definite rejection and never duplicates it on later edits', async () => {
+    const h = await startedPreview()
+    h.patch.mockRejectedValueOnce({ code: 230025 })
+    await h.settle()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(h.send.mock.calls[1]![0]).toMatchObject({ text: h.summary, replyToMessageId: 'preview' })
+    expect(h.send.mock.calls[1]![0].card).toBeUndefined()
+    await h.checkSaved(false)
+    h.audit('reply')
+    expect((await h.click(1))?.toastType).toBe('success')
+    expect(JSON.stringify(h.patch.mock.calls[2]![1])).not.toContain(h.summary)
+  })
+
+  it('falls back once without a remote edit if the mandatory rows alone overflow', async () => {
+    const h = await startedPreview(true)
+    await h.settle()
+    expect(h.patch).toHaveBeenCalledTimes(1)
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(h.send.mock.calls[1]![0].text).toBe(h.summary)
+    await h.checkSaved(false)
+    h.audit('reply')
+  })
+
+  it.each(['missing receipt', 'network failure'])('audits an unconfirmed fallback without retrying (%s)', async mode => {
+    const h = await startedPreview()
+    h.patch.mockRejectedValueOnce({ response: { status: 400, data: { code: 230099 } } })
+    if (mode === 'missing receipt') h.send.mockResolvedValueOnce({})
+    else h.send.mockRejectedValueOnce(Error('socket closed'))
+    await h.settle()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    await h.checkSaved(false)
+    h.audit('error')
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+  })
+
+  it.each(['timeout', 'ambiguous'])('preserves a durable lock and sends only a pointer on %s', async mode => {
+    const h = await startedPreview()
+    const late = Promise.withResolvers<void>()
+    if (mode === 'timeout') h.patch.mockReturnValueOnce(late.promise)
+    else h.patch.mockRejectedValueOnce(Error('card update failed'))
+    const settlement = await h.settle()
+    expect(settlement.archive).toBe(false)
+    late.resolve()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    const notice = h.send.mock.calls[1]![0]
+    expect(notice.replyToMessageId).toBe('preview')
+    expect(notice.text).toContain('展开交互')
+    expect(notice.text).not.toContain('每箱重量')
+    expect(notice.card).toBeUndefined()
+    await h.checkSaved(true)
+    expect((await h.click(1))?.toastType).toBe('warning')
+    expect(h.patch).toHaveBeenCalledTimes(2)
+    h.audit('error')
+    expect(h.mocks.recordEvent.mock.calls[0]![0].summary).toContain('回执未确认')
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+  })
+
+  it('keeps earlier unknown actions locked while delivering the previously unsent explanation', async () => {
+    const h = await startedPreview()
+    h.patch.mockRejectedValueOnce(Error('timeout'))
+    expect((await h.click(1))?.toastType).toBe('warning')
+    await h.settle()
+    expect(h.patch).toHaveBeenCalledTimes(2)
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(h.send.mock.calls[1]![0].text).toBe(h.summary)
+    await h.checkSaved(true)
+    h.audit('reply')
+  })
+
+  it.each(['stop', 'recall', 'revoked', 'remote recall', 'in-flight recall'])('does not resurrect a preview on %s', async mode => {
+    const h = await startedPreview()
+    if (mode === 'stop') h.item.cancelController.abort(new TurnAbortedError('user', '停止'))
+    if (mode === 'recall') h.item.activeTurn.cancelledByRecall = true
+    if (mode === 'revoked') h.service.revoke(h.bot.id, 'preview')
+    if (mode === 'remote recall') h.patch.mockRejectedValueOnce({ code: 230006 })
+    if (mode === 'in-flight recall') h.patch.mockImplementationOnce(async () => {
+      h.service.revoke(h.bot.id, h.item.msg.messageId)
+      throw Error('connection lost')
+    })
+    await h.settle()
+    expect(h.send).toHaveBeenCalledTimes(1)
+    expect(await h.read()).toBeUndefined()
+    h.audit('lifecycle')
+  })
+})
 
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
   it.each(['live', 'recall', 'cancel', 'other-topic', 'other-chat', 'recall-tail', 'stop-tail'])('checks the live topic source after sending to a stale tail (%s)', async mode => {

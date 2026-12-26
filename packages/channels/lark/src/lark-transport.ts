@@ -1336,7 +1336,7 @@ export class LarkBotTransport {
   async patchMessageCard(
     messageId: string,
     card: Record<string, unknown>,
-    options?: { readonly throwOnError?: boolean },
+    options?: { readonly throwOnError?: boolean; readonly requireAck?: boolean },
   ): Promise<void> {
     try {
       const rawContent = JSON.stringify(card)
@@ -1344,15 +1344,16 @@ export class LarkBotTransport {
         path: { message_id: messageId },
         data: { content: rawContent },
       })
-      if (options?.throwOnError) {
+      if (options?.throwOnError || options?.requireAck) {
         assertLarkApiResponseOk(res, 'patchMessageCard')
+        if (options.requireAck && res?.code !== 0) throw Error('Missing card update acknowledgement')
       }
       const resCode = (res as { code?: unknown } | undefined)?.code
       if (typeof resCode !== 'number' || resCode === 0) {
         this.recordOutboundCardContent(messageId, rawContent)
       }
     } catch (err) {
-      if (options?.throwOnError) throw err
+      if (options?.throwOnError || options?.requireAck) throw err
       this.log(
         'warn',
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,

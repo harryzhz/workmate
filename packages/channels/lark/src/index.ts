@@ -144,6 +144,7 @@ export {
   explainLarkErrorCode,
   formatSdkLogArgs,
   isLarkCardFallbackError,
+  classifyLarkCardPatchError,
   isLarkMessageRecalledError,
   isLarkRateLimitError,
   type LarkApiErrorDetail,

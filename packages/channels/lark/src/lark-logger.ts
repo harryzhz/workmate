@@ -108,6 +108,22 @@ export function isLarkCardFallbackError(err: unknown): boolean {
   return LARK_CARD_FALLBACK_MSG_RE.test(detail.message)
 }
 
+// Unlike a new card send, a lost update receipt must not unlock later edits.
+// Only structured Feishu rejections qualify, never message text or a gateway error.
+export function classifyLarkCardPatchError(err: unknown): 'recalled' | 'rejected' | 'unconfirmed' {
+  if (Array.isArray(err)) return err.length === 1 ? classifyLarkCardPatchError(err[0]) : 'unconfirmed'
+  if (!err || typeof err !== 'object') return 'unconfirmed'
+  const record = err as { status?: number; response?: { status?: number } }
+  const status = record.response?.status ?? record.status
+  if (status === 429) return 'rejected'
+  if (status !== undefined && status >= 500) return 'unconfirmed'
+  const code = extractErrorMeta(err).code
+  if (code === '230006') return 'recalled'
+  if (code && (LARK_CARD_FALLBACK_CODES.has(code) || LARK_RATE_LIMIT_CODES.has(code) ||
+      LARK_CARD_FALLBACK_EXCLUDED_CODES.has(code))) return 'rejected'
+  return 'unconfirmed'
+}
+
 const REDACT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]'],
   [/"?(?:app_secret|larkAppSecret|client_secret|tenant_access_token|user_access_token|refresh_token|access_token)"?\s*[:=]\s*"?[^",\s}]+"?/gi, '[REDACTED_SECRET]'],

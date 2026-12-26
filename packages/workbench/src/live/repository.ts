@@ -15,6 +15,7 @@ export interface Answer extends LiveSnapshot {
   state: object
   message: string
   expires: number
+  separateSummary?: boolean
 }
 
 export class AnswerRepository {
@@ -47,6 +48,15 @@ export class AnswerRepository {
 
   revoke(bot: string, message: string) {
     this.db.prepare('DELETE FROM live_answers WHERE bot=? AND (source=? OR message=?)').run(bot, message, message)
+  }
+
+  // The model's public answer is independent of the remote action acknowledgement.
+  // Never change the selected values, revision or pending bit when saving it.
+  saveExplanation(answer: Answer, seq: number, summary: string) {
+    return this.db.prepare(`UPDATE live_answers SET seq=?,
+      payload=json_set(payload, '$.seq', ?, '$.summary', ?, '$.separateSummary', json('true'))
+      WHERE id=? AND revision=? AND seq=? AND expires>?`)
+      .run(seq, seq, summary, answer.id, answer.revision, answer.seq, Date.now()).changes === 1
   }
 
   // A crash or uncertain PATCH must not unlock a second write over an unknown card.

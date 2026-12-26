@@ -3,6 +3,7 @@ import {
   LarkBotConfigSchema,
   LarkBotTransport,
   isLarkCardFallbackError,
+  classifyLarkCardPatchError,
   isLarkRateLimitError,
   splitLarkPostMarkdownChunks,
 } from '../src/index.js'
@@ -26,6 +27,7 @@ function createTransport() {
     client: {
       im: {
         message: {
+          patch: ReturnType<typeof vi.fn>
           reply: ReturnType<typeof vi.fn>
           create: ReturnType<typeof vi.fn>
         }
@@ -41,6 +43,26 @@ afterEach(() => {
 })
 
 describe('Lark error classification & post chunking helpers', () => {
+  it('only trusts explicit card update acknowledgements and structured rejections', async () => {
+    const { transport, internals } = createTransport()
+    const patch = vi.fn()
+    internals.client.im.message.patch = patch
+    const update = () => transport.patchMessageCard('preview', {}, { requireAck: true })
+    for (const value of [undefined, {}, { code: '0' }]) {
+      patch.mockResolvedValueOnce(value)
+      await expect(update()).rejects.toThrow('acknowledgement')
+    }
+    patch.mockResolvedValueOnce({ code: 0 })
+    await expect(update()).resolves.toBeUndefined()
+    patch.mockResolvedValueOnce({ code: 230025 })
+    await expect(update()).rejects.toMatchObject({ code: 230025 })
+    expect(classifyLarkCardPatchError({ code: 230025 })).toBe('rejected')
+    expect(classifyLarkCardPatchError({ response: { status: 400, data: { code: 230099 } } })).toBe('rejected')
+    expect(classifyLarkCardPatchError({ status: 429 })).toBe('rejected')
+    expect(classifyLarkCardPatchError({ response: { status: 502, data: { code: 230025 } } })).toBe('unconfirmed')
+    expect(classifyLarkCardPatchError(new Error('card update failed, code=230025'))).toBe('unconfirmed')
+  })
+
   it('detects only confirmed HTTP 429 and Feishu rate-limit codes in isLarkRateLimitError', () => {
     expect(isLarkRateLimitError({ response: { status: 429 } })).toBe(true)
     expect(isLarkRateLimitError({ status: 429 })).toBe(true)

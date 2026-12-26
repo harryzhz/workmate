@@ -1,4 +1,5 @@
 import { directLive } from '../live.js'
+import { LiveDeliveryError } from '../live/stream.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -845,6 +846,25 @@ export class TurnReplyDelivery {
       }
     } catch (err) {
       this.clearBatchPendingHandoffs(batchItems)
+      // Settlement already claimed the batch. A second claim in general error
+      // handling would drop this audit and a generic retry could duplicate text.
+      if (err instanceof LiveDeliveryError) {
+        const durationMs = Date.now() - startedMs
+        const target = { botId: bot.id, chatId: deliveryItem.msg.chatId, sessionId: acquired.sessionId }
+        this.host.store.recordEvent({
+          ...target, traceId: deliveryItem.traceId, routeKey: effectiveDecision.routeKey, durationMs,
+          kind: err.retired ? 'lifecycle' : 'error', summary: err.message,
+        })
+        if (!err.retired) this.host.store.recordMetric({
+          ...target, chatType: deliveryItem.msg.chatType, trigger: effectiveDecision.trigger,
+          agentPreset: effectiveDecision.agentPreset, latencyMs: durationMs, kind: 'error',
+          errorSummary: err.message, errorCode: inferErrorCodeFromSummary(err.message),
+        })
+        const settlement = err.retired
+          ? this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey)
+          : this.computePostSettleDisposition(acquired, effectiveDecision, false)
+        return { cancelled: true, settlement }
+      }
       if (!isLarkMessageRecalledError(err)) throw err
       deliveryItem.activeTurn.reactionRemoved = true
       this.host.store.recordEvent({
@@ -1552,8 +1572,8 @@ export class TurnReplyDelivery {
     const request = directLive(bot, msg, decision)
     const direct = item && item.msg === msg && !!request
     const proposal = direct && item.activeTurn.live
-    const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text) : undefined
-    if (streamed?.messageId) this.hydrator.recordSentLarkMessage(sessionId, session, streamed.messageId)
+    const streamed = direct ? await item.activeTurn.liveStream?.finish(proposal || undefined, text,
+      message => this.hydrator.recordSentLarkMessage(sessionId, session, message)) : undefined
     let live
     if (direct && request === 'empty') text = '想探索什么？请在 /live 后写下问题和希望调整的条件。'
     if (!streamed && direct && request !== 'empty') {

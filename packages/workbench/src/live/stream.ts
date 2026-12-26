@@ -1,9 +1,9 @@
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
-import { buildReplyCard, type InboundLarkMessage, type LarkBotConfig, type LarkBotTransport,
+import { buildReplyCard, isLarkMessageRecalledError, type InboundLarkMessage, type LarkBotConfig, type LarkBotTransport,
   type SendLarkReplyResult } from '@workmate/channel-lark'
 import { MAX_LIVE_ANSWER, readProgram } from '@workmate/live'
 import type { LiveProposal } from '../turn-stream-collector.js'
-import type { LiveService } from './service.js'
+import { expandHint, type LiveService } from './service.js'
 
 interface StreamTarget {
   service: LiveService
@@ -16,7 +16,13 @@ interface StreamTarget {
   suppressed(): boolean
   warn(reason: string): void
 }
-interface Receipt { sent: SendLarkReplyResult; id: string }
+interface Receipt { sent: SendLarkReplyResult & { messageId: string }; id: string }
+
+export class LiveDeliveryError extends Error {
+  constructor(message: string, readonly retired = false) { super(message) }
+}
+
+const retired = () => new LiveDeliveryError('Live 原卡已失效或生成已取消，已停止投递', true)
 
 // At most one explicitly published, complete program per direct user request.
 // Never send the surrounding draft or reasoning. A new attempt cannot inherit a click.
@@ -64,13 +70,13 @@ export class LiveStream {
 
   private async start(program: string, turn: number): Promise<Receipt | undefined> {
     const { service, session, transport, msg, replyMode, signal, suppressed } = this.target
-    const prepared = await service.prepare(msg, session, -turn - 1, program, '交互已就绪，正在补充说明…', signal)
+    const prepared = await service.prepare(msg, session, -turn - 1, program, expandHint, signal)
     if (!prepared || this.stopped || signal.aborted || suppressed()) return undefined
     const sent = await transport.sendReply({ chatId: msg.chatId, replyToMessageId: msg.messageId,
       replyMode, signal, card: prepared.card })
-    if (!sent.messageId) throw Error('Missing Live receipt')
+    if (!sent.messageId?.trim()) throw Error('Missing Live receipt')
     prepared.confirm(sent.messageId)
-    return { id: prepared.id, sent }
+    return { id: prepared.id, sent: { ...sent, messageId: sent.messageId } }
   }
 
   cancel() {
@@ -80,26 +86,61 @@ export class LiveStream {
       const message = receipt?.sent.messageId
       if (!message) return
       const { bot, transport, service } = this.target
-      service.revoke(bot.id, message)
+      if (!service.retirePreview(receipt.id)) return
       await transport.patchMessageCard(message, buildReplyCard({
         markdown: '本次生成已中止，交互已失效。', bot: { ...bot, replyFooterEnabled: false },
       }), { throwOnError: true })
     }).catch(() => this.target.warn('Live preview retirement failed'))
   }
 
-  async finish(proposal: LiveProposal | undefined, summary: string) {
-    if (!proposal || this.program !== proposal.program.replaceAll('\r\n', '\n') || this.target.suppressed() ||
+  async finish(proposal: LiveProposal | undefined, summary: string,
+    record: (message: string) => void = () => {}) {
+    if (!proposal || this.program !== proposal.program.replaceAll('\r\n', '\n') ||
         (this.seq !== undefined && this.seq !== proposal.seq)) {
       this.cancel()
       return undefined
     }
     const receipt = await this.receipt
-    if (!receipt || this.stopped || this.target.signal.aborted || this.target.suppressed()) {
+    if (this.target.signal.aborted || this.target.suppressed()) {
+      this.cancel()
+      throw retired()
+    }
+    if (!receipt || this.stopped) {
       this.cancel()
       return undefined
     }
-    await this.target.service.complete(receipt.id, proposal.seq, summary)
-    this.stopped = true
-    return receipt.sent
+    const { service, signal, suppressed, transport, msg, replyMode } = this.target
+    const cancelled = () => this.stopped || signal.aborted || suppressed()
+    record(receipt.sent.messageId)
+    try {
+      const result = await service.complete(receipt.id, proposal.seq, summary, cancelled)
+      if (result === 'retired' || cancelled()) {
+        this.cancel()
+        throw retired()
+      }
+      if (result === 'updated') return receipt.sent
+      // A timed-out PATCH can still land. Only point to the already saved
+      // explanation in that case. A definite rejection permits one text reply.
+      const unknown = result === 'unconfirmed'
+      const text = unknown ? '原卡更新未确认，已暂停修改。请在原卡点「展开交互」查看完整说明。' : summary
+      const sent = await transport.sendReply({
+        chatId: msg.chatId, replyToMessageId: receipt.sent.messageId, signal,
+        replyMode: replyMode === 'new-topic' ? replyMode : 'reply', text,
+        resolveRetryTarget: () => cancelled() ? undefined : receipt.sent.messageId,
+      })
+      if (sent?.messageId?.trim()) record(sent.messageId)
+      if (unknown) throw new LiveDeliveryError('Live 原卡更新回执未确认，已暂停修改，完整说明已保存')
+      if (!sent?.messageId?.trim()) throw new LiveDeliveryError('Live 文字回复回执未确认')
+      return receipt.sent
+    } catch (err) {
+      if (err instanceof LiveDeliveryError) throw err
+      if (cancelled() || isLarkMessageRecalledError(err)) {
+        service.revoke(this.target.bot.id, receipt.sent.messageId)
+        throw retired()
+      }
+      throw new LiveDeliveryError('Live 最终说明投递未确认，未重复发送')
+    } finally {
+      this.stopped = true
+    }
   }
 }
