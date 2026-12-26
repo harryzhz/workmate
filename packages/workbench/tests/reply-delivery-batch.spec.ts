@@ -9,6 +9,9 @@ import type {
   LarkBotTransport,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { SessionCoordinator } from '../src/session-coordinator.js'
+import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
+import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
 import { FeishuAskUserService } from '../src/ask-user-service.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
 import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
@@ -246,7 +249,7 @@ function createHarness(options: {
 
 async function startQuestionTurn(
   delivery: 'failed' | 'unconfirmed' | 'delivered',
-  trigger: 'mention' | 'active-thread',
+  trigger: 'mention' | 'active-thread' | 'listener',
   size: 1 | 2,
 ) {
   vi.useFakeTimers()
@@ -294,15 +297,19 @@ async function startQuestionTurn(
   expect(expired.status).toBe('pending')
   const finish = vi.fn(async () => {})
   latestItem.activeTurn.cotController = { finish, isSettled: true, isRemotelyClosed: true } as never
+  let settlement: Awaited<ReturnType<TurnReplyDelivery['settleBatchReply']>> | undefined
   const settle = async (replyText: string) => {
     await h.delivery.closeBatchCot(batchItems, envelope.resolveCotCloseStatus(false, replyText))
-    await h.delivery.settleBatchReply({
+    settlement = await h.delivery.settleBatchReply({
       bot, transport: h.transport, groupConfig: undefined, acquired, batchItems,
       effectiveDecision, replyText, startedMs: Date.now() - 5000,
     })
     return vi.mocked(h.transport.sendReply).mock.calls.map(([message]) => message.text)
   }
-  return { ...h, bot, batchItems, sessionId, latestItem, envelope, finish, settle, receipt, expired }
+  return {
+    ...h, bot, batchItems, sessionId, latestItem, envelope, finish, settle, receipt, expired,
+    service, store, dir, acquired, getSettlement: () => settlement,
+  }
 }
 
 const DELIVERED_CARD = {
@@ -336,6 +343,222 @@ function questionStream(h: Awaited<ReturnType<typeof startQuestionTurn>>, isSile
 const CARD_REJECTED = () => Object.assign(new Error('invalid card'), { code: 230099 })
 const PROGRESS_PARTS = ['甲', '乙', '丙'].map(value => value.repeat(3999))
 const LONG_PROGRESS = PROGRESS_PARTS.join('\n\n')
+
+async function startStoppableQuestion(trigger: 'listener' | 'mention') {
+  const h = await startQuestionTurn('failed', trigger, 1)
+  const { store, service, latestItem, bot, sessionId } = h
+  const { msg, decision, cancelController, activeTurn } = latestItem
+  Object.assign(decision, { useCard: true })
+  const archiveSession = vi.fn(async () => true)
+  const sessions = new SessionCoordinator({
+    store, hasPendingQuestion: (id: string) => service.hasPending(id), workspaces: { archiveSession },
+    disposeReminderHandle: async () => {}, cancelQuestions: (id: string) => service.cancelMatching({ sessionId: id }),
+  } as never)
+  const binding = sessions['createBinding'](bot, msg, decision, sessionId, h.dir)
+  expect(binding.hasReplied).toBe(trigger === 'mention')
+  store.upsertBinding(binding)
+  const { routeKey } = decision
+  for (const key of ['getBinding', 'getBindingBySessionId', 'touchBinding', 'bindRouteAlias', 'promoteBindingRoute'] as const) {
+    Object.assign(h.host.store, { [key]: store[key].bind(store) })
+  }
+  h.mocks.markBindingReplied.mockImplementation(store.markBindingReplied.bind(store))
+  Object.assign(h.host, { sessions, cancelQuestions: service.cancelMatching.bind(service) })
+  Object.assign(h.host.ctx, { agents: { get: () => ({ status: 'idle', cancel: vi.fn() }) } })
+  sessions.markTurnRegistered(sessionId)
+  activeTurn.pendingHandoff = { summary: '不应交棒' } as never
+  onTestFinished(h.registry.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId,
+    cancelController, { sessionId, routeKey }))
+  const stop = async () => {
+    const result = await cancelTurnsByUserRequest(h.host, h.registry, h.delivery, {
+      botId: bot.id, chatId: msg.chatId, chatType: msg.chatType, routeKey, sessionId,
+    })
+    expect(result.cancelledTurns).toBe(1)
+    expect(service.listPending()).toHaveLength(0)
+  }
+  const cleanup = async () => {
+    const settlement = h.getSettlement()!
+    const executor = new InboundTurnExecutor(h.host, h.registry, h.hydrator, h.delivery, {} as never)
+    await executor['cleanupBatchTurnResources']({
+      transport: h.transport, batchItems: h.batchItems, trackedSessionId: sessionId, slotSessionId: sessionId,
+      trackedRouteKey: routeKey, leaderRegistered: true,
+      shouldDisposeEphemeral: settlement.dispose, shouldArchiveEphemeral: settlement.archive,
+    })
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(activeTurn.pendingHandoff).toBeUndefined()
+    return settlement
+  }
+  const replies = () => h.mocks.recordEvent.mock.calls.map(([event]) => event).filter(event => event.kind === 'reply')
+  return { ...h, stop, cleanup, archiveSession, replies, send: vi.mocked(h.transport.sendReply) }
+}
+
+describe('settling interrupted question fallback posts', () => {
+  it.each(['listener', 'mention'] as const)('keeps the actual %s binding after a confirmed prefix and stop', async trigger => {
+    const h = await startStoppableQuestion(trigger)
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_first', rootId: 'om_first_root', threadId: 'omt_thread' }
+    })
+    await h.settle([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'))
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.store.getBindingBySessionId(h.sessionId)?.hasReplied).toBe(true)
+    expect(h.store.getBinding('cli_test:oc_team:om_first_root')?.sessionId).toBe(h.sessionId)
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.mocks.markBindingReplied).toHaveBeenCalledOnce()
+    expect(h.replies()).toEqual([expect.objectContaining({
+      routeKey: h.latestItem.decision.routeKey, summary: expect.stringContaining('3999 字'),
+    })])
+    expect(h.replies()[0].summary).toContain('停止')
+    expect(h.mocks.recordWorkerReply).toHaveBeenCalledExactlyOnceWith(
+      h.latestItem.decision.routeKey, PROGRESS_PARTS[0], expect.any(Number), { chatScopeKey: `chat:${h.bot.id}:${h.latestItem.msg.chatId}` },
+    )
+  })
+
+  it.each(['before', 'missing', 'blank', 'existing', 'ephemeral'] as const)(
+    'retains the original cleanup decision when stopped without a receipt (%s)', async mode => {
+      const h = await startStoppableQuestion('listener')
+      Object.assign(h.acquired, { isNew: mode !== 'existing', disposeAfter: mode === 'ephemeral' })
+      h.send.mockImplementationOnce(async () => {
+        if (mode === 'before') await h.stop()
+        throw CARD_REJECTED()
+      }).mockImplementationOnce(async () => {
+        await h.stop()
+        return mode === 'blank' ? { messageId: '  ' } : {}
+      })
+      await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+      expect(h.send).toHaveBeenCalledTimes(mode === 'before' ? 1 : 2)
+      const disposable = mode !== 'existing'
+      expect(await h.cleanup()).toEqual({ dispose: disposable, archive: disposable })
+      expect(h.archiveSession).toHaveBeenCalledTimes(disposable ? 1 : 0)
+      expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+      expect(h.replies()).toEqual([])
+      expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['refused', 'timeout', 'rate-limit'] as const)(
+    'keeps the confirmed prefix when stop interrupts the next attempted post (%s)', async mode => {
+      const h = await startStoppableQuestion('listener')
+      h.send.mockRejectedValueOnce(CARD_REJECTED())
+        .mockResolvedValueOnce({ messageId: 'om_first', rootId: 'om_first_root' })
+        .mockImplementationOnce(async payload => {
+          await h.stop()
+          if (mode === 'rate-limit') {
+            expect(payload.resolveRetryTarget?.()).toBeUndefined()
+            throw new DOMException('Reply target cancelled', 'AbortError')
+          }
+          throw mode === 'timeout' ? new Error('network timeout') : CARD_REJECTED()
+        })
+      await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+      expect(h.send).toHaveBeenCalledTimes(3)
+      expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+      expect(h.replies()).toHaveLength(1)
+      expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+      expect(h.store.getBindingBySessionId(h.sessionId)?.hasReplied).toBe(true)
+    },
+  )
+
+  it.each(['ephemeral', 'auto-close'] as const)('keeps the original %s cancellation policy after a receipt', async mode => {
+    const h = await startStoppableQuestion('listener')
+    const ephemeral = mode === 'ephemeral'
+    Object.assign(h.acquired, { disposeAfter: ephemeral })
+    Object.assign(h.latestItem.decision, { autoCloseAfterCompletion: !ephemeral })
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_progress' }
+    })
+    await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+    expect(await h.cleanup()).toEqual({ dispose: ephemeral, archive: ephemeral })
+    expect(h.archiveSession).toHaveBeenCalledTimes(ephemeral ? 1 : 0)
+    expect(h.replies()).toHaveLength(1)
+  })
+
+  it.each([0, 1, 2])('accounts only confirmed posts when missing receipt %i before stop', async missing => {
+    const h = await startStoppableQuestion('listener')
+    let index = 0
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementation(async () => {
+      const part = index++
+      if (part === 2) await h.stop()
+      return part === missing ? {} : { messageId: `om_chunk_${part}`, rootId: 'om_progress_root' }
+    })
+    await h.settle(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`)
+    expect(h.send).toHaveBeenCalledTimes(4)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.replies()).toHaveLength(1)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS.filter((_, i) => i !== missing).join('\n\n'))
+    expect(h.store.getBinding('cli_test:oc_team:om_progress_root')?.sessionId).toBe(h.sessionId)
+  })
+
+  it.each(['intermediate', 'standalone'] as const)('accounts for a stopped %s without a later reply', async phase => {
+    const h = await startStoppableQuestion('listener')
+    h.send.mockRejectedValueOnce(CARD_REJECTED()).mockImplementationOnce(async () => {
+      await h.stop()
+      return { messageId: 'om_first', rootId: 'om_first_root' }
+    })
+    const stream = questionStream(h)
+    await stream.emit(`${LONG_PROGRESS}\n\n${FAILED_NOTICE}`, phase)
+    await stream.settle()
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(await h.cleanup()).toEqual({ dispose: false, archive: false })
+    expect(h.archiveSession).not.toHaveBeenCalled()
+    expect(h.replies()).toHaveLength(1)
+    expect(h.mocks.recordWorkerReply.mock.calls[0]?.[1]).toBe(PROGRESS_PARTS[0])
+    expect(h.latestItem.activeTurn.questionNoticeExecutionId).toBeUndefined()
+  })
+})
+
+describe.each(['intermediate', 'standalone'] as const)('%s question post failures', phase => {
+  it.each(['first', 'later'] as const)('retains only the unsent text after explicit refusal of the %s post', async when => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED())
+    if (when === 'later') send.mockResolvedValueOnce({ messageId: 'om_first' })
+    send.mockRejectedValueOnce(Object.assign(new Error('invalid post'), { code: 230099 }))
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    expect(send).toHaveBeenCalledTimes(when === 'first' ? 2 : 3)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+    expect(final.includes('甲甲甲')).toBe(when === 'first')
+    expect(final).toContain(PROGRESS)
+    expect(final).toContain(CONCLUSION)
+    expect(final.split(FAILED_NOTICE)).toHaveLength(2)
+    expect(h.mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('invalid post'))
+  })
+
+  it.each(['timeout', 'unknown', 'missing'] as const)('does not replay a post with uncertain delivery (%s)', async mode => {
+    const h = await startQuestionTurn('failed', 'mention', 1)
+    Object.assign(h.latestItem.decision, { useCard: true })
+    const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED())
+    if (mode === 'timeout') send.mockRejectedValueOnce(Object.assign(new Error('network timeout'), { code: 'ETIMEDOUT' }))
+    else if (mode === 'unknown') send.mockRejectedValueOnce(new Error('notice post unavailable'))
+    else send.mockResolvedValueOnce({})
+    const stream = questionStream(h)
+    await stream.emit([PROGRESS_PARTS[0], PROGRESS, FAILED_NOTICE].join('\n\n'), phase)
+    await stream.emit(CONCLUSION, 'final')
+    await stream.settle()
+    const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+    expect(final).not.toContain('甲甲甲')
+    expect(final.includes(PROGRESS)).toBe(mode !== 'missing')
+    expect(final).toContain(CONCLUSION)
+    expect(final.split(FAILED_NOTICE)).toHaveLength(mode !== 'missing' ? 2 : 1)
+  })
+})
+
+it('does not retry ordinary tool progress when its first post is rejected', async () => {
+  const h = await startQuestionTurn('delivered', 'mention', 1)
+  Object.assign(h.latestItem.decision, { useCard: true })
+  const send = vi.mocked(h.transport.sendReply).mockRejectedValueOnce(CARD_REJECTED()).mockRejectedValueOnce(CARD_REJECTED())
+  const stream = questionStream(h)
+  await stream.emit(PROGRESS, 'intermediate')
+  await stream.emit(CONCLUSION, 'final')
+  await stream.settle()
+  const final = JSON.stringify(send.mock.calls.at(-1)![0].card)
+  expect(final).toContain(CONCLUSION)
+  expect(final).not.toContain(PROGRESS)
+})
 
 describe('question notices on rich-text fallback', () => {
   describe.each(['intermediate', 'standalone'] as const)('%s receipts', phase => {
@@ -416,7 +639,7 @@ describe('question notices on rich-text fallback', () => {
     const send = vi.mocked(h.transport.sendReply)
     send.mockRejectedValueOnce(CARD_REJECTED())
       .mockResolvedValueOnce({ messageId: 'om_progress', rootId: 'om_first_root' })
-      .mockRejectedValueOnce(new Error('notice post unavailable'))
+      .mockRejectedValueOnce(Object.assign(new Error('notice post unavailable'), { code: 230099 }))
     const stream = questionStream(h)
     const tail = mode === 'mixed' ? [PROGRESS, FAILED_NOTICE] : [FAILED_NOTICE]
     await stream.emit([PROGRESS_PARTS[0], ...tail].join('\n\n'), phase)

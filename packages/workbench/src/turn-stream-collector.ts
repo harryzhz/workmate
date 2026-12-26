@@ -432,8 +432,9 @@ export class TurnFinalReplyTracker {
           this.sentCount = Math.max(0, this.sentCount - 1)
           this.sentStandaloneCount = Math.max(0, this.sentStandaloneCount - 1)
         }
-        if (err instanceof PartialReplyError) this.retryTexts.push(err.remainingText)
-        else if (kind === 'standalone') this.retryTexts.push(trimmed)
+        if (err instanceof PartialReplyError) {
+          if (err.remainingText) this.retryTexts.push(err.remainingText)
+        } else if (kind === 'standalone') this.retryTexts.push(trimmed)
         this.onDispatchError?.(kind, err)
       })
   }

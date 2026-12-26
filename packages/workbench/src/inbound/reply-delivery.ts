@@ -451,7 +451,7 @@ export class TurnReplyDelivery {
     notice: PreparedNotice | undefined,
     sessionId: string | undefined,
     item: QueuedWorkerTurnItem,
-    isSuppressed?: () => boolean,
+    options: { isSuppressed?: () => boolean; batchItems?: readonly QueuedWorkerTurnItem[] },
   ): ReplyNotice | undefined {
     if (!notice || !sessionId) return
     const turn = item.activeTurn
@@ -463,9 +463,14 @@ export class TurnReplyDelivery {
         if (latest?.executionId !== notice.executionId || turn.questionNoticeExecutionId === notice.executionId) return
         return latest
       },
-      cancelled: () => this.host.isDisposed() || !!isSuppressed?.() || item.cancelController.signal.aborted ||
-        this.registry.isTurnUserCancelled(item) || this.registry.isTurnRecalled(turn.botId, item) ||
-        !!this.registry.getTurnDisabledScope(turn.botId, item),
+      interruption: () => {
+        if (this.host.isDisposed() || this.registry.isTurnRecalled(turn.botId, item) ||
+            this.registry.getTurnDisabledScope(turn.botId, item)) return 'cancelled'
+        if (this.registry.isTurnUserCancelled(item) ||
+            (options.batchItems && this.registry.isBatchUserCancelled(options.batchItems))) return 'stopped'
+        if (options.isSuppressed?.() || item.cancelController.signal.aborted) return 'cancelled'
+        return undefined
+      },
     }
   }
 
@@ -515,7 +520,7 @@ export class TurnReplyDelivery {
           session,
           {
             ...(targetSessionId ? { sessionId: targetSessionId } : {}),
-            notice: this.watchNotice(notice, targetSessionId, latestItem, isSuppressed),
+            notice: this.watchNotice(notice, targetSessionId, latestItem, { isSuppressed }),
             startedMs: latestItem.activeTurn.startedAtMs,
             ...(latestItem.senderName ? { senderName: latestItem.senderName } : {}),
             ...(latestItem.originHuman ? { originHuman: latestItem.originHuman } : {}),
@@ -568,7 +573,11 @@ export class TurnReplyDelivery {
         )
       }
       this.registry.persistActiveTurn(latestItem.activeTurn)
-      this.host.store.markBindingReplied(intermediate.routeKey)
+      if (intermediate.stoppedText && targetSessionId) {
+        this.recordStoppedReply(latestItem, targetSessionId, intermediate.routeKey, intermediate.stoppedText)
+      } else {
+        this.host.store.markBindingReplied(intermediate.routeKey)
+      }
     }
   }
 
@@ -724,10 +733,11 @@ export class TurnReplyDelivery {
   private computeCancelDisposeDecision(
     acquired: AcquiredAgent,
     routeKey: string,
+    confirmedReply = false,
   ): BatchSettlementDecision {
     const currentBinding = this.host.store.getBinding(routeKey)
     const dispose = Boolean(
-      acquired.disposeAfter || (acquired.isNew && currentBinding?.hasReplied === false),
+      acquired.disposeAfter || (!confirmedReply && acquired.isNew && currentBinding?.hasReplied === false),
     )
     return { dispose, archive: dispose }
   }
@@ -904,8 +914,7 @@ export class TurnReplyDelivery {
         {
           startedMs,
           preparedModelLabel: input.preparedModelLabel,
-          notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem,
-            () => this.registry.isBatchUserCancelled(batchItems)),
+          notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem, { batchItems }),
           ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
           ...(explicitOriginHuman || deliveryItem.originHuman
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
@@ -917,6 +926,10 @@ export class TurnReplyDelivery {
       )
       if (delivered.cancelled) {
         this.clearBatchPendingHandoffs(batchItems)
+        if (delivered.revisedText && delivered.sent?.messageId?.trim()) {
+          this.recordStoppedReply(deliveryItem, acquired.sessionId, delivered.routeKey, delivered.revisedText)
+          return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, delivered.routeKey, true) }
+        }
         this.host.store.recordEvent({
           botId: bot.id, chatId: deliveryItem.msg.chatId, routeKey: effectiveDecision.routeKey,
           sessionId: acquired.sessionId, traceId: deliveryItem.traceId, kind: 'lifecycle',
@@ -950,6 +963,26 @@ export class TurnReplyDelivery {
         settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
       }
     }
+  }
+
+  private markReply(item: QueuedWorkerTurnItem, routeKey: string, text: string): void {
+    if (text && item.msg.chatType === 'group') {
+      this.host.triage?.context.recordWorkerReply(routeKey, text, Date.now(), {
+        chatScopeKey: `chat:${item.activeTurn.botId}:${item.msg.chatId}`,
+      })
+    }
+    this.host.store.markBindingReplied(routeKey)
+  }
+
+  private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string): void {
+    const { activeTurn: turn, msg, traceId } = item
+    this.markReply(item, routeKey, text)
+    if (turn.topicExecution) turn.topicExecution.outcome = 'stopped'
+    this.host.store.recordEvent({
+      botId: turn.botId, chatId: msg.chatId, routeKey, sessionId, traceId,
+      durationMs: Date.now() - turn.startedAtMs, kind: 'reply',
+      summary: `用户已停止，已确认发送 ${text.length} 字，未继续投递`,
+    })
   }
 
   private async deliverAndRecordBatchReply(params: DeliverBatchReplyParams): Promise<
@@ -1007,12 +1040,7 @@ export class TurnReplyDelivery {
       }
     }
 
-    if (hasFinalText && latestItem.msg.chatType === 'group') {
-      this.host.triage?.context.recordWorkerReply(deliveredRouteKey, normalizedReply, Date.now(), {
-        chatScopeKey: `chat:${bot.id}:${latestItem.msg.chatId}`,
-      })
-    }
-    this.host.store.markBindingReplied(deliveredRouteKey)
+    this.markReply(latestItem, deliveredRouteKey, normalizedReply)
     this.host.store.recordMetric({
       botId: bot.id,
       chatId: latestItem.msg.chatId,
@@ -1521,6 +1549,7 @@ export class TurnReplyDelivery {
     },
   ): Promise<{
     readonly sent: boolean
+    readonly stoppedText?: string
     readonly noticeAcknowledged?: boolean
     readonly routeKey: string
     readonly rootId?: string
@@ -1555,7 +1584,7 @@ export class TurnReplyDelivery {
     if (!transmission.text) return { sent: false, routeKey: decision.routeKey }
     const { sent, noticeAcknowledged } = transmission
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
-    if (sid) {
+    if (sid && !transmission.cancelled) {
       const effectiveGroup =
         collabMeta?.groupConfig ??
         (msg.chatType === 'group'
@@ -1578,6 +1607,7 @@ export class TurnReplyDelivery {
     }
     return {
       sent: true,
+      ...(transmission.cancelled ? { stoppedText: transmission.text } : {}),
       noticeAcknowledged,
       routeKey,
       ...(sent?.rootId ? { rootId: sent.rootId } : {}),
@@ -1693,6 +1723,7 @@ export class TurnReplyDelivery {
     }
     const { sent } = transmission
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    if (transmission.cancelled) return { routeKey, sent, revisedText: transmission.text, cancelled: true }
     const result = {
       routeKey,
       ...(sent ? { sent } : {}),
@@ -1781,9 +1812,13 @@ export class TurnReplyDelivery {
       )
       return sendFallbackPosts({
         text, chunks, notice, replyMode, replyToMessageId,
+        onInterruptedError: error => this.host.ctx.logger.warn(
+          `[workmate] interrupted fallback post failed: ${describeLarkApiError(error).message}`,
+        ),
         send: async (chunk, anchor, withFooter) => {
           const sent = await transport.sendReply({
             chatId, replyToMessageId: anchor, replyMode, text: chunk,
+            ...(notice ? { resolveRetryTarget: () => notice.interruption() ? undefined : anchor } : {}),
             post: input.buildFallbackPost(chunk, withFooter),
           })
           record(sent)
