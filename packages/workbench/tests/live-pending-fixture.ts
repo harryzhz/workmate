@@ -79,11 +79,12 @@ export function pendingPageFixture(kind: 'group' | 'p2p' | 'ordinary' | 'chat' =
     intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
   })
   const suspend = () => recovery.suspendActiveTurnsForShutdown({ preserveLiveAgents: true })
-  function recall(messageId: string, chatId = 'room') {
+  function recall(messageId: string, chatId = 'room', recallType?: string) {
     registry.handleMessageRecalled('peer', peer as unknown as LarkBotTransport,
-      { botId: 'peer', larkAppId: 'peer-app', messageId, chatId }, { cancelMessage: () => false } as never)
+      { botId: 'peer', larkAppId: 'peer-app', messageId, chatId, recallType }, { cancelMessage: () => false } as never)
   }
-  async function reopen(expected: 'nothing' | 'patch' | 'ordinary' = 'nothing') {
+  async function reopen(expected: 'nothing' | 'patch' | 'ordinary' = 'nothing',
+    verify?: (storage: LarkBridgeStore) => void) {
     shutdown.abort()
     store.close()
     const next = new LarkBridgeStore(dir)
@@ -99,10 +100,11 @@ export function pendingPageFixture(kind: 'group' | 'p2p' | 'ordinary' | 'chat' =
         expect(JSON.stringify([transport.patchMessageCard.mock.calls, transport.sendReply.mock.calls])).toContain('已完成正文')
       }
       expect(next.listPendingTurns()).toHaveLength(0)
+      verify?.(next)
     } finally {
       stop.abort()
       next.close()
     }
   }
-  return { store, registry, turn, suspend, pause, recall, reopen, host, recovery, transport, bot, events, early, answer }
+  return { shutdown, store, registry, turn, suspend, pause, recall, reopen, host, recovery, transport, bot, events, early, answer }
 }

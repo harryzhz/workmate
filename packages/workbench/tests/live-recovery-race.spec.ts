@@ -114,7 +114,10 @@ it('keeps the text fallback when the platform echoes our own early card cleanup 
   await h.suspend()
   h.transport.pageCardReceipt.mockImplementation(async request => {
     if (request.action === 'verify') throw Error('preview verification unavailable')
-    if (request.action === 'retire') h.recall('early')
+    if (request.action === 'retire') {
+      request.onDeleteStart?.()
+      h.recall('early')
+    }
     return h.early
   })
   h.transport.sendReply.mockResolvedValue({ ...h.early, messageId: 'final' })

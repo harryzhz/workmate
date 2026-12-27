@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import type { PreviewRetirements } from '../live/preview-retirement.js'
 import { isPinnedPage } from '../live/turn.js'
 import {
   matchesPageSource,
@@ -747,7 +748,8 @@ export class TurnStateRegistry {
     if (!turn.pageRecalled && !turn.inboundMsg?.pageSourceRecalled &&
         !(turn.cancelController && this.withdrawnSources.has(turn.cancelController)) &&
         !this.host.store.pendingPageSourceRecalled?.(turn.id) &&
-        !this.host.liveAnswers?.hasRecalled?.(source.msg, pageSourceIds(source))) return false
+        !this.host.liveAnswers?.hasRecalled?.(source.msg,
+          pageSourceIds(source, 'lifecycleState' in turn ? this.host.liveAnswers.retirements : undefined))) return false
     if ('lifecycleState' in turn) turn.pageRecalled = true
     this.host.store.retirePageTurn?.(turn.id)
     return true
@@ -1035,6 +1037,8 @@ export class TurnStateRegistry {
     const chatId = event.chatId?.trim() || undefined
     const scope = this.host.liveAnswers?.revokeSource(botId, messageId, chatId)
     const pageChat = scope?.chatId ?? chatId
+    // An administrator withdrawal cannot be an echo of the author's own DELETE.
+    const deleting = event.recallType === 'group_admin' ? undefined : this.host.liveAnswers?.retirements
     const firstSeen = !stopping && (scope?.firstSeen ??
       this.recalledMessages.mark(botId, messageId, Date.now(), chatId))
     const matches = (item: Pick<InflightCancelEntry, 'botId' | 'messageId' | 'chatId'>) =>
@@ -1047,7 +1051,7 @@ export class TurnStateRegistry {
     for (const turn of this.activeTurns.values()) {
       if (turn.settled) continue
       const source = pageSource(turn)
-      if (matchesPageSource(source, botId, messageId, pageChat)) {
+      if (matchesPageSource(source, botId, messageId, pageChat, deleting)) {
         if (turn.cancelController) this.withdrawnSources.add(turn.cancelController)
         if (isPinnedPage(source?.page)) {
           turn.pageRecalled = true
@@ -1063,7 +1067,7 @@ export class TurnStateRegistry {
     }
     for (const entry of [...this.inflightCancels]) {
       const source = this.pageInputs.get(entry.controller)?.()
-      const affected = matchesPageSource(source, botId, messageId, pageChat)
+      const affected = matchesPageSource(source, botId, messageId, pageChat, deleting)
       if (affected) this.withdrawnSources.add(entry.controller)
       if (!(firstSeen && matches(entry)) && !(affected && isPinnedPage(source?.page))) continue
       matchedAny = true
@@ -1071,7 +1075,7 @@ export class TurnStateRegistry {
     }
 
     const pending = this.recallCleanup('读取待恢复轮次', () => this.host.store.listPendingTurns())
-    const pages = this.retirePendingPages(pending ?? [], botId, messageId, pageChat)
+    const pages = this.retirePendingPages(pending ?? [], botId, messageId, pageChat, deleting)
     if (pages.size) matchedAny = true
     if (!firstSeen) return
     const buffered = listenerDebounce.cancelMessage(botId, messageId, chatId)
@@ -1108,12 +1112,13 @@ export class TurnStateRegistry {
     if (matchedAny) this.host.ctx.logger.info('[workmate] 原消息已撤回，已取消关联轮次')
   }
 
-  private retirePendingPages(pending: readonly LarkPendingTurn[], bot: string, id: string, chat?: string) {
+  private retirePendingPages(pending: readonly LarkPendingTurn[], bot: string, id: string, chat?: string,
+    deleting?: PreviewRetirements) {
     const confirmed = new Set<string>()
     const undecided: string[] = []
     for (const turn of pending) {
       const source = pageSource(this.activeTurns.get(turn.id) ?? turn)
-      if (!source || !matchesPageSource(source, bot, id, chat)) continue
+      if (!source || !matchesPageSource(source, bot, id, chat, deleting)) continue
       if (isPinnedPage(source.page)) {
         confirmed.add(turn.id)
       } else if (!source.page && !turn.inboundMsg?.mergedInput && source.msg.senderType === 'user' &&

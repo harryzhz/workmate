@@ -4,9 +4,10 @@ import type { TurnExecutionHooksInput } from '../inbound/turn-execution-hooks.js
 import type { ActiveTurnRecord } from '../inbound/turn-state-registry.js'
 import { directLive } from '../live.js'
 import { confirmedParts } from './audience.js'
-import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback, retirePreviewCard,
+import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback,
   sendPreviewCard, withPageReceipt, type PreviewCardReceipt } from './delivery.js'
 import { restoredPreviewReceipt } from './preview-card.js'
+import { samePreviewReceipt } from './preview-retirement.js'
 import { pageTurn, samePageRecipient } from './turn.js'
 import type { PagePreview } from './previews.js'
 
@@ -45,8 +46,8 @@ function previewReceipt(input: TurnExecutionHooksInput, mode: NonNullable<Return
   }
   async function remove(receipt: PreviewCardReceipt) {
     try {
-      await retireForFallback({ transport, msg, service: host.liveAnswers, signal: host.shutdownSignal, markPreview: mark,
-        warn }, receipt)
+      await retireForFallback({ transport, msg, turnId: turn.id, service: host.liveAnswers,
+        signal: host.shutdownSignal, onRetired: clearConfirmedCard(turn), warn }, receipt)
     } catch (error) {
       if (error instanceof LiveDeliveryError && error.retired) return recall()
       warn()
@@ -120,7 +121,7 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
     }
   }
   return {
-    start, stop, mark,
+    start, stop,
     input(number: number, id: string) {
       if (exactInput || turn.userMessageId !== id || !id || !Number.isSafeInteger(number) || number < 1) return stop()
       exactInput = number
@@ -161,23 +162,26 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
 
 export type PreviewTurn = NonNullable<ReturnType<typeof createPreviewTurn>>
 
-type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'pageDelivery' | 'pageRecalled'>
+type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'pageDelivery' | 'pageRecalled'> & { id?: string }
 
-function markPreview(turn: FinishingTurn) {
-  return turn.preview?.mark ?? ((early: 'claimed' | PreviewCardReceipt) => {
-    if (turn.pageDelivery) turn.pageDelivery = { ...turn.pageDelivery, early }
-  })
+function clearConfirmedCard(turn: FinishingTurn) {
+  return (receipt: PreviewCardReceipt) => {
+    const page = turn.pageDelivery
+    if (page && samePreviewReceipt(page.early, receipt)) turn.pageDelivery = { ...page, early: 'claimed' }
+  }
 }
 
-export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string) => void) {
+export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string) => void, service?: Delivery['service']) {
   if (turn.preview) return turn.preview.stop()
   const saved = restoredPreviewReceipt(turn.inboundMsg, turn.pageDelivery?.early)
-  if (saved) {
-    try {
-      await retirePreviewCard(turn.transport, saved, undefined, markPreview(turn))
-    } catch {
-      warn('历史预览卡撤销未确认，未恢复草稿授权')
-    }
+  if (!saved || !turn.inboundMsg) return
+  try {
+    await retireForFallback({ transport: turn.transport, msg: turn.inboundMsg, turnId: turn.id,
+      service, signal: turn.cancelController?.signal ?? new AbortController().signal,
+      onRetired: clearConfirmedCard(turn), warn }, saved)
+  } catch (error) {
+    if (error instanceof LiveDeliveryError && error.retired) turn.pageRecalled = true
+    warn('历史预览卡撤销未确认，未恢复草稿授权')
   }
 }
 
@@ -186,7 +190,8 @@ type Delivery = Parameters<typeof deliverLive>[0]
 export async function finishPage(input: Delivery, turn: FinishingTurn) {
   const preview = turn.preview
   const cancelled = input.cancelled
-  input = { ...input, cancelled: () => !!turn.pageRecalled || cancelled(), markPreview: markPreview(turn) }
+  input = { ...input, turnId: turn.id ?? input.turnId,
+    cancelled: () => !!turn.pageRecalled || cancelled(), onRetired: clearConfirmedCard(turn) }
   const receipt = preview ? await preview.take() : restoredPreviewReceipt(input.msg, turn.pageDelivery?.early)
   const original = turn.pageDelivery?.early
   if (turn.pageRecalled || (original && original !== 'claimed' &&

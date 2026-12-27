@@ -89,7 +89,10 @@ it.each(['expiry', 'stop', 'fallback'])('allows delivery after confirmed system 
   h.ack.resolve(card)
   await setImmediate()
   h.verify.mockImplementation(async request => {
-    if (request.action === 'retire') h.service.revoke('peer', card.messageId, 'room')
+    if (request.action === 'retire') {
+      request.onDeleteStart?.()
+      h.service.revoke('peer', card.messageId, 'room')
+    }
     return card
   })
   if (reason === 'expiry') await vi.advanceTimersByTimeAsync(601_000)
@@ -122,11 +125,12 @@ it('does not publish a late fallback ACK after its own withdrawal has left the o
 
 it('keeps the original question recoverable after the platform echoes our own delete before ACK', async () => {
   const h = pendingPageFixture()
-  h.transport.pageCardReceipt.mockImplementationOnce(async () => {
+  h.transport.pageCardReceipt.mockImplementationOnce(async request => {
+    if (request.action === 'retire') request.onDeleteStart?.()
     h.recall(h.early.messageId)
     return h.early
   })
-  await discardPreview(h.turn, vi.fn())
+  await discardPreview(h.turn, vi.fn(), h.host.liveAnswers)
   expect(h.turn.cancelController!.signal.aborted).toBe(false)
   await h.suspend()
   await h.reopen('ordinary')

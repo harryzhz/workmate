@@ -5,7 +5,7 @@ import type { LiveProposal } from '../turn-stream-collector.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
 import type { LiveService } from './service.js'
 import { pageRequest, PART_TIMEOUT_MS, reconcilePageSend, replacePreview, retirePreviewCard,
-  type CardDelivery, type MarkPreview, type PreviewCardReceipt } from './preview-card.js'
+  type CardDelivery, type PreviewCardReceipt } from './preview-card.js'
 
 export { PreviewCardError, retirePreviewCard, sendPreviewCard, type PreviewCardReceipt } from './preview-card.js'
 
@@ -24,7 +24,8 @@ interface Delivery extends CardDelivery {
   footer: ReplyFooterOptions
   earlyCard?: PreviewCardReceipt
   previewAttempt?: boolean
-  markPreview?: MarkPreview
+  turnId?: string
+  onRetired?(card: PreviewCardReceipt): void
   onPreviewRevoked?(): void
   onPublished?(): void
   cancelled(): boolean
@@ -85,25 +86,42 @@ async function sendPart(input: Delivery, part: Part, anchor: string, stopped: ()
   }
 }
 
-// A successful cleanup is ours. A user withdrawal during failed cleanup
-// still forbids the fallback, even after the early card left the send set.
+// A matching recall while DELETE awaits its ACK may be our own echo.
+// Keep watching it and retain the verified card until the result is known.
 export async function retireForFallback(
-  input: Pick<Delivery, 'transport' | 'service' | 'signal' | 'msg' | 'markPreview' | 'warn'>,
-  receipt: PreviewCardReceipt,
+  input: Pick<Delivery, 'transport' | 'service' | 'signal' | 'msg' | 'turnId' | 'onRetired' | 'warn'>,
+  receipt: PreviewCardReceipt, associated?: Set<string>,
 ) {
-  const { service, msg } = input
-  if (service?.hasRecalled(msg, [receipt.messageId])) throw retired()
+  const { service, msg, turnId } = input
   const watch = service?.publications?.watchReceipt(msg)
+  const recalled = () => !!(watch?.recalled(receipt.messageId) || service?.hasRecalled(msg, [receipt.messageId]))
+  let release: (() => void) | undefined
+  const submit = (signal: AbortSignal) => {
+    if (recalled()) throw retired()
+    if (turnId) release = service?.retirements?.begin(turnId, msg, receipt, signal, recalled)
+    // The request watch retains the ID while the publication still tracks
+    // the question, its reply target and any previously delivered segments.
+    associated?.delete(receipt.messageId)
+  }
   try {
-    await retirePreviewCard(input.transport, receipt, input.signal, input.markPreview)
+    if (recalled()) throw retired()
+    await retirePreviewCard(input.transport, receipt, input.signal, submit)
   } catch (error) {
-    if (isLarkMessageRecalledError(error) || watch?.recalled(receipt.messageId) ||
-        service?.hasRecalled(msg, [receipt.messageId])) throw retired()
-    // The server already revoked the preview. Never delete an unverified card.
+    associated?.add(receipt.messageId)
+    if (isLarkMessageRecalledError(error) || recalled() || error instanceof LiveDeliveryError) {
+      if (turnId) service?.retirements?.settle(turnId, msg, receipt, 'withdrawn')
+      throw retired()
+    }
+    // The preview grant is gone. Never delete an unverified card.
     input.warn('[workmate] 预览卡无法核实或撤销，单独发送终稿')
+    return
   } finally {
+    release?.()
     watch?.off()
   }
+  associated?.delete(receipt.messageId)
+  if (turnId) service?.retirements?.settle(turnId, msg, receipt, 'removed')
+  input.onRetired?.(receipt)
 }
 
 // Only a preflight refusal or an explicit business rejection reaches this
@@ -114,8 +132,7 @@ async function updateFirst(input: Delivery, part: Part, associated: Set<string>,
   if (updated) return updated
   if (stopped()) throw retired()
   input.onPreviewRevoked?.()
-  associated.delete(receipt.messageId)
-  await retireForFallback(input, receipt)
+  await retireForFallback(input, receipt, associated)
   if (stopped()) throw retired()
 }
 

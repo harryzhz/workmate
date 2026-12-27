@@ -21,6 +21,12 @@ const platform = (card: unknown) => ({
   body: { content: JSON.stringify(card) },
 })
 
+function deferredAck() {
+  let resolve!: (result: { code: number }) => void
+  const promise = new Promise<{ code: number }>(done => { resolve = done })
+  return { promise, resolve }
+}
+
 function fixture() {
   const store = new InMemoryOutboundMessageContentStore()
   const transport = new LarkBotTransport(bot, { onMessage: () => {} }, { outboundMessageStore: store })
@@ -88,12 +94,81 @@ it.each(['id', 'app', 'chat', 'thread', 'parent', 'root', 'forwardable', 'delete
     if (reason === 'forwardable') row.body = platform({ ...preview, config: { enable_forward: true } }).body
     if (reason === 'placeholder') row.body.content = '请升级至最新版本客户端，以查看内容'
     get.mockResolvedValueOnce({ code: reason === 'code' ? 400 : 0, data: { items: [row] } })
-    const check = transport.pageCardReceipt({ action: 'retire', receipt, ...budget })
+    const onDeleteStart = vi.fn()
+    const check = transport.pageCardReceipt({ action: 'retire', receipt, onDeleteStart, ...budget })
     if (reason === 'deleted') await expect(check).rejects.toMatchObject({ code: 230006 })
     else if (reason === 'code') await expect(check).rejects.toMatchObject({ code: 400 })
     else expect(await check).toBeUndefined()
+    expect(onDeleteStart).not.toHaveBeenCalled()
     expect(remove).not.toHaveBeenCalled()
   })
+
+it('opens the self-recall window only after GET and accepts an early echo only with a successful DELETE', async () => {
+  const { store, get, remove, transport, budget } = fixture()
+  const order: string[] = []
+  get.mockImplementationOnce(async () => {
+    order.push('get')
+    return { code: 0, data: { items: [platform(preview)] } }
+  })
+  const onDeleteStart = () => { order.push('ready') }
+  remove.mockImplementationOnce(async () => {
+    order.push('delete')
+    recallCard(store, receipt.messageId, 'peer', receipt.chatId)
+    return { code: 0, data: {} }
+  })
+  const result = transport.pageCardReceipt({ action: 'retire', receipt, onDeleteStart, ...budget })
+  expect(order).toEqual(['get'])
+  await expect(result).resolves.toMatchObject({ messageId: receipt.messageId })
+  expect(order).toEqual(['get', 'ready', 'delete'])
+  expect(remove).toHaveBeenCalledOnce()
+  expect(remove).toHaveBeenCalledWith({ path: { message_id: receipt.messageId } })
+})
+
+it.each(['withdraw during read', 'throw', 'abort', 'recall'])('does not submit DELETE after %s', async reason => {
+  const { transport, store, get, remove, budget } = fixture()
+  const cancel = new AbortController()
+  const recall = () => recallCard(store, receipt.messageId, 'peer', receipt.chatId)
+  const onDeleteStart = vi.fn(() => {
+    if (reason === 'throw') throw Error('cancelled by owner')
+    if (reason === 'abort') cancel.abort()
+    if (reason === 'recall') recall()
+  })
+  const result = transport.pageCardReceipt({ ...budget, action: 'retire', receipt, signal: cancel.signal, onDeleteStart })
+  expect(get).toHaveBeenCalledOnce()
+  if (reason === 'withdraw during read') recall()
+  await expect(result).rejects.toThrow()
+  expect(onDeleteStart).toHaveBeenCalledTimes(reason === 'withdraw during read' ? 0 : 1)
+  expect(remove).not.toHaveBeenCalled()
+})
+
+it('does not accept a late DELETE acknowledgement after cancellation', async () => {
+  const { transport, remove, store, budget } = fixture()
+  const cancel = new AbortController()
+  const ack = deferredAck()
+  remove.mockImplementationOnce(() => {
+    cancel.abort()
+    return ack.promise
+  })
+  const result = transport.pageCardReceipt({ ...budget, action: 'retire', receipt, signal: cancel.signal })
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce())
+  ack.resolve({ code: 0 })
+  await expect(result).rejects.toThrow()
+  expect(store.isRecalled(receipt.messageId)).toBe(false)
+})
+
+it.each([
+  ['missing code', {}], ['rejection', { code: 400 }], ['string code', { code: '0' }],
+  ['invalid data', { code: 0, data: [] }], ['wrong id', { code: 0, data: { message_id: 'other' } }],
+  ['wrong chat', { code: 0, data: { chat_id: 'elsewhere' } }], ['not deleted', { code: 0, data: { deleted: false } }],
+] as const)('does not mark an uncertain DELETE as successful (%s)', async (_, response) => {
+  const { transport, remove, store, budget } = fixture()
+  remove.mockResolvedValueOnce(response)
+  const onDeleteStart = vi.fn()
+  await expect(transport.pageCardReceipt({ action: 'retire', receipt, onDeleteStart, ...budget })).rejects.toThrow()
+  expect(onDeleteStart).toHaveBeenCalledOnce()
+  expect(remove).toHaveBeenCalledOnce()
+  expect(store.isRecalled(receipt.messageId)).toBe(false)
+})
 
 it('requires the exact message id on a PATCH response and scopes its cache to the original chat', async () => {
   const { patch, transport, store, budget } = fixture()
@@ -186,7 +261,7 @@ it.each(recalls)('checks $scope readback and PATCH against recalls by $by in $ch
 it.each(recalls)('scopes in-flight $scope PATCH cancellation by $by in $chat', async ({ scope, by, chat, revoked }) => {
   const { store, transport, patch } = fixture()
   const pageReceipt = scope === 'p2p' ? { ...receipt, privateBotId: bot.id } : receipt
-  const ack = Promise.withResolvers<{ code: number }>()
+  const ack = deferredAck()
   patch.mockReturnValueOnce(ack.promise)
   const pending = transport.patchMessageCard('early', preview, { pageReceipt, throwOnError: true })
   expect(patch).toHaveBeenCalledOnce()

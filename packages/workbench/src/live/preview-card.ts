@@ -88,22 +88,14 @@ export async function sendPreviewCard(input: PreviewSend): Promise<PreviewCardRe
   }
 }
 
-export type MarkPreview = (early: PreviewCardReceipt | 'claimed') => void
-
 export async function retirePreviewCard(transport: PageTransport, receipt: PreviewCardReceipt,
-  signal: AbortSignal = new AbortController().signal, mark?: MarkPreview) {
+  signal: AbortSignal = new AbortController().signal, onDeleteStart?: (signal: AbortSignal) => void) {
   const read = transport.pageCardReceipt?.bind(transport)
   if (!read) throw new PreviewCardError('unknown')
-  // The platform can echo our DELETE before it acknowledges the request.
-  // Detach only this early card, never the question or its reply target.
-  mark?.('claimed')
-  try {
-    const removed = await pageRequest(signal, Date.now() + VERIFY_MS, budget => read({ ...budget, action: 'retire', receipt }))
-    if (!removed) throw new PreviewCardError('unknown')
-  } catch (error) {
-    mark?.(receipt)
-    throw error
-  }
+  const removed = await pageRequest(signal, Date.now() + VERIFY_MS, budget =>
+    read({ ...budget, action: 'retire', receipt, onDeleteStart: () => onDeleteStart?.(budget.signal) }))
+  if (removed?.messageId !== receipt.messageId || removed.chatId !== receipt.chatId ||
+      removed.larkAppId !== receipt.larkAppId) throw new PreviewCardError('unknown')
 }
 
 export interface CardDelivery {

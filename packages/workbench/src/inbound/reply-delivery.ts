@@ -637,7 +637,7 @@ export class TurnReplyDelivery {
     if (surviving.deliveryItem !== latestItem) pending = undefined
     const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
     if (outcome.isSilentSkip || outcome.silencedItem || pending || !outcome.hasFinalText) {
-      for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text))
+      for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
     }
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
@@ -1237,7 +1237,7 @@ export class TurnReplyDelivery {
     if (err instanceof TurnAbortedError && (err.kind === 'disposed' || err.kind === 'interrupted')) {
       return this.handleRestartAbortFailure(input, targetCtx, err)
     }
-    for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text))
+    for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
     const controlledAbort = this.resolveControlledAbortSpec(input, targetCtx)
     if (controlledAbort) {
       return this.handleControlledAbortFailure(input, targetCtx, controlledAbort)
@@ -1670,7 +1670,7 @@ export class TurnReplyDelivery {
     const sendPage = item && !textOnly && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
     const footer = protectedReply ? pageFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
     if (!sendPage && item && !collabMeta?.pendingQuestion) {
-      await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text))
+      await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
     }
     if (!sendPage && item && protectedReply && this.registry.isPageTurnRecalled(item.activeTurn)) {
       throw new LiveDeliveryError('交互页已撤回，停止投递', true)

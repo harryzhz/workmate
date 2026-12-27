@@ -8,6 +8,7 @@ import { AnswerRepository, type Answer, type PageAnswer } from './repository.js'
 import { LiveFollow, type FollowPolicy } from './follow.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
 import { PagePreviews } from './previews.js'
+import { PreviewRetirements } from './preview-retirement.js'
 import { PagePublications } from './publication.js'
 import { validatePage } from './page-sandbox.js'
 
@@ -27,6 +28,7 @@ export class LiveService {
   private readonly repo: AnswerRepository
   readonly previews: PagePreviews
   readonly publications: PagePublications
+  readonly retirements: PreviewRetirements
   readonly follow: LiveFollow
 
   constructor(private readonly host: Host) {
@@ -36,6 +38,7 @@ export class LiveService {
       (msg, ids) => this.hasRecalled(msg, ids))
     host.store.watchPreviewAccess?.(host.signal, this.previews)
     this.publications = new PagePublications(host.signal)
+    this.retirements = new PreviewRetirements(host.store.db)
     this.follow = new LiveFollow({
       policy: host.follow, repo: this.repo, origin: () => host.origin(),
       admitted: answer => {

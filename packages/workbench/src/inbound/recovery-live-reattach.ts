@@ -1007,7 +1007,7 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
     ? await formatReplyModelLabel(host, original) : undefined
   try {
     const result = await finishPage({
-      msg, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
+      msg, turnId: turn.id, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
       useCard: plan.useCard, footer: { bot: plan.cardBot, topicTitle, modelLabel }, text,
       empty: original?.mode === 'empty', recoveredText: true, cancelled,
       signal: AbortSignal.any([targets.signal, host.shutdownSignal]),

@@ -32,7 +32,8 @@ interface CardCheck {
 }
 
 export type PageCardCheck = CardCheck & (
-  | { action: 'verify' | 'retire'; receipt: PreviewCardReceipt }
+  | { action: 'verify'; receipt: PreviewCardReceipt }
+  | { action: 'retire'; receipt: PreviewCardReceipt; readonly onDeleteStart?: () => void }
   | { action: 'patch'; receipt: PreviewCardReceipt; card: Record<string, unknown> }
   | { action: 'send'; receipt: Omit<PreviewCardReceipt, 'messageId' | 'previewHash'>; card: Record<string, unknown> }
 )
@@ -111,6 +112,18 @@ function matchesSource(item: PlatformMessage, query: PageCardCheck, botOpenId?: 
   return (item.parent_id || undefined) === (receipt.parentId || undefined)
 }
 
+function confirmDeletion(result: unknown, receipt: PreviewCardReceipt) {
+  assertLarkApiResponseOk(result, '预览入口撤销')
+  const response = fields(result)
+  if (!response || !Object.hasOwn(response, 'code') || response.code !== 0) throw Error('预览入口撤销未确认')
+  if (response.data === undefined) return
+  const data = fields(response.data)
+  const expected = { message_id: receipt.messageId, chat_id: receipt.chatId, deleted: true }
+  if (!data || Object.entries(expected).some(([key, value]) => key in data && data[key] !== value)) {
+    throw Error('预览入口撤销回执与原消息不一致')
+  }
+}
+
 // Read the original SDK payload directly. Public history deliberately strips
 // capability URLs and may replace a platform placeholder from a local cache.
 export async function pageCardReceipt(
@@ -145,11 +158,13 @@ export async function pageCardReceipt(
     if (matches.length !== 1 || !item?.message_id || recalled(item.message_id)) return
     if (query.action === 'retire') {
       check()
+      // Recalls during GET are external. Only a verified DELETE may have an early echo.
+      query.onDeleteStart?.()
+      check()
+      if (recalled(item.message_id)) throw Object.assign(Error('预览卡已撤回'), { code: 230006 })
       const removed = await client.im.message.delete({ path: { message_id: item.message_id } })
       check()
-      assertLarkApiResponseOk(removed, '预览入口撤销')
-      const id = fields(removed.data)?.message_id
-      if (removed.code !== 0 || (id !== undefined && id !== item.message_id)) throw Error('预览入口撤销未确认')
+      confirmDeletion(removed, query.receipt)
     }
     return { messageId: item.message_id, rootId: item.root_id, threadId: item.thread_id,
       chatId: item.chat_id, larkAppId: bot.larkAppId }
