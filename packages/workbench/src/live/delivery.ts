@@ -5,7 +5,7 @@ import type { LiveProposal } from '../turn-stream-collector.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
 import type { LiveService } from './service.js'
 import { pageRequest, PART_TIMEOUT_MS, reconcilePageSend, replacePreview, retirePreviewCard,
-  type CardDelivery, type PreviewCardReceipt } from './preview-card.js'
+  type CardDelivery, type MarkPreview, type PreviewCardReceipt } from './preview-card.js'
 
 export { PreviewCardError, retirePreviewCard, sendPreviewCard, type PreviewCardReceipt } from './preview-card.js'
 
@@ -24,6 +24,7 @@ interface Delivery extends CardDelivery {
   footer: ReplyFooterOptions
   earlyCard?: PreviewCardReceipt
   previewAttempt?: boolean
+  markPreview?: MarkPreview
   onPreviewRevoked?(): void
   onPublished?(): void
   cancelled(): boolean
@@ -43,6 +44,22 @@ async function prepare(input: Delivery) {
 
 const retired = () => new LiveDeliveryError('交互页已取消或失效，已停止投递', true)
 type Part = ReturnType<typeof liveReplyParts>[number]
+
+export async function withPageReceipt<T extends SendLarkReplyResult | null>(
+  service: LiveService | undefined, msg: CardDelivery['msg'], send: () => Promise<T>, associated?: ReadonlySet<string>,
+): Promise<T> {
+  const watch = service?.publications?.watchReceipt(msg)
+  try {
+    const sent = await send()
+    if (sent?.messageId && watch?.recalled(sent.messageId)) throw retired()
+    if (watch && associated) {
+      for (const id of associated) if (watch.recalled(id)) throw retired()
+    }
+    return sent
+  } finally {
+    watch?.off()
+  }
+}
 
 async function sendPart(input: Delivery, part: Part, anchor: string, stopped: () => boolean,
   overall: number, canReplace: boolean, confirmed: readonly SendLarkReplyResult[]) {
@@ -70,13 +87,22 @@ async function sendPart(input: Delivery, part: Part, anchor: string, stopped: ()
 
 // A successful cleanup is ours. A user withdrawal during failed cleanup
 // still forbids the fallback, even after the early card left the send set.
-export async function retireForFallback(input: Delivery, receipt: PreviewCardReceipt) {
+export async function retireForFallback(
+  input: Pick<Delivery, 'transport' | 'service' | 'signal' | 'msg' | 'markPreview' | 'warn'>,
+  receipt: PreviewCardReceipt,
+) {
+  const { service, msg } = input
+  if (service?.hasRecalled(msg, [receipt.messageId])) throw retired()
+  const watch = service?.publications?.watchReceipt(msg)
   try {
-    await retirePreviewCard(input.transport, receipt, input.signal)
+    await retirePreviewCard(input.transport, receipt, input.signal, input.markPreview)
   } catch (error) {
-    if (isLarkMessageRecalledError(error) || input.service?.hasRecalled(input.msg, [receipt.messageId])) throw retired()
+    if (isLarkMessageRecalledError(error) || watch?.recalled(receipt.messageId) ||
+        service?.hasRecalled(msg, [receipt.messageId])) throw retired()
     // The server already revoked the preview. Never delete an unverified card.
     input.warn('[workmate] 预览卡无法核实或撤销，单独发送终稿')
+  } finally {
+    watch?.off()
   }
 }
 
@@ -143,7 +169,8 @@ async function sendParts(input: Delivery, associated: Set<string>, overall: numb
       const last = !parts.length
       const patched = first && await updateFirst(input, part, associated, stopped, overall)
       first = false
-      const sent = patched || await sendPart(input, part, anchor, stopped, overall, !!part.card || (last && !!ready), confirmed)
+      const sent = patched || await withPageReceipt(service, msg,
+        () => sendPart(input, part, anchor, stopped, overall, !!part.card || (last && !!ready), confirmed), associated)
       if (sent === null) {
         if (part.card) {
           const suffix = [part, ...parts].map(p => p.markdown).join('\n\n')

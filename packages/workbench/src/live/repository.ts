@@ -1,5 +1,5 @@
 import { MessageRecalls } from '../message-recalls.js'
-import { answerRemoval } from './answer-removal.js'
+import { recallWrites } from '../storage/recall-writes.js'
 import { recalledMessageIds } from '../storage/outbound-card-repo.js'
 import { PAGE_FORMAT, type LiveNode, type LiveResponse } from '@workmate/live'
 import { legacySnapshot } from './view.js'
@@ -38,7 +38,7 @@ export class AnswerRepository {
 
   constructor(private readonly db: BridgeDatabase, private readonly recalls = new MessageRecalls(db),
     shutdown?: AbortSignal) {
-    this.removal = answerRemoval(db)
+    this.removal = recallWrites(db).live_answers
     this.removal.flush()
     // Storage may recover just before shutdown, with no subsequent reader.
     shutdown?.addEventListener('abort', () => this.removal.flush(), { once: true })
@@ -87,7 +87,7 @@ export class AnswerRepository {
     }
     if (this.revoked(answer)) {
       // The recall can precede the workbench callback, or the process can restart before it runs.
-      this.removal.remove([id])
+      this.removal.apply([id])
       return
     }
     if (answer.format === PAGE_FORMAT) {
@@ -127,7 +127,7 @@ export class AnswerRepository {
           OR EXISTS (SELECT 1 FROM json_each(payload, '$.anchors') WHERE value = ?))`)
       .all(chat, chat, bot, chat, message, message, message, message)
     const ids = rows.map(row => String(row.id))
-    this.removal.remove(ids)
+    this.removal.apply(ids)
     return ids
   }
 }

@@ -22,6 +22,7 @@ import {
 } from '../turn-recovery.js'
 import type { TopicExecution } from '../topics/topic-execution.js'
 import type { LarkPendingTurn } from '../types.js'
+import { pageSource } from './page-recall.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
   normalizeOriginHuman,
@@ -62,6 +63,14 @@ interface RecoveryHooks {
 
 function countIntermediates(members: readonly LarkPendingTurn[]): number {
   return members.reduce((sum, m) => sum + (m.intermediateSentCount ?? 0), 0)
+}
+
+// A saved assistant message can identify a page before its pending row was
+// updated. Use that evidence for cancellation only, never to grant a capability.
+function recoverySource(member: LarkPendingTurn, bot?: LarkBotConfig, detected?: boolean): LarkPendingTurn {
+  const msg = member.inboundMsg
+  if (!detected || !bot || !msg || msg.pageDelivery || msg.mergedInput) return member
+  return { ...member, inboundMsg: { ...msg, pageDelivery: { mode: 'auto', agentPreset: bot.agentPreset } } }
 }
 
 export type ReplayTurnRunner = (
@@ -150,6 +159,10 @@ export class TurnRecoveryCoordinator {
 
     for (const record of this.registry.activeTurns.values()) {
       if (record.settled) continue
+      if (this.registry.isPageTurnRecalled(record)) {
+        transitionTurnLifecycle(record, 'cancelled_recall', { settle: true })
+        continue
+      }
       transitionTurnLifecycle(record, 'suspended_reload', { settle: true })
       const isExecutingTurn = record.targetTurn !== undefined || Boolean(record.userMessageId)
       const canPreserveLive =
@@ -220,19 +233,10 @@ export class TurnRecoveryCoordinator {
           this.registry.persistActiveTurn(record, { force: true })
         }
       }),
-      ...nonRecoverable.map(async (record) => {
-        await this.delivery.closeTurnCot(record, 'interrupted', {
-          notice: '本轮执行因服务重载或停机已中断',
-          timeoutMs: cotCloseTimeoutMs,
-        })
-        await this.delivery.deliverInterruptedTurnCleanup({
-          transport: record.transport,
-          turn: record,
-          intermediateSentCount: record.intermediateSentCount,
-          auditSummary: '本轮执行因服务重载或停机已中断',
-          replyText: '本轮执行因服务重载或停机已中断，可重新回复继续。',
-        })
-      }),
+      ...nonRecoverable.map(record => this.notifyInterrupted(
+        record.transport, record, record.intermediateSentCount, '本轮执行因服务重载或停机已中断',
+        notice => this.delivery.closeTurnCot(record, 'interrupted', { notice, timeoutMs: cotCloseTimeoutMs }),
+      )),
     ])
 
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -254,9 +258,15 @@ export class TurnRecoveryCoordinator {
     const surviving: LarkPendingTurn[] = []
     let recalledCount = 0
     for (const m of members) {
+      // Page revocation owns deferred deletion when storage cannot be written.
+      if (this.registry.isPageTurnRecalled(m)) {
+        recalledCount += 1
+        continue
+      }
+      const mergedGroup = m.inboundMsg?.mergedInput && m.inboundMsg.chatType === 'group'
       if (this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
           this.host.store.outboundCardRepo?.isRecalled(m.messageId, {
-            chatId: m.chatId, botId: m.inboundMsg?.chatType === 'p2p' ? m.botId : undefined,
+            chatId: m.chatId, botId: mergedGroup ? undefined : m.botId,
           })) {
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
@@ -424,9 +434,11 @@ export class TurnRecoveryCoordinator {
 
     // /stop and recall delete persisted rows while inspection is awaiting I/O.
     // Claim each survivor and register its in-flight cancellation without yielding.
-    const claimed = survivingMembers.filter(member => this.host.store.deletePendingTurn(member.id))
+    const claimed = survivingMembers.filter(member =>
+      this.stillPending(recoverySource(member, bot, inspection.pageDetected)) &&
+      this.host.store.deletePendingTurn(member.id))
     if (!claimed.length) return true
-    const tracked = claimed.map(member => this.trackRecoveredDelivery(member))
+    const tracked = claimed.map(member => this.trackRecoveredDelivery(member, inspection.pageDetected, bot))
     const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed(), inspection.pageDetected)
     try {
       await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
@@ -450,13 +462,17 @@ export class TurnRecoveryCoordinator {
     return true
   }
 
-  private trackRecoveredDelivery(member: LarkPendingTurn) {
+  private trackRecoveredDelivery(source: LarkPendingTurn, pageDetected?: boolean, bot?: LarkBotConfig) {
     const controller = new AbortController()
-    const msg = member.inboundMsg
+    // The sender and recall handler share a local copy of the receipt. A
+    // deliberate retirement can then disarm just that card before DELETE.
+    const msg = source.inboundMsg && { ...source.inboundMsg }
+    const member = { ...source, inboundMsg: msg }
+    const pageTurn = recoverySource(member, bot, pageDetected)
     const release = this.registry.trackInflightController(
       member.botId, member.chatId, msg?.chatType ?? (member.trigger === 'p2p' ? 'p2p' : 'group'),
       member.messageId, controller, {
-        routeKey: member.routeKey, sessionId: member.sessionId, cotMessageId: member.cotMessageId,
+        pageTurn, routeKey: member.routeKey, sessionId: member.sessionId, cotMessageId: member.cotMessageId,
         rootId: msg?.rootId, threadId: msg?.threadId, senderOpenId: msg?.senderOpenId,
       },
     )
@@ -626,6 +642,10 @@ export class TurnRecoveryCoordinator {
     return true
   }
 
+  private stillPending(member: LarkPendingTurn): boolean {
+    return this.host.store.hasPendingTurn(member.id) && !this.registry.isPageTurnRecalled(member)
+  }
+
   private isPendingRecovery(member: LarkPendingTurn): boolean {
     return !this.registry.activeTurns.has(member.id) &&
       !this.recoveringTurnIds.has(member.id) && this.host.store.hasPendingTurn(member.id)
@@ -693,7 +713,7 @@ export class TurnRecoveryCoordinator {
     releaseFollowupId: (id: string) => void,
   ): Promise<void> {
     for (const followup of followups) {
-      if (!this.host.store.hasPendingTurn(followup.id)) {
+      if (!this.stillPending(followup)) {
         releaseFollowupId(followup.id)
         continue
       }
@@ -728,7 +748,7 @@ export class TurnRecoveryCoordinator {
           lead: followup,
           groupConfig,
         })
-        if (!this.host.store.hasPendingTurn(followup.id)) {
+        if (!this.stillPending(followup)) {
           releaseFollowupId(followup.id)
           continue
         }
@@ -751,14 +771,8 @@ export class TurnRecoveryCoordinator {
         }
       }
       this.host.store.deletePendingTurn(followup.id)
-      await closePendingTurnOrphanCot(transport, followup, 'error', '本轮执行因服务重启中断')
-      await this.delivery.deliverInterruptedTurnCleanup({
-        transport,
-        turn: followup,
-        intermediateSentCount: followup.intermediateSentCount ?? 0,
-        auditSummary: '本轮执行因服务重启中断',
-        replyText: '本轮执行因服务重启中断，可重新回复继续。',
-      })
+      await this.notifyInterrupted(transport, followup, followup.intermediateSentCount ?? 0, '本轮执行因服务重启中断',
+        notice => closePendingTurnOrphanCot(transport, followup, 'error', notice))
       if (followup.interruptKind === 'hot_reload') {
         this.recordHotReloadDelta({ failedCount: 1 })
       }
@@ -859,7 +873,7 @@ export class TurnRecoveryCoordinator {
     const { bot, transport, liveAgent, survivingMembers, groupConfig, nowMs, releaseRecoveringIds, hooks } = input
     // Recheck membership after every asynchronous lookup. A changed batch needs
     // fresh origin resolution so a recalled sender cannot delegate an identity.
-    const pending = (member: LarkPendingTurn) => this.host.store.hasPendingTurn(member.id)
+    const pending = (member: LarkPendingTurn) => this.stillPending(member)
     let remaining = survivingMembers.filter(pending)
     let recoveredOrigin: BatchOriginHumanResolution | undefined
     while (remaining.length && !this.host.isDisposed()) {
@@ -924,6 +938,24 @@ export class TurnRecoveryCoordinator {
     return false
   }
 
+  // The pending row was claimed before closing progress. Its cancellation
+  // must stay live until the last possible notification has been sent.
+  private async notifyInterrupted(
+    transport: LarkBotTransport, turn: LarkPendingTurn, intermediateSentCount: number,
+    auditSummary: string, close: (notice: string) => Promise<unknown>,
+  ) {
+    const tracked = isPinnedPage(pageSource(turn)?.page) ? this.trackRecoveredDelivery(turn) : undefined
+    try {
+      await close(auditSummary)
+      if (tracked && (tracked.signal.aborted || this.registry.isPageTurnRecalled(turn))) return
+      await this.delivery.deliverInterruptedTurnCleanup({
+        transport, turn, intermediateSentCount, auditSummary, replyText: auditSummary + '，可重新回复继续。',
+      })
+    } finally {
+      tracked?.release()
+    }
+  }
+
   private async cleanupUnrecoverableGroup(
     transport: LarkBotTransport,
     remaining: readonly LarkPendingTurn[],
@@ -933,20 +965,11 @@ export class TurnRecoveryCoordinator {
     for (const member of remaining) {
       this.host.store.deletePendingTurn(member.id)
     }
-    await Promise.all(
-      remaining.map((member) =>
-        closePendingTurnOrphanCot(transport, member, 'error', '本轮执行因服务重启中断'),
-      ),
-    )
-    for (const peer of remaining.slice(0, -1)) {
-      if (peer.reactionId) await transport.removeReaction(peer.messageId, peer.reactionId)
-    }
-    await this.delivery.deliverInterruptedTurnCleanup({
-      transport,
-      turn: item,
-      intermediateSentCount: totalSentIntermediates,
-      auditSummary: '本轮执行因服务重启中断',
-      replyText: '本轮执行因服务重启中断，可重新回复继续。',
+    await this.notifyInterrupted(transport, item, totalSentIntermediates, '本轮执行因服务重启中断', async notice => {
+      await Promise.all(remaining.map(member => closePendingTurnOrphanCot(transport, member, 'error', notice)))
+      for (const peer of remaining.slice(0, -1)) {
+        if (peer.reactionId) await transport.removeReaction(peer.messageId, peer.reactionId)
+      }
     })
     if (item.interruptKind === 'hot_reload') {
       this.recordHotReloadDelta({
@@ -982,8 +1005,11 @@ export class TurnRecoveryCoordinator {
       onTurnSlotAcquired,
       onDone,
     } = input
-    const replayMsg = item.inboundMsg
-    if (!replayMsg || isQuestionReply(item.id)) return false
+    const original = item.inboundMsg
+    if (!original || isQuestionReply(item.id)) return false
+    const replayMsg = this.host.store.pendingPageSourceRecalled?.(item.id)
+      ? { ...original, pageSourceRecalled: true as const }
+      : original
     const knownChatName =
       item.chatName ||
       (replayMsg.chatType === 'group'
@@ -1076,6 +1102,7 @@ export class TurnRecoveryCoordinator {
     } = item
     this.host.store.upsertPendingTurn({
       ...cleanItem,
+      inboundMsg: replayMsg,
       ...(effectiveOriginHuman ? { originHuman: effectiveOriginHuman } : {}),
       status: 'recovering',
       recoveryAttempts: nextCrashAttempts,

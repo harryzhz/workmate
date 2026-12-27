@@ -39,9 +39,15 @@ export class PagePreviews {
   }
 
   open(msg: InboundLarkMessage, session: string, mode: SendLarkReplyOptions['replyMode'],
-    signal: AbortSignal, current: () => boolean) {
+    signal: AbortSignal, current: () => boolean, onRecall?: () => void) {
     const ids = [msg.messageId, pageReplyAnchor(msg, mode)]
-    const allowed = () => !signal.aborted && current() && this.admitted(msg, session) && !this.recalled(msg, ids)
+    const allowed = () => {
+      if (this.recalled(msg, ids)) {
+        onRecall?.()
+        return false
+      }
+      return !signal.aborted && current() && this.admitted(msg, session)
+    }
     if (!allowed()) return
     const id = randomBytes(24).toString('base64url')
     const entry = { origin: this.origin(), id }

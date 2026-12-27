@@ -1672,6 +1672,9 @@ export class TurnReplyDelivery {
     if (!sendPage && item && !collabMeta?.pendingQuestion) {
       await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text))
     }
+    if (!sendPage && item && protectedReply && this.registry.isPageTurnRecalled(item.activeTurn)) {
+      throw new LiveDeliveryError('交互页已撤回，停止投递', true)
+    }
     const transmission = sendPage ? await finishPage({
       service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
       transport, replyMode: decision.replyMode, text, empty: (page?.mode ?? request) === 'empty',

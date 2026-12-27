@@ -225,6 +225,9 @@ export class InboundTurnExecutor {
     const routerConfig = live.router
     const mediaCache = new InboundMediaCache()
     const msgCancelController = new AbortController()
+    const requested = directLive(bot, msg, decision, this.host.store)
+    const pageDelivery = recovery?.pageDelivery ??
+      (isExplicitPage(requested) ? pageTurn(requested, decision) : undefined)
     const untrackInflight = this.registry.trackInflightController(
       bot.id,
       msg.chatId,
@@ -233,6 +236,7 @@ export class InboundTurnExecutor {
       msgCancelController,
       {
         routeKey: decision.routeKey,
+        ...((requested || pageDelivery) && { routingPage: { msg, replyMode: decision.replyMode, page: pageDelivery } }),
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
         ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
@@ -328,6 +332,7 @@ export class InboundTurnExecutor {
 
       const normalizedOriginHuman = normalizeOriginHuman(originHuman)
       const activeTurn = this.registerInboundActiveTurn({
+        pageDelivery,
         bot,
         transport,
         msg,
@@ -385,6 +390,7 @@ export class InboundTurnExecutor {
   }
 
   private registerInboundActiveTurn(options: {
+    readonly pageDelivery?: ActiveTurnRecord['pageDelivery']
     readonly bot: LarkBotConfig
     readonly transport: LarkBotTransport
     readonly msg: InboundLarkMessage
@@ -412,9 +418,7 @@ export class InboundTurnExecutor {
       recovery,
       originHuman,
     } = options
-    const requested = directLive(bot, msg, decision, this.host.store)
-    const pageDelivery = recovery?.pageDelivery ??
-      (isExplicitPage(requested) ? pageTurn(requested, decision) : undefined)
+    const { pageDelivery } = options
     return this.registry.registerActiveTurn({
       ...(pageDelivery ? { pageDelivery, silenceForbidden: isExplicitPage(pageDelivery.mode) } : {}),
       ...(recovery ? { id: recovery.pendingTurnId, mergedInput: recovery.mergedInput } : {}),

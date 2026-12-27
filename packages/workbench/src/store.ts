@@ -21,6 +21,7 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
 import { inferErrorCodeFromSummary } from './observability-event-parsers.js'
@@ -138,6 +139,7 @@ export class LarkBridgeStore {
   readonly topicRepo: TopicRepo
   readonly topicBoardRepo: TopicBoardRepo
   readonly outboundCardRepo: OutboundCardRepo
+  private readonly recallWrites
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
@@ -164,6 +166,7 @@ export class LarkBridgeStore {
       listBindings: () => this.collabTeamRepo.listBindings(),
     })
     this.runtimeRepo = new RuntimeRepo(this.db)
+    this.recallWrites = recallWrites(this.db)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
@@ -209,6 +212,9 @@ export class LarkBridgeStore {
       signal.removeEventListener('abort', detach)
       this.previewAccess = undefined
       observer.dispose()
+      // A hot replacement can detach the manager without closing the database.
+      this.recallWrites.pending_turns.flush()
+      this.recallWrites.source.flush()
     }
     this.previewAccess = { recheck: () => observer.recheck(), detach }
     signal.addEventListener('abort', detach, { once: true })
@@ -217,6 +223,7 @@ export class LarkBridgeStore {
   close(): void {
     this.previewAccess?.detach()
     this.localPeerOpenIdCache.clear()
+    for (const queue of Object.values(this.recallWrites)) queue.close()
     this.configRepo.dispose()
     this.db.close({ checkpoint: true })
   }
@@ -843,7 +850,9 @@ export class LarkBridgeStore {
   }
 
   listPendingTurns(): LarkPendingTurn[] {
-    return this.runtimeRepo.listPendingTurns()
+    this.recallWrites.pending_turns.flush()
+    this.recallWrites.source.flush()
+    return this.runtimeRepo.listPendingTurns().filter(turn => !this.recallWrites.pending_turns.has(turn.id))
   }
 
   countPendingTurns(): number {
@@ -855,10 +864,31 @@ export class LarkBridgeStore {
   }
 
   hasPendingTurn(id: string): boolean {
-    return this.runtimeRepo.hasPendingTurn(id)
+    if (!this.recallWrites.pending_turns.has(id)) return this.runtimeRepo.hasPendingTurn(id)
+    this.recallWrites.pending_turns.flush()
+    return false
+  }
+
+  retirePageTurn(id: string): void {
+    // Never queue a pre-registration event or an already claimed delivery.
+    if (this.runtimeRepo.hasPendingTurn(id)) this.recallWrites.pending_turns.apply([id])
+  }
+
+  recallPendingPages(confirmed: readonly string[], undecided: readonly string[]): void {
+    if (confirmed.length) this.recallWrites.pending_turns.apply(confirmed)
+    if (undecided.length) this.recallWrites.source.apply(undecided)
+  }
+
+  pendingPageSourceRecalled(id: string): boolean {
+    if (this.recallWrites.pending_turns.has(id) || this.recallWrites.source.has(id)) return true
+    return this.runtimeRepo.pendingPageSourceRecalled(id)
   }
 
   deletePendingTurn(id: string): boolean {
+    if (this.recallWrites.pending_turns.has(id)) {
+      this.recallWrites.pending_turns.flush()
+      return false
+    }
     return this.runtimeRepo.deletePendingTurn(id)
   }
 

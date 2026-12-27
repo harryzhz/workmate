@@ -4,7 +4,8 @@ import type { TurnExecutionHooksInput } from '../inbound/turn-execution-hooks.js
 import type { ActiveTurnRecord } from '../inbound/turn-state-registry.js'
 import { directLive } from '../live.js'
 import { confirmedParts } from './audience.js'
-import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback, retirePreviewCard, sendPreviewCard, type PreviewCardReceipt } from './delivery.js'
+import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback, retirePreviewCard,
+  sendPreviewCard, withPageReceipt, type PreviewCardReceipt } from './delivery.js'
 import { restoredPreviewReceipt } from './preview-card.js'
 import { pageTurn, samePageRecipient } from './turn.js'
 import type { PagePreview } from './previews.js'
@@ -13,6 +14,7 @@ function eligible(input: TurnExecutionHooksInput) {
   const { bot, decision, latestItem: item, host, executingTurnCtx: ctx, sessionId } = input
   const { msg, activeTurn: turn } = item
   if (!host.liveAnswers?.previews || !host.store || !decision.useCard || input.mergedInput ||
+      turn.pageRecalled || turn.inboundMsg?.pageSourceRecalled ||
       input.batchItems.length !== 1 || input.batchItems[0] !== item || turn.mergedInput || turn.pageDelivery?.early ||
       turn.pageDelivery?.mode === 'batch-text' || turn.cotId || turn.cotMessageId || turn.intermediateSentCount ||
       msg.parentId || msg.replyAnchorMessageId || msg.questionRequester || msg.questionMember || msg.localBusAutomationOrigin ||
@@ -28,6 +30,31 @@ function eligible(input: TurnExecutionHooksInput) {
   if (host.liveAnswers.previews.admitted(msg, sessionId)) return mode
 }
 
+function previewReceipt(input: TurnExecutionHooksInput, mode: NonNullable<ReturnType<typeof eligible>>) {
+  const { latestItem: { msg, activeTurn: turn }, host, transport } = input
+  const page = pageTurn(mode, input.decision)
+  const warn = () => host.ctx.logger.info('[workmate] 预览卡撤销未确认，预览已失效')
+  function recall() {
+    if (turn.pageRecalled) return
+    turn.pageRecalled = true
+    if (!turn.settled && turn.pageDelivery) input.registry.persistActiveTurn(turn)
+  }
+  function mark(early: 'claimed' | PreviewCardReceipt) {
+    turn.pageDelivery = { ...page, early }
+    if (!turn.settled && !turn.pageRecalled) input.registry.persistActiveTurn(turn)
+  }
+  async function remove(receipt: PreviewCardReceipt) {
+    try {
+      await retireForFallback({ transport, msg, service: host.liveAnswers, signal: host.shutdownSignal, markPreview: mark,
+        warn }, receipt)
+    } catch (error) {
+      if (error instanceof LiveDeliveryError && error.retired) return recall()
+      warn()
+    }
+  }
+  return { recall, mark, remove }
+}
+
 // The receipt outlives the lease. A hot reload can verify and replace that
 // exact card, but it cannot recreate the original preview or its grant.
 export function createPreviewTurn(input: TurnExecutionHooksInput) {
@@ -40,7 +67,7 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
   }
   if (!mode) return
   const { latestItem, host, decision, sessionId, transport } = input
-  const page = pageTurn(mode, decision)
+  const { recall, mark, remove } = previewReceipt(input, mode)
   const { msg, activeTurn: turn } = latestItem
   const signal = AbortSignal.any([input.cancelSignal, latestItem.cancelController.signal, host.shutdownSignal])
   let grant: PagePreview | undefined
@@ -51,24 +78,10 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
   let exactInput: number | undefined
   let removing: Promise<void> | undefined
   const warn = (reason: string) => host.ctx.logger.info('[workmate] ' + reason)
-  const current = () => !closed && !signal.aborted && !host.isDisposed() && !input.isBatchCancelled() &&
+  const current = () => !closed && !turn.pageRecalled && !signal.aborted && !host.isDisposed() && !input.isBatchCancelled() &&
     !input.isSilenced() && !turn.silencedByControl && !turn.mergedInput && !turn.pendingHandoff &&
     !host.pendingQuestionForTurn?.(sessionId, turn.id) && turn.sessionId === sessionId &&
     turn.targetTurn === exactInput && samePageRecipient(turn, host.store?.getBot(input.bot.id), msg, decision.replyMode)
-  function mark(early: 'claimed' | PreviewCardReceipt) {
-    turn.pageDelivery = { ...page, early }
-    if (!turn.settled) input.registry.persistActiveTurn(turn)
-  }
-  async function remove(receipt: PreviewCardReceipt) {
-    try {
-      if (host.liveAnswers?.hasRecalled(msg, [receipt.messageId])) return
-      await retirePreviewCard(transport, receipt, host.shutdownSignal)
-      // Recovery must not treat our own successful withdrawal as a user recall.
-      mark('claimed')
-    } catch {
-      warn('预览卡撤销未确认，预览已失效')
-    }
-  }
   function stop() {
     closed = true
     grant?.revoke()
@@ -80,11 +93,14 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
   async function send(preview: PagePreview) {
     try {
       mark('claimed')
-      const receipt = await sendPreviewCard({ msg, transport, replyMode: decision.replyMode,
-        entry: preview.entry, signal, cancelled: () => !preview.valid() })
+      const receipt = await withPageReceipt(host.liveAnswers, msg,
+        () => sendPreviewCard({ msg, transport, replyMode: decision.replyMode,
+          entry: preview.entry, signal, cancelled: () => !preview.valid() }))
+      if (host.liveAnswers?.hasRecalled(msg, [receipt.messageId])) recall()
       mark(receipt)
       if (!preview.confirm(receipt)) stop()
     } catch (error) {
+      if (error instanceof LiveDeliveryError && error.retired) recall()
       stop()
       warn(error instanceof PreviewCardError && error.outcome === 'rejected'
         ? '预览卡被拒绝，保留原回复流程' : '预览卡回执未确认，不重复发卡')
@@ -94,7 +110,7 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
     if (grant || !exactInput || turn.targetTurn !== exactInput || !turn.previewInput) return
     try {
       if (!current()) return stop()
-      grant = host.liveAnswers!.previews.open(msg, sessionId, decision.replyMode, signal, current)
+      grant = host.liveAnswers!.previews.open(msg, sessionId, decision.replyMode, signal, current, recall)
       if (!grant) return stop()
       signal.addEventListener('abort', stop, { once: true })
       if (mode === 'explicit') creating = send(grant)
@@ -104,7 +120,7 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
     }
   }
   return {
-    start, stop,
+    start, stop, mark,
     input(number: number, id: string) {
       if (exactInput || turn.userMessageId !== id || !id || !Number.isSafeInteger(number) || number < 1) return stop()
       exactInput = number
@@ -145,12 +161,20 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
 
 export type PreviewTurn = NonNullable<ReturnType<typeof createPreviewTurn>>
 
+type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'pageDelivery' | 'pageRecalled'>
+
+function markPreview(turn: FinishingTurn) {
+  return turn.preview?.mark ?? ((early: 'claimed' | PreviewCardReceipt) => {
+    if (turn.pageDelivery) turn.pageDelivery = { ...turn.pageDelivery, early }
+  })
+}
+
 export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string) => void) {
   if (turn.preview) return turn.preview.stop()
   const saved = restoredPreviewReceipt(turn.inboundMsg, turn.pageDelivery?.early)
   if (saved) {
     try {
-      await retirePreviewCard(turn.transport, saved)
+      await retirePreviewCard(turn.transport, saved, undefined, markPreview(turn))
     } catch {
       warn('历史预览卡撤销未确认，未恢复草稿授权')
     }
@@ -159,12 +183,14 @@ export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string
 
 type Delivery = Parameters<typeof deliverLive>[0]
 
-export async function finishPage(input: Delivery, turn: Pick<ActiveTurnRecord, 'preview' | 'pageDelivery'>) {
+export async function finishPage(input: Delivery, turn: FinishingTurn) {
   const preview = turn.preview
+  const cancelled = input.cancelled
+  input = { ...input, cancelled: () => !!turn.pageRecalled || cancelled(), markPreview: markPreview(turn) }
   const receipt = preview ? await preview.take() : restoredPreviewReceipt(input.msg, turn.pageDelivery?.early)
   const original = turn.pageDelivery?.early
-  if (original && original !== 'claimed' &&
-      input.service?.hasRecalled(input.msg, [original.messageId])) {
+  if (turn.pageRecalled || (original && original !== 'claimed' &&
+      input.service?.hasRecalled(input.msg, [original.messageId]))) {
     preview?.stop()
     throw new LiveDeliveryError('预览卡已撤回，已停止投递', true)
   }

@@ -50,8 +50,12 @@ export class LiveService {
   }
 
   revoke(bot: string, message: string, chatId?: string) {
+    return this.revokeSource(bot, message, chatId).firstSeen
+  }
+
+  revokeSource(bot: string, message: string, chatId?: string) {
     const id = message.trim()
-    if (!id) return false
+    if (!id) return { firstSeen: false }
     let chat = chatId?.trim()
     if (!chat) {
       try {
@@ -69,7 +73,7 @@ export class LiveService {
       // A failed lookup must not prevent the inbound caller from cancelling its turn.
       process.emitWarning('交互页撤回记录暂不可读，已保留内存撤权')
     }
-    return firstSeen
+    return { firstSeen, chatId: chat }
   }
 
   private active(answer: Answer | undefined): answer is Answer {

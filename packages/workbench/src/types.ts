@@ -161,6 +161,8 @@ export interface LarkPendingTurn {
   readonly inboundMsg?: InboundLarkMessage & {
     /** The submitted prompt combined multiple inputs, even if only this record survives. */
     readonly mergedInput?: true
+    /** A later page must not be delivered, even if the result is not known yet. */
+    readonly pageSourceRecalled?: true
     readonly pageDelivery?: import('./live/turn.js').PageTurn
   }
   readonly senderName?: string

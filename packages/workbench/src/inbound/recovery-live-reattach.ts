@@ -294,6 +294,7 @@ function prepareReattachContext(
       bi.msg.messageId,
       bi.cancelController,
       {
+        pageTurn: bi.activeTurn,
         routeKey: bi.activeTurn.routeKey,
         ...(bi.msg.threadId ? { threadId: bi.msg.threadId } : {}),
         ...(bi.msg.rootId ? { rootId: bi.msg.rootId } : {}),
@@ -452,6 +453,15 @@ async function reattachAndCollectLiveTurn(
   return { result, execStartedMs }
 }
 
+// A pinned page always has one recipient. Never replay the pre-reattach
+// snapshot after cancellation while waiting for a slot or closing progress.
+function settleRecalledPage(registry: TurnStateRegistry, prepared: PreparedReattachContext) {
+  const turn = prepared.latestItem.activeTurn
+  if (!isPinnedPage(turn.pageDelivery) || !registry.isPageTurnRecalled(turn)) return false
+  registry.settleRecalledTurn(turn, '原消息已撤回，已取消交互页恢复')
+  return true
+}
+
 async function handleReattachNotFound(
   deps: LiveReattachDeps,
   input: RunLiveTurnReattachInput,
@@ -475,6 +485,7 @@ async function handleReattachNotFound(
     notice: canReplay ? '未匹配到运行中会话，已切回恢复流程' : '本轮执行因服务重载中断',
   })
 
+  if (settleRecalledPage(registry, prepared)) return
   callbacks.onMarkFellBackToReplay()
   for (const bi of batchItems) {
     transitionTurnLifecycle(bi.activeTurn, 'suspended_reload', { settle: true })
@@ -656,9 +667,12 @@ export async function runLiveTurnReattach(
   try {
     releaseTurnSlot = await host.sessions.acquireTurnSlot(
       sessionId,
-      host.shutdownSignal,
+      isPinnedPage(lead.inboundMsg?.pageDelivery)
+        ? AbortSignal.any([host.shutdownSignal, prepared.linkedCancel.signal])
+        : host.shutdownSignal,
       () => host.isDisposed(),
     )
+    if (settleRecalledPage(registry, prepared)) return
     if (!releaseTurnSlot) {
       prepared.batchItems.forEach((bi) => {
         registry.suspendSingleTurnForRestart(bi.activeTurn, Date.now(), { preserveLiveAgents: true })
@@ -999,7 +1013,7 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
       signal: AbortSignal.any([targets.signal, host.shutdownSignal]),
       record: id => hydrator.recordSentLarkMessage(turn.sessionId, undefined, id),
       warn: message => host.ctx.logger.warn(message),
-    }, { pageDelivery: original })
+    }, msg)
     return { text: result.text, sentMissedIntermediates: 0, finalSent: true, sentReply: result.sent, sendError: undefined }
   } catch (sendError) {
     return { text, sentMissedIntermediates: 0, finalSent: false, sentReply: undefined, sendError }
