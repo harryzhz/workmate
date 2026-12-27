@@ -40,6 +40,7 @@ import { CHAT_TOPIC_BOARD_SENDER_MIGRATION } from './035-chat-topic-board-sender
 import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
 import { TOPIC_CLOSURE_MIGRATION } from './041-topic-closure.js'
 import { LIVE_ANSWERS_MIGRATION } from './042-live-answers.js'
+import { OUTBOUND_CARD_SANITIZATION_MIGRATION } from './043-outbound-card-sanitization.js'
 
 export type { SqlMigration }
 export {
@@ -81,6 +82,7 @@ export {
   UNVERIFIED_BOARD_APP_MIGRATION,
   TOPIC_CLOSURE_MIGRATION,
   LIVE_ANSWERS_MIGRATION,
+  OUTBOUND_CARD_SANITIZATION_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -122,6 +124,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   UNVERIFIED_BOARD_APP_MIGRATION,
   TOPIC_CLOSURE_MIGRATION,
   LIVE_ANSWERS_MIGRATION,
+  OUTBOUND_CARD_SANITIZATION_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

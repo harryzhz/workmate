@@ -188,6 +188,81 @@ describe('a split private fence immediately after a public code block', () => {
     }
   })
 
+  it.each([fence, '~~~'])('hides an ambiguous suffix only for unversioned cache hits (%s)', async marker => {
+    const code = [prefix + '\n\n正文', marker + 'js', 'const n=1', marker]
+    const blocks = [...code, 'workmate-page 是本文介绍的标记。', '公开补充']
+    const input = card(blocks)
+    const native = await read(item('interactive', input))
+    expect(native.raw).toBe(input)
+    expect(native.texts).toEqual(Array(3).fill(blocks.join('\n')))
+
+    const { store, transport } = history([item('interactive', '{}')])
+    const ids = { messageId: 'answer', chatId: room, botId: bot.id }
+    recordOutboundCardMessage(store, { ...ids, rawCardContent: input })
+    const text = blocks.join('\n\n')
+    expect(store.getMany(['answer'], room).get('answer')).toBe(text)
+    expect((await readHistory(transport)).texts).toEqual(Array(3).fill(text))
+
+    store.record({ ...ids, text: [text, page, secret, fence].join('\n'), sanitizedV: 2, updatedAtMs: 1 })
+    expectPublic((await readHistory(transport)).texts, 'const n=1')
+
+    // The old extractor produced identical bytes if a second marker followed the example.
+    store.record({ ...ids, text, updatedAtMs: 2 })
+    for (const visible of (await readHistory(transport)).texts) {
+      expect(visible.replace(/\n+/g, '\n')).toBe(code.join('\n').replace(/\n+/g, '\n'))
+    }
+  })
+
+  it('never infers a missing marker or language across native fields', async () => {
+    const summary = prefix + '\n\n正文'
+    const label = 'workmate-page 是本文介绍的标记。'
+    for (const parts of [['`', label], ['~', '~', label], ['`\n\nworkmate-pa', 'ge 是本文介绍的标记。']]) {
+      const blocks = [summary, ...parts, '公开补充']
+      const input = card(blocks)
+      const { texts, raw } = await read(item('interactive', input))
+      expect(raw).toBe(input)
+      expect(texts).toEqual(Array(3).fill(blocks.join('\n')))
+    }
+  })
+
+  it('limits an ambiguous embedded suffix to its field even without a closing marker', async () => {
+    const code = [prefix, fence + 'js', 'const n=1', fence]
+    for (const parts of [[...code, 'workmate-page', secret], [...code, '`', 'workmate-page', secret]]) {
+      const { texts, raw } = await read(item('interactive', card([parts.join('\n\n'), '    后记', '公开补充'])))
+      expectPublic([...texts, JSON.stringify(JSON.parse(raw))], 'const n=1')
+      expect(texts.every(text => text.includes('后记'))).toBe(true)
+    }
+  })
+
+  it('rechecks an embedded cache that starts with the same marker as the preceding native field', async () => {
+    const cached = ['`', 'workmate-page', secret, fence, '公开补充'].join('\n\n')
+    const { texts, raw } = await read(item('interactive', card([prefix, '`', cached, '后记'])))
+    expectPublic([...texts, JSON.stringify(JSON.parse(raw))], prefix)
+    expect(texts.every(body => body.includes('后记'))).toBe(true)
+  })
+
+  it.each(['`', '~'])('redacts a deduplicated field after an attached %s in old and embedded cache text', async mark => {
+    const code = [prefix, mark.repeat(4) + 'md', page, '公开示例', fence, mark.repeat(4)].join('\n')
+    const text = [code + '\n' + mark, mark, 'workmate-pa', 'ge', secret, mark.repeat(3), '公开补充'].join('\n\n')
+    for (const fields of [[text], ['摘要', text, '后记']]) {
+      const input = card(fields)
+      const { texts, raw } = await read(item('interactive', input))
+      expectPublic(texts, code)
+      expectPublic([JSON.stringify(JSON.parse(raw))], '公开示例')
+      if (fields.length > 1) expect(texts.every(body => body.includes('摘要') && body.includes('后记'))).toBe(true)
+      const user = await read(item('interactive', input, 'user'))
+      expect(user.raw).toBe(input)
+      expect(user.texts.every(body => body.includes(secret))).toBe(true)
+    }
+
+    const { store, transport } = history([item('interactive', '{}')])
+    store.record({ messageId: 'answer', chatId: room, botId: bot.id, text, updatedAtMs: 1 })
+    expectPublic((await readHistory(transport)).texts, code)
+    store.recall('answer', bot.id, room)
+    expect(await transport.getMessageDetail('answer', { forQuote: true })).toBeUndefined()
+    expect(await transport.listMessages({ chatId: room })).toEqual([])
+  })
+
   it.each(cases)('projects current and deduplicated legacy card caches before backfill %#', async (...blocks) => {
     for (const legacy of [true, false]) {
       const { store, transport } = history([item('interactive', '{}')])

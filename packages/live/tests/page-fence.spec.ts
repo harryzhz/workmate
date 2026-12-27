@@ -106,6 +106,21 @@ describe('adjacent public code and private source', () => {
     expect(projectReplyBlocks([...prefix, '```', page])).toMatchObject({ program: html })
   })
 
+  it.each(RESERVED_FENCES)('recovers a deduplicated marker before every language split of %s only for redaction', name => {
+    for (const mark of ['`', '~']) {
+      const fence = mark.repeat(3)
+      const example = [body, fence + 'js', 'const n = 1', fence].join('\n')
+      for (let i = 1; i <= name.length; i++) {
+        const label = [name.slice(0, i), name.slice(i)].filter(Boolean)
+        const fields = [example + '\n' + mark, mark, ...label, html, fence, '公开尾句']
+        expect(publicReplyBlocks(fields, { deduplicatedMarkers: true })).toEqual([example + '\n\n公开尾句'])
+        expect(projectReplyBlocks(fields)).toEqual({ texts: fields, pageDetected: false })
+        const original = [fields[0]!, mark, ...fields.slice(1)]
+        expect(projectReplyBlocks(original)).toEqual({ texts: [example + '\n\n公开尾句'], pageDetected: true })
+      }
+    }
+  })
+
   it('keeps a long series of short literal markers intact before a separate private block', () => {
     const prefix = ['````md', ...Array<string>(16_000).fill('`'), '````']
     const blocks = [...prefix, '`', '`', '`workmate-page', html, '```']

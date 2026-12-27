@@ -1,4 +1,4 @@
-import { publicReplyBlocks, trimReplyEdges } from '@workmate/live'
+import { publicReplyBlocks, trimReplyEdges, type ReplyBlockOptions } from '@workmate/live'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
@@ -10,6 +10,8 @@ export interface OutboundMessageContentRecord {
   readonly botId?: string
   readonly chatId?: string
   readonly text: string
+  /** Absent on legacy records whose adjacent fields were deduplicated before projection. */
+  readonly sanitizedV?: number
   readonly updatedAtMs: number
 }
 
@@ -18,7 +20,11 @@ export interface OutboundMessageContentStore {
   recall(messageId: string, botId: string, chatId: string): void
   isRecalled(messageId: string): boolean
   recalledIds(messageIds: readonly string[]): ReadonlySet<string>
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string>
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string>
 }
 
 const PLACEHOLDER_LINE_PATTERNS: readonly RegExp[] = [
@@ -80,29 +86,36 @@ function extractTextObject(value: unknown): string {
 
 // A caller projecting raw JSON must be able to leave all fields untouched if
 // the only fences were public examples (including four-space code blocks).
-function projectHistoryBlocks(blocks: string[], deduplicatedMarkers = false): string[] {
-  const visible = publicReplyBlocks(blocks, { deduplicatedMarkers })
+function projectHistoryBlocks(blocks: string[], options?: ReplyBlockOptions): string[] {
+  const visible = publicReplyBlocks(blocks, options)
   return visible === blocks || visible[0] === blocks.join('\n') ? blocks : visible
 }
 
 // Only the shared scanner knows whether a marker is inside an example or
 // follows its closing line. Allow it to recover old, deduplicated fields here.
-export function cleanHistoryText(text: string): string {
+export function cleanHistoryText(text: string, deduplicatedMarkers = true): string {
   if (!/[`~]/.test(text)) return text
   const blocks = text.split(/\r?\n\r?\n/)
-  const visible = projectHistoryBlocks(blocks, true)
+  const visible = projectHistoryBlocks(blocks, { deduplicatedMarkers })
   return visible === blocks ? text : visible.join('\n\n')
 }
 
-// Older cached content can be nested inside native fields. Scan its boundaries
-// with the rest of the card, including any enclosing public code example.
+// Keep native boundaries distinct from double newlines inside a single field.
+// Only the latter can be evidence of an embedded, previously deduplicated cache.
 export function cleanHistoryBlocks(blocks: string[]): string[] {
-  if (blocks.some(text => /\r?\n\r?\n/.test(text))) {
-    const combined = blocks.join('\n\n')
-    const visible = cleanHistoryText(combined)
-    if (visible !== combined) return [visible]
+  if (!blocks.some(text => /[`~]/.test(text))) return blocks
+  if (!blocks.some(text => /\r?\n\r?\n/.test(text))) return projectHistoryBlocks(blocks)
+  const parts: string[] = []
+  const embeddedBreaks = new Set<number>()
+  for (const block of blocks) {
+    const fields = block.split(/\r?\n\r?\n/)
+    for (const [index, field] of fields.entries()) {
+      if (index > 0) embeddedBreaks.add(parts.length - 1)
+      parts.push(field)
+    }
   }
-  return projectHistoryBlocks(blocks)
+  const visible = projectHistoryBlocks(parts, { embeddedBreaks })
+  return visible === parts ? blocks : visible
 }
 
 type CardPart = string | string[]
@@ -328,7 +341,11 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
     }
   }
 
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     for (const rawId of messageIds) {
       const id = rawId?.trim()
@@ -339,6 +356,7 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
         this.entries.delete(id)
         this.entries.set(id, cached)
         result.set(id, cached.text)
+        if ((cached.sanitizedV ?? 0) >= 1) onSanitized?.(id)
       }
     }
     return result
@@ -369,6 +387,7 @@ export function recordOutboundCardMessage(
       botId: input.botId,
       ...(input.chatId ? { chatId: input.chatId } : {}),
       text,
+      sanitizedV: 1,
       updatedAtMs: Date.now(),
     })
   } catch (err) {
@@ -404,9 +423,10 @@ export function backfillInteractiveHistoryMessages<
     }
   }
   if (missingIds.length === 0) return [...messages]
+  const sanitized = new Set<string>()
   let cached: ReadonlyMap<string, string>
   try {
-    cached = store.getMany(missingIds, chatId)
+    cached = store.getMany(missingIds, chatId, id => sanitized.add(id))
   } catch (err) {
     // Non-critical cache lookup: degrade gracefully to Feishu's original text.
     onWarn?.(
@@ -421,6 +441,8 @@ export function backfillInteractiveHistoryMessages<
       return msg
     }
     const resolved = cached.get(msg.messageId)
-    return resolved ? { ...msg, text: stripCapabilityLinks(cleanHistoryText(resolved)) } : msg
+    if (!resolved) return msg
+    const text = cleanHistoryText(resolved, !sanitized.has(msg.messageId))
+    return { ...msg, text: stripCapabilityLinks(text) }
   })
 }

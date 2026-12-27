@@ -111,15 +111,25 @@ export function pendingFence(text: string) {
 
 // Only the newlines inserted between logical text blocks may split a reserved
 // opener. Read across those positions for redaction, never for execution.
-function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>, deduplicated: boolean, repeated = '') {
+function splitOpener(
+  raw: string, at: number, breaks: ReadonlySet<number>, legacy: ReadonlySet<number> | undefined, repeated = '',
+) {
   const marker = repeated[0] ?? raw[at]!
   let pos = at
   let size = repeated.length
+  let isolated = false
+  let crossedNative = false
+  let separators = breaks
   const advance = () => {
     pos++
-    while (breaks.has(pos)) pos++
+    while (separators.has(pos)) {
+      if (legacy && !legacy.has(pos)) crossedNative = true
+      pos++
+    }
   }
   while (raw[pos] === marker) {
+    // A preceding marker may still be attached to the last line of a longer field.
+    if (legacy?.has(pos + 1) && (pos === 0 || breaks.has(pos - 1))) isolated = true
     size++
     advance()
     // A complete outer example may contain another fence on the next line.
@@ -129,24 +139,28 @@ function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>, dedup
   // missing run at an isolated field boundary followed by a full language.
   const collapsed = size < 3
   if (collapsed) {
-    if (!deduplicated || (at > 0 && !breaks.has(at - 1)) || !breaks.has(at + 1)) return { size, end: pos }
+    // Retry the next short field independently if it starts an embedded cache.
+    if (!isolated || crossedNative) return { size, end: crossedNative ? at + 1 : pos }
     size = 3
   }
+  // An inferred opener must get its entire language from the same cached field.
+  const inferred = collapsed || !!repeated
+  if (inferred && legacy) separators = legacy
   while (raw[pos] === ' ' || raw[pos] === '\t') advance()
   let name = ''
   while (pos < raw.length && !/\s/.test(raw[pos]!)) {
     name += raw[pos]!.toLowerCase()
     if (!partialName(name)) return { size, end: pos }
     advance()
-    if (RESERVED_FENCES.includes(name) && breaks.has(pos - 1) && !(name === LIVE_FENCE && raw[pos] === '-')) break
+    if (RESERVED_FENCES.includes(name) && separators.has(pos - 1) && !(name === LIVE_FENCE && raw[pos] === '-')) break
   }
-  const partial = !collapsed && !repeated && pos === raw.length && partialName(name)
-  return { name: RESERVED_FENCES.includes(name) ? name : partial ? PAGE_FENCE : undefined, size, end: pos }
+  const partial = !inferred && pos === raw.length && partialName(name)
+  return { name: RESERVED_FENCES.includes(name) ? name : partial ? PAGE_FENCE : undefined, size, end: pos, inferred }
 }
 
 // Track enclosing Markdown fences too. A literal example inside a longer code fence is ordinary text.
-function splitAnswer(raw: string, breaks?: ReadonlySet<number>, deduplicated = false) {
-  let outer: { char: string; size: number; reserved: boolean; header: string; start: number } | undefined
+function splitAnswer(raw: string, breaks?: ReadonlySet<number>, legacy?: ReadonlySet<number>) {
+  let outer: { char: string; size: number; reserved: boolean; header: string; start: number; inferred: boolean } | undefined
   let keepFrom = 0
   const visible: string[] = []
   let program = ''
@@ -162,18 +176,24 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>, deduplicated = f
   let histories = 0
   let standaloneClose: { next: number; marker: string } | undefined
   // A cached language field can immediately follow a deduplicated close/open pair.
-  const lines = deduplicated ? /^ {0,3}(`+|~+|(?=\S))([^\r\n]*)/gm : /^ {0,3}(`+|~+)([^\r\n]*)/gm
+  const lines = legacy ? /^ {0,3}(`+|~+)?([^\r\n]*)/gm : /^ {0,3}(`+|~+)([^\r\n]*)/gm
   for (const match of raw.matchAll(lines)) {
     const [line, marker = '', rest = ''] = match
     const offset = match.index!
     const end = offset + line.length
+    // An ambiguous embedded suffix ends at the next real field. A genuine
+    // three-marker opener still protects its body across native fields.
+    if (outer?.inferred && breaks?.has(offset - 1) && !legacy?.has(offset - 1)) {
+      keepFrom = offset - 1
+      outer = undefined
+    }
     const repeated = !marker && standaloneClose?.next === offset ? standaloneClose.marker : ''
     if (!marker && !repeated) continue
     const closes = outer && marker[0] === outer.char && marker.length >= outer.size && !rest.trim()
     // A public example owns its closing line, never the next block's opener.
     if (outer && !outer.reserved) {
       if (!closes) continue
-      if (deduplicated && line === marker && breaks?.has(offset - 1) && breaks.has(end)) {
+      if (line === marker && legacy?.has(offset - 1) && legacy.has(end)) {
         standaloneClose = { next: end + 1, marker }
       }
       outer = undefined
@@ -182,7 +202,7 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>, deduplicated = f
     const token = fenceName(rest)
     const mayContinue = !RESERVED_FENCES.includes(token) || (token === LIVE_FENCE && raw[end + 1] === '-')
     const scan = breaks && offset >= checkedUntil && (repeated || (mayContinue && breaks.has(end)))
-      ? splitOpener(raw, repeated ? offset : offset + line.indexOf(marker), breaks, deduplicated, repeated) : undefined
+      ? splitOpener(raw, repeated ? offset : offset + line.indexOf(marker), breaks, legacy, repeated) : undefined
     // Skip repeated lookahead over a run of one-character marker blocks.
     if (scan) checkedUntil = scan.end
     const split = scan?.name ? scan : undefined
@@ -214,7 +234,7 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>, deduplicated = f
     const reserved = RESERVED_FENCES.includes(name)
     if (split || partial) fragmented = true
     outer = { char: (repeated || marker)[0]!, size: split?.size ?? marker.length, reserved,
-      header: split ? '' : line.trim(), start: split?.end ?? end }
+      header: split ? '' : line.trim(), start: split?.end ?? end, inferred: split?.inferred ?? false }
     if (!reserved) continue
     visible.push(raw.slice(keepFrom, offset))
     keepFrom = raw.length // A truncated private block must never spill into a fallback post.
@@ -270,16 +290,27 @@ export function trimReplyEdges(raw: string, trimmed = raw.trim()): string {
   return indentedExample.exec(line)?.index === 0 ? line : trimmed
 }
 
-function projectBlocks(texts: string[], deduplicated: boolean): { texts: string[]; pageDetected?: boolean; program?: string } {
+export interface ReplyBlockOptions {
+  /** Only unversioned cache entries lost adjacent duplicate markers. */
+  readonly deduplicatedMarkers?: boolean
+  /** Indexes of separators inside a native field containing embedded cache text. */
+  readonly embeddedBreaks?: ReadonlySet<number>
+}
+
+function projectBlocks(texts: string[], options?: ReplyBlockOptions): {
+  texts: string[]; pageDetected?: boolean; program?: string
+} {
   if (!texts.some(text => /[`~]/.test(text))) return { texts }
   const joined = texts.join('\n')
   const breaks = new Set<number>()
+  const embedded = options?.embeddedBreaks && new Set<number>()
   let offset = -1
   for (let i = 0; i < texts.length - 1; i++) {
     offset += texts[i]!.length + 1
     breaks.add(offset)
+    if (options?.embeddedBreaks?.has(i)) embedded?.add(offset)
   }
-  const answer = splitAnswer(joined, breaks, deduplicated)
+  const answer = splitAnswer(joined, breaks, options?.deduplicatedMarkers ? breaks : embedded)
   const visible = publicText(joined, answer)
   // Do not let downstream per-block trimming promote an indented example.
   return {
@@ -290,11 +321,11 @@ function projectBlocks(texts: string[], deduplicated: boolean): { texts: string[
 }
 
 export function projectReplyBlocks(texts: string[]) {
-  return projectBlocks(texts, false)
+  return projectBlocks(texts)
 }
 
-export function publicReplyBlocks(texts: string[], options?: { deduplicatedMarkers?: boolean }): string[] {
-  return projectBlocks(texts, options?.deduplicatedMarkers === true).texts
+export function publicReplyBlocks(texts: string[], options?: ReplyBlockOptions): string[] {
+  return projectBlocks(texts, options).texts
 }
 
 function hasPrivateBlock({ pages, programs, plans, histories }: ReturnType<typeof splitAnswer>) {

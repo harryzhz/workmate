@@ -23,6 +23,7 @@ export interface OutboundCardRepoOptions {
 interface OutboundCardRow {
   readonly message_id: string
   readonly text: string
+  readonly sanitized_v: number
 }
 
 interface RecallScope { chatId: string; botId?: string }
@@ -73,12 +74,13 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
 
     this.upsertStmt = this.db.prepare(
       `INSERT INTO outbound_card_contents (
-         message_id, bot_id, chat_id, text, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?)
+         message_id, bot_id, chat_id, text, updated_at_ms, sanitized_v
+       ) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(message_id) DO UPDATE SET
          bot_id = excluded.bot_id,
          chat_id = COALESCE(excluded.chat_id, outbound_card_contents.chat_id),
          text = excluded.text,
+         sanitized_v = excluded.sanitized_v,
          updated_at_ms = excluded.updated_at_ms
        WHERE outbound_card_contents.text <> ''
          AND outbound_card_contents.bot_id = excluded.bot_id
@@ -91,7 +93,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       `INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
        VALUES (?, ?, ?, '', ?)
        ON CONFLICT(message_id) DO UPDATE SET
-         text = '', bot_id = excluded.bot_id, chat_id = excluded.chat_id, updated_at_ms = excluded.updated_at_ms
+         text = '', sanitized_v = 0, bot_id = excluded.bot_id, chat_id = excluded.chat_id,
+         updated_at_ms = excluded.updated_at_ms
        WHERE outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id`,
     )
     this.isRecalledStmt = this.db.prepare(
@@ -130,7 +133,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       ? Math.floor(entry.updatedAtMs)
       : Date.now()
 
-    this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs)
+    this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs, entry.sanitizedV ?? 0)
     this.afterWrite(updatedAtMs)
   }
 
@@ -158,7 +161,11 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     }
   }
 
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     if (!this.db.isOpen || messageIds.length === 0) return result
 
@@ -177,7 +184,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       const placeholders = batch.map(() => '?').join(', ')
       const rows = this.db
         .prepare(
-          `SELECT message_id, text
+          `SELECT message_id, text, sanitized_v
              FROM outbound_card_contents
             WHERE message_id IN (${placeholders}) AND (? IS NULL OR chat_id = ?)`,
         )
@@ -185,6 +192,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       for (const row of rows) {
         if (row.message_id && row.text) {
           result.set(row.message_id, stripCapabilityLinks(row.text))
+          if (row.sanitized_v >= 1) onSanitized?.(row.message_id)
         }
       }
     }

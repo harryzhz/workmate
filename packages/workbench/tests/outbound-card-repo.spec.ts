@@ -12,6 +12,8 @@ import {
   OUTBOUND_CARD_RETENTION_MS,
   OutboundCardRepo,
 } from '../src/storage/outbound-card-repo.js'
+import { BridgeDatabase } from '../src/storage/database.js'
+import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 import { LarkBridgeStore } from '../src/store.js'
 
 const tempDirs: string[] = []
@@ -33,6 +35,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
   it('applies migration 032, persists outbound card contents across store restarts, and shares across bots', async () => {
     const dir = makeTempDir()
     const store1 = new LarkBridgeStore(dir)
+    const fields = ['更新后的真实 Markdown 正文', '```js', 'const a = 1', '```', 'workmate-page 是本文介绍的标记。', '公开尾句']
     const botA = LarkBotConfigSchema.parse({
       id: 'bot-a',
       name: 'Alpha',
@@ -49,7 +52,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
     })
 
     try {
-      expect(store1.getStorageStats().schemaVersion).toBe(42)
+      expect(store1.getStorageStats().schemaVersion).toBe(43)
       expect(store1.getStorageStats().tableCounts.outbound_card_contents).toBe(0)
 
       const transportA = new LarkBotTransport(
@@ -77,7 +80,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
       })
       await transportA.patchMessageCard('om_shared_1', {
         schema: '2.0',
-        body: { elements: [{ tag: 'markdown', content: '更新后的真实 Markdown 正文' }] },
+        body: { elements: fields.map(content => ({ tag: 'markdown', content })) },
       })
     } finally {
       store1.close()
@@ -114,9 +117,50 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
       }
       const list = await transportB.listMessages({ chatId: 'oc_team' })
       expect(list).toHaveLength(1)
-      expect(list[0]?.text).toBe('更新后的真实 Markdown 正文')
+      expect(list[0]?.text).toBe(fields.join('\n\n'))
     } finally {
       store2.close()
+    }
+  })
+
+  it('keeps old rows unmarked and returns sanitization only for visible rows after upgrade and restart', () => {
+    const path = join(makeTempDir(), 'workmate.db')
+    const legacy = new BridgeDatabase(path, { migrations: ALL_MIGRATIONS.filter(m => m.version <= 42) })
+    const entry = { botId: 'bot', chatId: 'room', updatedAtMs: Date.now() }
+    try {
+      legacy.prepare(`INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
+        VALUES ('old', 'bot', 'room', '旧正文', ?)`).run(entry.updatedAtMs)
+    } finally {
+      legacy.close()
+    }
+
+    const upgraded = new BridgeDatabase(path)
+    try {
+      const repo = new OutboundCardRepo(upgraded)
+      repo.record({ ...entry, messageId: 'new', text: '新正文', sanitizedV: 1 })
+      repo.record({ ...entry, messageId: 'other', chatId: 'other', text: '其他群', sanitizedV: 1 })
+      repo.record({ ...entry, messageId: 'new', botId: 'other', text: '冲突' })
+    } finally {
+      upgraded.close()
+    }
+
+    const reopened = new BridgeDatabase(path)
+    try {
+      const repo = new OutboundCardRepo(reopened)
+      const read = () => {
+        const sanitized = new Set<string>()
+        const rows = repo.getMany(['old', 'new', 'other'], 'room', id => sanitized.add(id))
+        return { rows: Object.fromEntries(rows), sanitized: [...sanitized] }
+      }
+      expect(read()).toEqual({ rows: { old: '旧正文', new: '新正文' }, sanitized: ['new'] })
+      repo.record({ ...entry, messageId: 'new', text: '未标记' })
+      repo.record({ ...entry, messageId: 'old', text: '已重新提取', sanitizedV: 2 })
+      expect(read()).toEqual({ rows: { old: '已重新提取', new: '未标记' }, sanitized: ['old'] })
+      repo.recall('old', 'peer', 'room')
+      repo.record({ ...entry, messageId: 'old', text: '迟到正文', sanitizedV: 1 })
+      expect(read()).toEqual({ rows: { new: '未标记' }, sanitized: [] })
+    } finally {
+      reopened.close()
     }
   })
 
