@@ -82,7 +82,7 @@ export { resolveBatchSwarmPolicy, type BatchSwarmPolicy }
 
 type PreTurnCancelGuard = ReturnType<InboundTurnExecutor['createPreTurnCancelGuard']>
 type BatchCancelBinding = ReturnType<TurnStateRegistry['createBatchCancelBinding']>
-type BatchPromptContent = Awaited<ReturnType<InboundPayloadHydrator['buildBatchPrompt']>>
+type RenderBatchPrompt = Awaited<ReturnType<InboundPayloadHydrator['prepareBatchPrompt']>>
 type TurnCotControllerHandle = ReturnType<TurnReplyDelivery['createTurnCotController']>
 
 interface ExecuteRegisteredTurnOptions {
@@ -1550,7 +1550,7 @@ export class InboundTurnExecutor {
     snapshot: BatchExecutionSnapshot,
   ): Promise<
     | { readonly aborted: true; readonly dispose: boolean; readonly archive: boolean }
-    | { readonly aborted: false; readonly content: BatchPromptContent; readonly snapshot: BatchExecutionSnapshot }
+    | { readonly aborted: false; readonly renderContent: RenderBatchPrompt; readonly snapshot: BatchExecutionSnapshot }
   > {
     const { turn } = options
     this.host.titleGuard.ensureCleanSessionTitle(
@@ -1566,7 +1566,7 @@ export class InboundTurnExecutor {
       swarmCap: this.host.runtimes.getSwarmCapability?.(snapshot.effectiveDecision.agentPreset),
       sessionTeamEnabled: isSessionTeamModeEnabled(this.host.ctx, snapshot.acquired.agent),
     })
-    const content = await this.hydrator.buildBatchPrompt(
+    const renderContent = await this.hydrator.prepareBatchPrompt(
       turn.bot,
       turn.transport,
       snapshot.batchItems,
@@ -1589,7 +1589,7 @@ export class InboundTurnExecutor {
     if (refreshed.batchItems.every((i) => i.activeTurn.settled) || this.host.isDisposed()) {
       return { aborted: true, dispose: refreshed.acquired.disposeAfter, archive: false }
     }
-    return { aborted: false, content, snapshot: refreshed }
+    return { aborted: false, renderContent, snapshot: refreshed }
   }
 
   private async ensureLiveBatchAgent(
@@ -1696,7 +1696,7 @@ export class InboundTurnExecutor {
   private async runBatchTurnWithNativeSwarmGuard(
     options: ExecuteBatchAndDeliverOptions,
     snapshot: BatchExecutionSnapshot,
-    content: BatchPromptContent,
+    renderContent: RenderBatchPrompt,
     executingTurnCtx: ExecutingTurnContext,
     cotController: TurnCotControllerHandle | undefined,
   ): Promise<{ readonly replyText: string; readonly execMs: number }> {
@@ -1754,6 +1754,7 @@ export class InboundTurnExecutor {
         question.onAccepted(true)
         throw createUserCancelAbortError()
       }
+      const content = renderContent()
       const replyText = await runTurnAndCollectReply(
         this.host.ctx,
         snapshot.acquired.agent,
@@ -1817,7 +1818,7 @@ export class InboundTurnExecutor {
       const { replyText, execMs } = await this.runBatchTurnWithNativeSwarmGuard(
         options,
         snapshot,
-        hydrated.content,
+        hydrated.renderContent,
         envelope.executingTurnCtx,
         cotController,
       )

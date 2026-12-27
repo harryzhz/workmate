@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { LarkBotConfigSchema, LarkBotTransport, normalizeReplyText } from '@workmate/channel-lark'
 import type {
   InboundLarkMessage,
@@ -30,7 +30,7 @@ import {
 } from '../src/inbound/turn-state-registry.js'
 import { InboundMediaCache } from '../src/media-intake.js'
 import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js'
-import { TurnAbortedError } from '../src/turn-runner.js'
+import { reattachTurnAndCollectReply, runTurnAndCollectReply, TurnAbortedError } from '../src/turn-runner.js'
 import type { LarkSessionBinding } from '../src/types.js'
 
 function makeBot(overrides: Partial<LarkBotConfig> = {}): LarkBotConfig {
@@ -246,6 +246,124 @@ function createHarness(options: {
   }
 }
 
+function pageMessage(seq: number, text: string, interrupted = false) {
+  return { type: 'assistant/message', seq, data: {
+    turn: 1, interrupted, message: { content: [{ type: 'text', text }] },
+  } } as unknown as SessionEvent
+}
+
+const pageConclusion = pageMessage(2, [
+  '公开结论', '```workmate-live-jsx',
+  'function view(s){return <button id="go" onClick={()=>s.n++}>点我</button>}', '```',
+].join('\n'))
+
+function pageSession(tail?: SessionEvent, end = 'completed') {
+  const listeners = new Set<(s: Session, event: SessionEvent) => void>()
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    pageConclusion, ...(tail ? [tail] : []),
+    { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: end } } },
+  ] as SessionEvent[]
+  const session = { id: 'sess_1', snapshotEvents: () => events } as unknown as Session
+  const ctx = {
+    sessions: { get: () => session },
+    on(_: string, listener: (s: Session, event: SessionEvent) => void) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  } as unknown as InboundPipelineHost['ctx']
+  const agent = { session, followup() {
+    for (const event of events) for (const listener of listeners) listener(session, event)
+  } } as unknown as AcquiredAgent['agent']
+  return { ctx, agent, listeners }
+}
+
+describe.each(['submit', 'reattach', 'recover'])('automatic page reply via %s', path => {
+  it.each([
+    { name: 'no trailer', tail: undefined },
+    { name: 'blank', tail: pageMessage(3, '  ') },
+    { name: 'interrupted', tail: pageMessage(3, '中断', true) },
+    { name: 'sentinel', tail: pageMessage(3, '<no_reply/>') },
+    { name: 'new ordinary answer', tail: pageMessage(3, '新结论') },
+  ])('preserves the access policy of the delivered text after $name', async ({ name, tail }) => {
+    const ordinary = name === 'new ordinary answer'
+    const useCard = name !== 'interrupted'
+    const bot = makeBot({ experimental: { live: true }, dshSessionLinkInCard: true,
+      useInteractiveCard: useCard, receivedReactionEmoji: 'NONE' })
+    const h = createHarness({ bot })
+    const item = h.makeItem()
+    const acquired = makeAcquired()
+    Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
+    Object.assign(item.decision, { useCard })
+    item.activeTurn.sessionId = acquired.sessionId
+    const { agent, ctx, listeners } = pageSession(tail)
+    const url = vi.spyOn(h.host, 'sessionWebUrl')
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockResolvedValue({ messageId: 'delivered', rootId: item.msg.messageId, threadId: 'omt_demo',
+      chatId: item.msg.chatId, larkAppId: bot.larkAppId })
+    const prepare = vi.fn(async () => undefined)
+    Object.assign(h.host, { liveAnswers: { prepare, hasRecalled: () => false } })
+    if (path === 'recover') {
+      const result = await inspectPersistedTurnCompletion(ctx, acquired.sessionId, item.msg.messageId,
+        { targetTurn: 1, includeIntermediate: false })
+      if (result.state !== 'completed') throw Error('expected completed turn')
+      h.registry.persistActiveTurn(item.activeTurn)
+      const turn = vi.mocked(h.host.store.upsertPendingTurn).mock.calls.at(-1)![0]
+      await deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+        bot, transport: h.transport, groupConfig: undefined, ...result, turn,
+      })
+    } else {
+      const batch = { bot, latestItem: item, batchItems: [item], effectiveDecision: item.decision }
+      const hooks = createTurnExecutionHooks({
+        ...h, ...batch, sessionId: acquired.sessionId, decision: item.decision,
+        executingTurnCtx: assembleBatchExecutionEnvelope(batch).executingTurnCtx,
+        cancelSignal: item.cancelController.signal, isSilenced: () => false,
+        isBatchCancelled: () => false, onRoutePromoted: () => {},
+      })
+      const replyText = path === 'submit'
+        ? await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '估算' }], hooks)
+        : (await reattachTurnAndCollectReply(ctx, agent, { ...hooks, targetTurn: 1 })).replyText
+      expect(listeners.size).toBe(0)
+      await h.delivery.settleBatchReply({
+        ...batch, transport: h.transport, groupConfig: undefined, acquired, replyText, startedMs: Date.now(),
+      })
+    }
+    expect(prepare).toHaveBeenCalledTimes(!tail && path !== 'recover' ? 1 : 0)
+    expect(send).toHaveBeenCalledOnce()
+    expect(url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
+    const sent = JSON.stringify(send.mock.calls)
+    expect(sent).toContain(ordinary ? '新结论' : '公开结论')
+    expect(sent.includes('接管会话')).toBe(ordinary)
+    expect(sent).not.toMatch(/workmate-live-jsx|function view|打开交互页/)
+  })
+})
+
+it.each([0, 1])('protects a recovered page only while its intermediate reply is still owed (sent %i)', async count => {
+  const { ctx } = pageSession(pageMessage(3, '<no_reply/>'))
+  const result = await inspectPersistedTurnCompletion(ctx, 'sess_1', 'om_source', {
+    targetTurn: 1, includeIntermediate: true, skipFirstIntermediates: count,
+  })
+  if (result.state !== 'completed') throw Error('expected completed turn')
+  expect(result.missedIntermediates).toEqual(count ? [] : ['公开结论'])
+  expect(!!result.pageDetected).toBe(!count)
+})
+
+it('keeps session access out of a failed page prefix retried with a later ordinary reply', async () => {
+  const tracker = new TurnFinalReplyTracker({ onStandaloneReply: async () => { throw Error('send failed') } })
+  tracker.onEvent(pageConclusion)
+  tracker.onEvent(pageMessage(3, '新结论'))
+  await tracker.flush()
+  expect(tracker.result()).toBe('公开结论\n\n新结论')
+  expect(tracker.liveProposal()).toEqual({ seq: 2 })
+})
+
+it('discards executable page code but retains the marker at the token limit', async () => {
+  const { agent, ctx } = pageSession(undefined, 'max-tokens')
+  const onLive = vi.fn()
+  expect(await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '估算' }], { onLive })).toBe('公开结论')
+  expect(onLive).toHaveBeenCalledExactlyOnceWith({ seq: 2 })
+})
+
 describe('single page delivery', () => {
   it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected', 'disabled'])(
     'keeps session access separate and only publishes acknowledged entries (%s)', async mode => {
@@ -265,7 +383,7 @@ describe('single page delivery', () => {
       const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
         { entry: { origin: 'https://example.org', id: 'p'.repeat(32) }, delivered, available: () => true })
       Object.assign(h.host, {
-        liveAnswers: { prepare },
+        liveAnswers: { prepare, hasRecalled: () => false },
         pendingQuestionForTurn: () => mode === 'question'
           ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
       })

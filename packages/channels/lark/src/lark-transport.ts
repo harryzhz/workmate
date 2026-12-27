@@ -1753,9 +1753,18 @@ export class LarkBotTransport {
     return this.outboundMessageStore.isRecalled(messageId)
   }
 
+  hasRecalledMessage(messageIds: readonly string[]): boolean {
+    return this.outboundMessageStore.recalledIds(messageIds).size > 0
+  }
+
   async getMessageDetail(
     messageId: string,
-    options: { readonly downloadResources?: boolean; readonly includeRaw?: boolean } = {},
+    options: {
+      readonly downloadResources?: boolean
+      readonly includeRaw?: boolean
+      /** A quote must retain all forwarded sources or be omitted entirely. */
+      readonly forQuote?: boolean
+    } = {},
   ): Promise<LarkMessageDetail | undefined> {
     const res = await this.client.im.message.get({ path: { message_id: messageId } })
     const items = (res.data?.items ?? []) as Array<Record<string, unknown>>
@@ -1768,12 +1777,15 @@ export class LarkBotTransport {
     const rawBase = await this.formatApiMessageItem(primary)
     const rawSubs: LarkHistoryMessage[] = []
     if (rawBase.msgType === 'merge_forward' && items.length > 1) {
-      for (const sub of visibleHistoryItems(items.slice(1), this.outboundMessageStore)) {
+      const visible = visibleHistoryItems(items.slice(1), this.outboundMessageStore)
+      if (options.forQuote && visible.length !== items.length - 1) return undefined
+      for (const sub of visible) {
         rawSubs.push(await this.formatApiMessageItem(sub))
       }
     }
     const [resolvedBase, ...backfilledSubs] = this.backfillInteractiveMessages([rawBase, ...rawSubs], rawBase.chatId)
     if (!resolvedBase || resolvedBase.messageId !== messageId) return undefined
+    if (options.forQuote && backfilledSubs.length !== rawSubs.length) return undefined
     const text =
       resolvedBase.msgType === 'merge_forward' && backfilledSubs.length > 0
         ? backfilledSubs
@@ -1804,10 +1816,12 @@ export class LarkBotTransport {
       }
     }
 
-    if (this.isMessageRecalled(messageId)) return undefined
+    const forwardedMessageIds = backfilledSubs.map(item => item.messageId)
+    if (this.hasRecalledMessage([messageId, ...forwardedMessageIds])) return undefined
     return {
       ...resolvedBase,
       text,
+      ...(options.forQuote && forwardedMessageIds.length ? { forwardedMessageIds } : {}),
       ...(options.includeRaw ? { rawContent: publicMessageBody(rawContent) } : {}),
       ...(downloaded && downloaded.length > 0 ? { downloaded } : {}),
     }

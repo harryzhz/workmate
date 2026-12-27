@@ -979,7 +979,9 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
     '没有收到完整回答，请用 /page 重试。'
   const cancelled = () => targets.survivors().at(-1)?.id !== turn.id ||
     !samePageRecipient(turn, host.store.getBot(turn.botId), msg, turn.replyMode) ||
-    !!host.store.outboundCardRepo?.isRecalled(turn.messageId)
+    !!host.store.outboundCardRepo?.isRecalled(turn.messageId, {
+      chatId: turn.chatId, botId: msg.chatType === 'p2p' ? turn.botId : undefined,
+    })
   if (cancelled()) return
   const modelLabel = plan.cardBot.replyFooterEnabled && plan.cardBot.replyFooterModel && original
     ? await formatReplyModelLabel(host, original) : undefined

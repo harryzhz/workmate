@@ -711,8 +711,8 @@ export class TurnStateRegistry {
       .map(({ startedAtMs: _ignore, ...rest }) => rest)
   }
 
-  isMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
-    return this.recalledMessages.has(botId, messageId, nowMs)
+  isMessageRecalled(botId: string, messageId: string, nowMs = Date.now(), chatId?: string): boolean {
+    return this.recalledMessages.has(botId, messageId, nowMs, chatId)
   }
 
   markMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
@@ -984,7 +984,7 @@ export class TurnStateRegistry {
     const messageId = event.messageId.trim()
     if (!messageId) return
 
-    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId) ?? this.markMessageRecalled(botId, messageId)
+    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId, event.chatId) ?? this.markMessageRecalled(botId, messageId)
     this.host.triage?.context.removeMessage(messageId)
     if (!firstSeen) return
 

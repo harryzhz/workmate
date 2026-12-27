@@ -254,8 +254,10 @@ export class TurnRecoveryCoordinator {
     const surviving: LarkPendingTurn[] = []
     let recalledCount = 0
     for (const m of members) {
-      if (this.registry.isMessageRecalled(m.botId, m.messageId) ||
-          this.host.store.outboundCardRepo?.isRecalled(m.messageId)) {
+      if (this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
+          this.host.store.outboundCardRepo?.isRecalled(m.messageId, {
+            chatId: m.chatId, botId: m.inboundMsg?.chatType === 'p2p' ? m.botId : undefined,
+          })) {
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
           const recalledTransport = this.host.connections.getTransport(m.botId)

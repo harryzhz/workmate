@@ -24,10 +24,14 @@ interface OutboundCardRow {
   readonly text: string
 }
 
-export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[]): ReadonlySet<string> {
+interface RecallScope { chatId: string; botId?: string }
+
+export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: RecallScope): ReadonlySet<string> {
   if (!db.isOpen || !ids.length) return new Set()
   const rows = db.prepare(`SELECT message_id FROM outbound_card_contents
-    WHERE message_id IN (SELECT value FROM json_each(?)) AND text = ''`).all(JSON.stringify(ids))
+    WHERE message_id IN (SELECT value FROM json_each(?)) AND text = ''
+      AND (? IS NULL OR chat_id = ?) AND (? IS NULL OR bot_id = ?)`)
+    .all(JSON.stringify(ids), scope?.chatId ?? null, scope?.chatId ?? null, scope?.botId ?? null, scope?.botId ?? null)
   return new Set(rows.map(row => String(row.message_id)))
 }
 
@@ -81,10 +85,12 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
               OR outbound_card_contents.chat_id = excluded.chat_id)`,
     )
     // An empty body is a bounded recall marker, including for events that beat the send ACK.
+    // A marker identifies the partner receiving the recall, not the author of a cached card.
     this.recallStmt = this.db.prepare(
       `INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
        VALUES (?, ?, ?, '', ?)
-       ON CONFLICT(message_id) DO UPDATE SET text = '', updated_at_ms = excluded.updated_at_ms
+       ON CONFLICT(message_id) DO UPDATE SET
+         text = '', bot_id = excluded.bot_id, chat_id = excluded.chat_id, updated_at_ms = excluded.updated_at_ms
        WHERE outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id`,
     )
     this.isRecalledStmt = this.db.prepare(
@@ -134,7 +140,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     this.afterWrite(now)
   }
 
-  isRecalled(messageId: string): boolean {
+  isRecalled(messageId: string, scope?: RecallScope): boolean {
+    if (scope) return recalledMessageIds(this.db, [messageId.trim()], scope).size > 0
     return this.db.isOpen && !!this.isRecalledStmt.get(messageId.trim())
   }
 

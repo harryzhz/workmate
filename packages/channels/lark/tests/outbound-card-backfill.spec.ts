@@ -365,6 +365,7 @@ describe('Feishu history and PATCH receipts', () => {
     items.push(item('om_visible', 'text', JSON.stringify({ text: '保留正文' })))
     const detail = await transport.getMessageDetail('om_forward', options)
     expect(detail?.text).toContain('保留正文')
+    expect(await transport.getMessageDetail('om_forward', { forQuote: true })).toBeUndefined()
     expect(JSON.stringify(detail)).not.toContain('撤回正文')
     expect(lookup).not.toHaveBeenCalled()
     expect(download).not.toHaveBeenCalled()
@@ -378,7 +379,31 @@ describe('Feishu history and PATCH receipts', () => {
     expect(await transport.listMessages({ chatId: 'oc_team' })).toEqual([])
     items.unshift(item('om_forward', 'merge_forward'))
     items.push(item('om_visible', 'text', JSON.stringify({ text: '保留正文' })))
-    expect((await transport.getMessageDetail('om_forward'))?.text).toContain('保留正文')
+    const publicDetail = await transport.getMessageDetail('om_forward')
+    expect(publicDetail?.text).toContain('保留正文')
+    expect(publicDetail).not.toHaveProperty('forwardedMessageIds')
+    expect(await transport.getMessageDetail('om_forward', { forQuote: true })).toBeUndefined()
+    items.splice(1, 1)
+    const detail = await transport.getMessageDetail('om_forward', { forQuote: true })
+    expect(detail?.forwardedMessageIds).toEqual(['om_visible'])
+    const ids = ['om_forward', ...detail!.forwardedMessageIds!]
+    expect(transport.hasRecalledMessage(ids)).toBe(false)
+    store.recall('om_visible', 'bot-beta', 'oc_team')
+    expect(transport.hasRecalledMessage(ids)).toBe(true)
+  })
+
+  it('drops a combined quote if a child is recalled while formatting the remaining children', async () => {
+    const items = [item('forward', 'merge_forward'), item('first', 'text', '{"text":"旧正文"}')]
+    const { transport, store } = fixture(items)
+    items.push({
+      ...item('second', 'text'),
+      get body() {
+        store.recall('first', 'other-bot', 'oc_team')
+        return { content: '{"text":"保留正文"}' }
+      },
+    })
+    expect(await transport.getMessageDetail('forward', { forQuote: true })).toBeUndefined()
+    expect((await transport.getMessageDetail('forward'))?.text).toContain('保留正文')
   })
 
   it('never backfills another chat or allows a conflicting writer to replace a cached card', async () => {

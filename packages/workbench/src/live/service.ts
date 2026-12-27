@@ -4,9 +4,9 @@ import { controlsOf, validInput, type LiveNode, type LiveResponse } from '@workm
 import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { liveEnabled } from './policy.js'
-import { AnswerRepository, type Answer } from './repository.js'
+import { answerMessages, AnswerRepository, type Answer } from './repository.js'
 import { LiveFollow, type FollowPolicy } from './follow.js'
-import { confirmedParts } from './audience.js'
+import { confirmedParts, pageReplyAnchor } from './audience.js'
 import { evaluateLive } from './sandbox.js'
 
 interface Host {
@@ -44,9 +44,14 @@ export class LiveService {
     })
   }
 
-  revoke(bot: string, message: string) {
-    const firstSeen = this.recalls.mark(bot, message)
-    for (const { id } of this.repo.revoke(bot, message.trim())) {
+  hasRecalled(msg: InboundLarkMessage, ids: readonly string[]) {
+    return ids.some(id => this.recalls.has(msg.botId, id, Date.now(), msg.chatId)) ||
+      this.repo.hasRecalled(msg.chatId, msg.chatType === 'group', msg.botId, ids)
+  }
+
+  revoke(bot: string, message: string, chatId?: string) {
+    const firstSeen = this.recalls.mark(bot, message, Date.now(), chatId)
+    for (const { id } of this.repo.revoke(bot, message.trim(), chatId)) {
       this.follow.remove(String(id))
       this.limits.delete(String(id))
       this.restored.delete(String(id))
@@ -73,13 +78,17 @@ export class LiveService {
     if (msg.senderType !== 'user' || !msg.senderOpenId || !msg.chatId || !msg.messageId ||
         !msg.larkAppId || !session || !Number.isSafeInteger(seq) || seq < 0) return
     if (!liveEnabled(this.host.store.getBot(msg.botId), msg, this.host.store)) return
+    const anchor = pageReplyAnchor(msg, replyMode)
+    const initialIds = anchor === msg.messageId ? [msg.messageId] : [msg.messageId, anchor]
+    if (this.hasRecalled(msg, initialIds)) return
     const result = await evaluateLive(program, {}, undefined, signal
       ? AbortSignal.any([signal, this.host.signal]) : this.host.signal)
     const answer: Answer = {
       ...result, id: key(), bot: msg.botId, app: msg.larkAppId, chat: msg.chatId, group: msg.chatType === 'group',
       source: msg.messageId, session, seq, summary: '', message: '', program, expires: Date.now() + 7 * 86400000,
     }
-    const available = () => !signal?.aborted && !this.recalls.has(answer.bot, answer.source) && this.active(answer)
+    const available = (associated = initialIds) =>
+      !signal?.aborted && !this.hasRecalled(msg, associated) && this.active(answer)
     if (!available()) return
     // New links grant only this answer. They never enter the legacy follow candidate set.
     const entry = { origin: this.host.origin(), id: answer.id }
@@ -87,10 +96,16 @@ export class LiveService {
     return {
       entry, available,
       delivered: (receipts: readonly SendLarkReplyResult[]) => {
-        const ids = confirmedParts(msg, replyMode, receipts, id => this.recalls.has(answer.bot, id))
+        const ids = confirmedParts(msg, replyMode, receipts)
         if (!ids || !available()) return false
+        const targets = new Set(initialIds)
+        if (ids.length > 1) targets.add(pageReplyAnchor(msg, replyMode, receipts[0]))
+        targets.delete(msg.messageId)
         const message = ids.pop()!
-        return this.repo.insert({ ...answer, message, ...(ids.length && { preceding: ids }) })
+        const published = { ...answer, message, ...(ids.length && { preceding: ids }),
+          ...(targets.size && { anchors: [...targets] }) }
+        if (answerMessages(published).some(id => this.recalls.has(answer.bot, id, Date.now(), answer.chat))) return false
+        return this.repo.insert(published)
       },
     }
   }
@@ -157,6 +172,7 @@ export class LiveService {
       try {
         a.tree = await this.restore(a)
       } catch {
+        if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
         return { error: '无法加载旧交互页。' }
       }
       if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
@@ -198,6 +214,7 @@ export class LiveService {
       this.pages.set(next, { ...result, answer: a.id, expires: Math.min(a.expires, Date.now() + 30 * 60000) })
       return { snapshot: { tree: result.tree, summary }, cursor: next }
     } catch {
+      if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
       return { error: '交互计算失败，已保留上次结果。' }
     } finally {
       this.computing--

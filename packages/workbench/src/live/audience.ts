@@ -3,24 +3,33 @@ import { resolveCanonicalTopicAnchor } from '../topics/topic-service.js'
 
 type Mode = SendLarkReplyOptions['replyMode']
 
-/** Bind the first confirmed native thread to the original question, never to a quoted ancestor. */
+// The first part replies to the original target. Subsequent native-topic
+// parts use the root confirmed by the platform, which can be a different message.
+export function pageReplyAnchor(msg: InboundLarkMessage, mode: Mode, first?: SendLarkReplyResult) {
+  if (mode === 'chat') return msg.messageId
+  if (mode === 'new-topic' && first?.rootId) return first.rootId
+  return msg.replyAnchorMessageId || msg.messageId
+}
+
+/** A normal quote keeps its ancestor root. A new native topic starts at the question. */
 export function confirmedParts(msg: InboundLarkMessage, replyMode: Mode,
-  receipts: readonly SendLarkReplyResult[], recalled: (id: string) => boolean) {
-  if (!receipts.length || !msg.messageId || !msg.larkAppId || !msg.chatId || recalled(msg.messageId)) return
+  receipts: readonly SendLarkReplyResult[]) {
+  if (!receipts.length || !msg.messageId || !msg.larkAppId || !msg.chatId) return
   const anchor = msg.replyAnchorMessageId || msg.messageId
-  if (recalled(anchor)) return
   const native = msg.chatType === 'group' && (replyMode === 'new-topic' || !!msg.threadId)
   const thread = msg.threadId || receipts[0]?.threadId
   const expectedRoot = resolveCanonicalTopicAnchor({ ...msg, replyMode })?.rootMessageId
-  if (native && (replyMode === 'chat' || !expectedRoot || !thread || !/^omt_\S+$/.test(thread) || (msg.threadId && !msg.rootId))) return
+  const requireRoot = native || (replyMode !== 'chat' && !!msg.rootId)
+  if (requireRoot && !expectedRoot) return
+  if (native && (replyMode === 'chat' || !thread || !/^omt_\S+$/.test(thread) || (msg.threadId && !msg.rootId))) return
   const ids = new Set<string>()
   for (const part of receipts) {
-    const id = part.messageId?.trim()
-    if (!id || id !== part.messageId || id === msg.messageId || id === anchor || ids.has(id) || recalled(id) ||
-        part.retrySkipped || part.chatId !== msg.chatId || part.larkAppId !== msg.larkAppId) return
-    if (native) {
-      if (part.rootId !== expectedRoot || part.threadId !== thread) return
-    } else if (part.threadId || (part.rootId && (replyMode === 'chat' || part.rootId !== expectedRoot))) return
+    const id = part.messageId
+    if (!id || typeof id !== 'string' || /\s/.test(id) || id === msg.messageId || id === anchor ||
+        id === expectedRoot || id === msg.rootId || id === thread || ids.has(id)) return
+    if (part.retrySkipped || part.chatId !== msg.chatId || part.larkAppId !== msg.larkAppId) return
+    if (native ? part.threadId !== thread : !!part.threadId) return
+    if ((requireRoot || part.rootId) && (replyMode === 'chat' || part.rootId !== expectedRoot)) return
     ids.add(id)
   }
   return [...ids]

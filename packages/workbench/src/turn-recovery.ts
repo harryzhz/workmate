@@ -217,7 +217,7 @@ export async function inspectPersistedTurnCompletion(
         await tracker.flush()
         return {
           state: 'completed',
-          ...(tracker.liveProposal() ? { pageDetected: true as const } : {}),
+          ...(tracker.hasPageOutput ? { pageDetected: true as const } : {}),
           replyText: tracker.result(),
           missedIntermediates,
           silencedByTool: silenceTracker.silencedByTool,

@@ -23,12 +23,24 @@ interface HostAttachmentStore {
 
 export interface PrefetchedQuotedMessage {
   readonly messageId: string
+  readonly forwardedMessageIds?: readonly string[]
   readonly msgType: string
   readonly senderName?: string
   readonly senderType?: 'user' | 'bot'
   readonly text?: string
   readonly imageKeys: readonly string[]
   readonly hasNonImageResources: boolean
+}
+
+/** A merged quote has one flattened body, so any revoked source invalidates it. */
+export function quoteRecalled(
+  transport: LarkBotTransport,
+  quote?: Pick<PrefetchedQuotedMessage, 'messageId' | 'forwardedMessageIds'>,
+): boolean {
+  if (!quote) return false
+  if (!quote.forwardedMessageIds?.length) return Boolean(transport.isMessageRecalled?.(quote.messageId))
+  const ids = [quote.messageId, ...quote.forwardedMessageIds]
+  return transport.hasRecalledMessage?.(ids) ?? ids.some(id => transport.isMessageRecalled?.(id))
 }
 
 export interface ImageRefTarget {
@@ -109,20 +121,22 @@ export class InboundMediaCache {
     options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<PrefetchedQuotedMessage | undefined> {
     const id = messageId.trim()
-    if (!id || transport.isMessageRecalled?.(id)) return undefined
+    if (!id) return undefined
     if (this.quoteCache.has(id)) {
-      return this.quoteCache.get(id) ?? undefined
+      const cached = this.quoteCache.get(id) ?? undefined
+      return quoteRecalled(transport, cached) ? undefined : cached
     }
+    if (transport.isMessageRecalled?.(id)) return undefined
     if (typeof transport.getMessageDetail !== 'function') {
       this.quoteCache.set(id, null)
       return undefined
     }
     const detail = await withTimeout(
-      transport.getMessageDetail(id, { downloadResources: false, includeRaw: false }),
+      transport.getMessageDetail(id, { downloadResources: false, includeRaw: false, forQuote: true }),
       options.timeoutMs ?? QUOTE_PREFETCH_TIMEOUT_MS,
       options.signal,
     )
-    if (!detail || transport.isMessageRecalled?.(id)) {
+    if (!detail || quoteRecalled(transport, detail)) {
       this.quoteCache.set(id, null)
       return undefined
     }
@@ -151,6 +165,7 @@ export class InboundMediaCache {
 
     const prefetched: PrefetchedQuotedMessage = {
       messageId: detail.messageId || id,
+      ...(detail.forwardedMessageIds?.length ? { forwardedMessageIds: detail.forwardedMessageIds } : {}),
       msgType: detail.msgType || 'text',
       ...(detail.senderName ? { senderName: detail.senderName } : {}),
       ...(detail.senderType ? { senderType: detail.senderType } : {}),
@@ -197,6 +212,7 @@ export class InboundMediaCache {
           mediaType: detectedMediaType,
           name: `${imageKey}.${extensionForImageMediaType(detectedMediaType)}`,
         })
+        if (transport.isMessageRecalled?.(messageId)) return undefined
         const block = { type: 'image', attachment: ref } as unknown as ContentBlock
         this.imageCache.set(cacheKey, block)
         return block

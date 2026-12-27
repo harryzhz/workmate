@@ -4,7 +4,9 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ContentBlock, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
+import { LarkBotConfigSchema, type InboundLarkMessage, type LarkBotTransport } from '@workmate/channel-lark'
+import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
+import type { QueuedWorkerTurnItem } from '../src/inbound/turn-state-registry.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { InboundMediaCache } from '../src/media-intake.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
@@ -472,6 +474,7 @@ describe('Multimodal triage, DSH ImageAttachmentRef admission & quoted message a
     expect(getMessageDetail).toHaveBeenCalledWith('om_quoted_post', {
       downloadResources: false,
       includeRaw: false,
+      forQuote: true,
     })
     expect(downloadResourceBuffer).toHaveBeenCalledTimes(1)
     expect(downloadResourceBuffer).toHaveBeenCalledWith('om_quoted_post', 'img_quoted_1', 'image')
@@ -1408,4 +1411,110 @@ it('checks recall before returning cached quotes and before admitting their medi
   expect(await cache.admitImage({} as Context, transport, 'om_quote', 'fixture')).toBeUndefined()
   expect(transport.getMessageDetail).toHaveBeenCalledTimes(1)
   expect(transport.downloadResourceBuffer).not.toHaveBeenCalled()
+})
+
+describe('queued quote recall', () => {
+  function fixture(revoke: 'parent' | 'child', duringDownload: boolean) {
+    const recalled = new Set<string>()
+    const recall = () => recalled.add(revoke)
+    const runtime = createMultimodalMockCtx({
+      inputModalities: ['text', 'image'],
+      triageDecision: () => ({ action: 'handoff', reason: '交给主运行时' }),
+    })
+    const transport = {
+      state: { botOpenId: 'ou_bot_mm', connected: true },
+      isMessageRecalled: (id: string) => recalled.has(id),
+      hasRecalledMessage: (ids: readonly string[]) => ids.some(id => recalled.has(id)),
+      getMessageDetail: async () => ({
+        messageId: 'parent', msgType: 'merge_forward', forwardedMessageIds: ['child'],
+        text: '已撤回的引用标记', resources: [{ type: 'image', key: 'quotedResource' }],
+      }),
+      downloadResourceBuffer: vi.fn(async (_id: string, key: string) => {
+        if (duringDownload && key === 'ownResource') recall()
+        return PNG_BYTES
+      }),
+      addReaction: vi.fn(), removeReaction: vi.fn(),
+      sendReply: vi.fn().mockResolvedValue({ messageId: 'reply' }),
+    } as unknown as LarkBotTransport
+    const msg = makeMsg({
+      parentId: 'parent', msgType: 'post', text: '@_user_1 请分析我的截图',
+      mentions: [{ key: '@_user_1', openId: 'ou_bot_mm', name: 'QuoteBot' }],
+      imageKeys: ['ownResource'],
+    })
+    const bot = LarkBotConfigSchema.parse({
+      id: msg.botId, name: 'QuoteBot', larkAppId: msg.larkAppId, larkAppSecret: 'mock-secret',
+      defaultWorkingDir: makeTempDir(), agentPreset: 'standard', receivedReactionEmoji: 'NONE',
+      router: {
+        enabled: true, provider: 'mock-native', model: 'mock-vision', scope: 'all_group',
+        maxTriageImages: 5,
+      },
+    })
+    return { bot, msg, runtime, transport, recall }
+  }
+
+  function expectOwnQuestion(blocks: readonly ContentBlock[]) {
+    expect(JSON.stringify(blocks)).toContain('请分析我的截图')
+    expect(JSON.stringify(blocks)).not.toMatch(/已撤回的引用标记|quotedResource|<quoted_message/)
+    expect(blocks.filter(block => block.type === 'image')).toMatchObject([
+      { attachment: { name: 'ownResource.png' } },
+    ])
+  }
+
+  it.each([
+    ['batch', 'parent', 'queue'],
+    ['steer', 'parent', 'queue'],
+    ['batch', 'parent', 'download'],
+    ['steer', 'child', 'download'],
+    ['batch', 'child', 'submit'],
+  ] as const)('drops %s quote when %s is recalled during %s', async (mode, revoke, timing) => {
+    const { bot, msg, transport, runtime, recall } = fixture(revoke, timing === 'download')
+    const mediaCache = new InboundMediaCache()
+    const prefetchedQuote = await mediaCache.prefetchQuotedMessage(transport, 'parent')
+    expect(prefetchedQuote?.text).toContain('已撤回的引用标记')
+    const item = {
+      msg, mediaCache, prefetchedQuote,
+      decision: { trigger: 'mention', userText: '请分析我的截图', turnReminders: [], workingDir: bot.defaultWorkingDir },
+    } as QueuedWorkerTurnItem
+    const composeFirstTurnReminder = vi.fn()
+    const hydrator = new InboundPayloadHydrator({
+      ctx: runtime.ctx, store: {}, memory: { composeFirstTurnReminder },
+    } as never)
+    if (timing === 'queue') recall()
+    if (timing === 'submit') {
+      const render = await hydrator.prepareBatchPrompt(bot, transport, [item], item.decision, true)
+      recall()
+      expectOwnQuestion(render())
+    } else {
+      expectOwnQuestion(mode === 'batch'
+        ? await hydrator.buildBatchPrompt(bot, transport, [item], item.decision, true)
+        : await hydrator.buildMidTurnSteerContent(transport, item))
+    }
+    if (mode === 'batch') expect(composeFirstTurnReminder).toHaveBeenCalledWith(
+      expect.anything(), expect.objectContaining({ queryText: '请分析我的截图' }),
+    )
+    if (timing === 'queue') expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(1)
+    expect(await mediaCache.prefetchQuotedMessage(transport, 'parent')).toBeUndefined()
+  })
+
+  it.each(['parent', 'child'] as const)('sanitizes triage, recorded input and handoff on %s recall', async revoke => {
+    const { bot, msg, transport, runtime } = fixture(revoke, true)
+    const dataDir = bot.defaultWorkingDir
+    const store = new LarkBridgeStore(dataDir)
+    const manager = new LarkBridgeManager(runtime.ctx, {
+      dataDir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+      maxAuditEvents: 200, autoInstallCliAndSkill: false,
+    }, store)
+    try {
+      store.upsertBot(bot)
+      store.upsertGroup({ botId: bot.id, chatId: msg.chatId, enabled: true })
+      await manager.inbound.handleInbound(bot.id, transport, msg)
+      expectOwnQuestion(runtime.llmRequests[0]!.messages[0]!.content)
+      expectOwnQuestion(runtime.persistedTriageUserContents[0]!)
+      expectOwnQuestion(runtime.workerContentBlocks[0]!)
+      expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(2)
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
 })

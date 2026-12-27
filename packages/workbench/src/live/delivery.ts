@@ -2,7 +2,7 @@ import { isLarkCardFallbackError, isLarkMessageRecalledError, isLarkRateLimitErr
   type InboundLarkMessage, type LarkBotTransport, type ReplyFooterOptions,
   type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import type { LiveProposal } from '../turn-stream-collector.js'
-import { confirmedParts } from './audience.js'
+import { confirmedParts, pageReplyAnchor } from './audience.js'
 import type { LiveService } from './service.js'
 
 export class LiveDeliveryError extends Error {
@@ -85,15 +85,14 @@ export async function deliverLive(input: Delivery) {
   let ready = await prepare(input)
   if (!ready && !input.empty && !input.recoveredText) text += '\n\n未生成可用交互页，请补充条件后用 /page 重试。'
   const confirmed: SendLarkReplyResult[] = []
-  const recalled = (id: string) => !!service?.recalls?.has(msg.botId, id)
-  const stopped = () => input.signal.aborted || input.cancelled() || recalled(msg.messageId) ||
-    (!!msg.replyAnchorMessageId && recalled(msg.replyAnchorMessageId)) ||
-    confirmed.some(r => recalled(r.messageId!)) || (!!ready && !ready.available())
+  let anchor = pageReplyAnchor(msg, replyMode)
+  const associated = new Set([msg.messageId, anchor])
+  const stopped = () => input.signal.aborted || input.cancelled() ||
+    (ready ? !ready.available([...associated]) : !!service?.hasRecalled(msg, [...associated]))
   if (stopped()) throw retired()
   if (msg.threadId && (replyMode === 'chat' || !msg.rootId)) {
     throw new LiveDeliveryError('交互页话题信息不完整，已停止投递')
   }
-  let anchor = msg.replyAnchorMessageId || msg.messageId
   try {
     const parts = liveReplyParts(text, footer, input.useCard, ready?.entry)
     const overall = Date.now() + MAX_DELIVERY_MS
@@ -114,16 +113,17 @@ export async function deliverLive(input: Delivery) {
         }
         continue
       }
-      if (stopped() || (sent.messageId && recalled(sent.messageId))) throw retired()
       confirmed.push(sent)
-      const ids = confirmedParts(msg, replyMode, confirmed, recalled)
+      const ids = confirmedParts(msg, replyMode, confirmed)
       if (!ids) {
         throw new LiveDeliveryError('交互页回复回执缺失或受众不一致，已停止投递')
       }
-      if (last && ready && !ready.delivered(confirmed)) throw retired()
+      associated.add(sent.messageId!)
+      if (stopped() || (last && ready && !ready.delivered(confirmed))) throw retired()
       input.record(sent.messageId!)
       if (last) return { sent: ids.length === 1 ? sent : { ...sent, partMessageIds: ids }, text, cancelled: false }
-      if (replyMode === 'new-topic') anchor = confirmed[0]!.rootId || anchor
+      anchor = pageReplyAnchor(msg, replyMode, confirmed[0])
+      associated.add(anchor)
     }
     throw new LiveDeliveryError('交互页没有可投递的正文')
   } catch (error) {

@@ -21,7 +21,12 @@ import {
   type TierRoutingTarget,
   type TriageHistoryEntry,
 } from '@workmate/channel-lark'
-import type { ImageRefTarget, InboundMediaCache, PrefetchedQuotedMessage } from '../media-intake.js'
+import {
+  quoteRecalled,
+  type ImageRefTarget,
+  type InboundMediaCache,
+  type PrefetchedQuotedMessage,
+} from '../media-intake.js'
 import type { PeerHopTracker } from '../peer/hop-tracker.js'
 import { buildRuntimeConcurrencyKey } from '../runtime-concurrency.js'
 import { bindingHasNativeThread, type AgentDecision } from '../session-coordinator.js'
@@ -441,7 +446,7 @@ export class TurnRoutingCoordinator {
     const { bot, transport, msg, decision, routerConfig, chatScopeKey } = input
     const imageBundle = collectTriageImageBundle(
       msg,
-      input.prefetchedQuote,
+      quoteRecalled(transport, input.prefetchedQuote) ? undefined : input.prefetchedQuote,
       input.extraImageTargets,
     )
     const initialBinding = this.host.store.getBinding(decision.routeKey)
@@ -670,11 +675,13 @@ export class TurnRoutingCoordinator {
         candidateRecentContextImages,
         mediaOptions: {
           totalImageCount,
-          loadImages: (sig?: AbortSignal) =>
+          loadImages: (sig?: AbortSignal, omitQuote?: boolean) =>
             input.mediaCache.admitImages(
               this.host.ctx,
               input.transport,
-              imageBundle.allTriageImageTargets,
+              omitQuote
+                ? imageBundle.allTriageImageTargets.slice(imageBundle.quotedImageTargets.length)
+                : imageBundle.allTriageImageTargets,
               {
                 maxCount: routerConfig.maxTriageImages,
                 ...(sig ? { signal: sig } : {}),
@@ -745,13 +752,18 @@ export class TurnRoutingCoordinator {
     // follow-up message arriving while this triage call is in flight still sees it.
     this.recordTriageInboundMessage(input)
 
+    const source = prefetchedQuote ?? (msg.parentId ? { messageId: msg.parentId } : undefined)
+    const recalledQuoteIds = () => source && quoteRecalled(input.transport, source)
+      ? [source.messageId, ...(prefetchedQuote?.forwardedMessageIds ?? [])]
+      : undefined
+    const recalled = recalledQuoteIds()
     const { candidateRecentContextImages, mediaOptions } = this.prepareTriageMediaInput(
       input,
-      imageBundle,
+      recalled ? collectTriageImageBundle(msg, undefined, input.extraImageTargets) : imageBundle,
       existingBinding,
       recentMessages,
     )
-    const quotedMessage = prefetchedQuote
+    const quotedMessage = prefetchedQuote && !recalled
       ? {
           messageId: prefetchedQuote.messageId,
           msgType: prefetchedQuote.msgType,
@@ -773,6 +785,7 @@ export class TurnRoutingCoordinator {
         ...(resolvedChatName ? { resolvedChatName } : {}),
         recentMessages,
         ...(quotedMessage ? { quotedMessage } : {}),
+        ...(source ? { recalledQuoteIds } : {}),
         ...mediaOptions,
         hasActiveWorker,
         workerBusy,

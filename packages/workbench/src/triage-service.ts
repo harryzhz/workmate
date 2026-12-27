@@ -99,11 +99,17 @@ export interface EvaluateTriageInput {
   readonly senderName?: string
   readonly resolvedChatName?: string
   readonly quotedMessage?: TriageQuotedMessage
+  readonly recalledQuoteIds?: () => readonly string[] | undefined
   readonly recentMessages?: readonly TriageHistoryEntry[]
   readonly totalImageCount?: number
   readonly loadImages?: (
     signal?: AbortSignal,
-  ) => Promise<{ readonly blocks: readonly ContentBlock[]; readonly failedCount: number }>
+    omitQuote?: boolean,
+  ) => Promise<{
+    readonly blocks: readonly ContentBlock[]
+    readonly failedCount: number
+    readonly attachedByMessageId?: ReadonlyMap<string, number>
+  }>
   readonly recentContextImageCount?: number
   readonly loadRecentContextImages?: (
     signal?: AbortSignal,
@@ -522,14 +528,14 @@ export class TriageContextStore {
 
   getLastWorkerReply(
     routeKey: string,
-    options: { readonly ttlMs?: number; readonly now?: number } = {},
+    options: { readonly ttlMs?: number; readonly now?: number; readonly excludeIds?: readonly string[] } = {},
   ): string | undefined {
     const now = options.now ?? Date.now()
     const ttlMs = options.ttlMs ?? DEFAULT_CONTEXT_TTL_MS
     const normalized = this.normalizeRouteKey(routeKey)
     const summary =
       this.workerSummaryByRoute.get(normalized) ?? this.workerSummaryByRoute.get(routeKey)
-    if (!summary) return undefined
+    if (!summary || options.excludeIds?.some(id => matchesReply(summary, id))) return undefined
     if (now - summary.updatedAtMs > ttlMs) {
       return undefined
     }
@@ -926,10 +932,12 @@ export class LlmTriageService {
     }
 
     const modelCaps = await this.resolveTriageModelCapabilities(target.provider, target.model)
-    const totalImageCount =
-      input.totalImageCount ??
-      Math.max(input.msg.imageKeys.length, input.msg.msgType === 'image' ? 1 : 0) +
-        (input.quotedMessage?.imageCount ?? 0)
+    let excludedQuoteIds = input.recalledQuoteIds?.()
+    const quoteCount = input.quotedMessage?.imageCount ?? 0
+    const ownCount = input.totalImageCount !== undefined
+      ? input.totalImageCount - quoteCount
+      : Math.max(input.msg.imageKeys.length, input.msg.msgType === 'image' ? 1 : 0)
+    const totalImageCount = ownCount + (excludedQuoteIds ? 0 : quoteCount)
 
     let imageBlocks: readonly ContentBlock[] = []
     let attachedRecentContextImageCounts: ReadonlyMap<string, number> | undefined
@@ -950,9 +958,10 @@ export class LlmTriageService {
       if (!input.loadImages) {
         return failOpen('当前上下文未提供图片加载能力，自动直通主运行时', target)
       }
-      const loaded = await input.loadImages(input.signal).catch(() => ({
+      const loaded = await input.loadImages(input.signal, Boolean(excludedQuoteIds)).catch(() => ({
         blocks: [] as readonly ContentBlock[],
         failedCount: totalImageCount,
+        attachedByMessageId: undefined,
       }))
       if (input.signal?.aborted) {
         return {
@@ -962,10 +971,18 @@ export class LlmTriageService {
           durationMs: Date.now() - startedAtMs,
         }
       }
-      if (loaded.blocks.length === 0 || loaded.failedCount > 0) {
-        return failOpen('图片加载失败，自动直通主运行时', target)
+      excludedQuoteIds ??= input.recalledQuoteIds?.()
+      if (input.quotedMessage && excludedQuoteIds) {
+        // The coordinator loads quote images first. Only retain the user's own blocks.
+        const attached = loaded.attachedByMessageId?.get(input.quotedMessage.messageId) ?? 0
+        imageBlocks = loaded.blocks.slice(attached)
+        if (imageBlocks.length !== ownCount) return failOpen('图片加载失败，自动直通主运行时', target)
+      } else {
+        if (loaded.blocks.length === 0 || loaded.failedCount > 0) {
+          return failOpen('图片加载失败，自动直通主运行时', target)
+        }
+        imageBlocks = loaded.blocks
       }
-      imageBlocks = loaded.blocks
     } else if (
       (input.recentContextImageCount ?? 0) > 0 &&
       modelCaps.supportsImage &&
@@ -987,6 +1004,7 @@ export class LlmTriageService {
           durationMs: Date.now() - startedAtMs,
         }
       }
+      excludedQuoteIds ??= input.recalledQuoteIds?.()
       if (loaded.blocks.length > 0) {
         imageBlocks = loaded.blocks
         attachedRecentContextImageCounts = loaded.attachedByMessageId
@@ -1006,6 +1024,7 @@ export class LlmTriageService {
       peerMentions,
       tierRoutingActive,
       attachedRecentContextImageCounts,
+      excludedQuoteIds,
     )
     const userContent: readonly ContentBlock[] = [
       { type: 'text', text: userText },
@@ -1148,6 +1167,7 @@ export class LlmTriageService {
       .filter(Boolean),
     tierRoutingActive = false,
     attachedRecentContextImageCounts?: ReadonlyMap<string, number>,
+    excludeIds?: readonly string[],
   ): {
     readonly system: string
     readonly userText: string
@@ -1163,7 +1183,7 @@ export class LlmTriageService {
       })
     const lastWorkerReply =
       input.hasActiveWorker && input.routerConfig.includeLastReply
-        ? this.context.getLastWorkerReply(input.decision.routeKey, { ttlMs })
+        ? this.context.getLastWorkerReply(input.decision.routeKey, { ttlMs, excludeIds })
         : undefined
 
     const roleName =
@@ -1210,7 +1230,7 @@ export class LlmTriageService {
       senderType: input.msg.senderType,
       msgType: input.msg.msgType,
       userText: input.decision.userText,
-      ...(input.quotedMessage ? { quotedMessage: input.quotedMessage } : {}),
+      ...(input.quotedMessage && !excludeIds ? { quotedMessage: input.quotedMessage } : {}),
       ...(attachedImageCount > 0 ? { attachedImageCount } : {}),
       ...(attachedRecentContextImageCounts && attachedRecentContextImageCounts.size > 0
         ? { attachedRecentContextImageCounts }
@@ -1221,7 +1241,9 @@ export class LlmTriageService {
         ? { activeChatListeners: input.activeChatListeners }
         : {}),
       ...(lastWorkerReply ? { lastWorkerReply } : {}),
-      recentMessages,
+      recentMessages: excludeIds
+        ? recentMessages.filter(entry => !excludeIds.some(id => matchesReply(entry, id)))
+        : recentMessages,
       recentMessageCount: input.routerConfig.recentMessageCount,
       includeLastReply: input.routerConfig.includeLastReply,
     })

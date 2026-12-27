@@ -15,18 +15,32 @@ export interface Answer extends LiveSnapshot {
   state: object
   message: string
   preceding?: string[]
+  /** Additional messages actually used as reply targets, excluding the source itself. */
+  anchors?: string[]
   expires: number
+}
+
+export function answerMessages(answer: Answer) {
+  return [answer.source, ...(answer.anchors ?? []), ...(answer.preceding ?? []), answer.message].filter(Boolean)
 }
 
 export class AnswerRepository {
   constructor(private readonly db: BridgeDatabase) {}
 
+  hasRecalled(chat: string, group: boolean, bot: string, ids: readonly string[]) {
+    // Group recalls are shared across partners. A private conversation belongs to one application.
+    return recalledMessageIds(this.db, ids, { chatId: chat, botId: group ? undefined : bot }).size > 0
+  }
+
+  private revoked(answer: Answer) {
+    return this.hasRecalled(answer.chat, answer.group, answer.bot, answerMessages(answer))
+  }
+
   insert(answer: Answer) {
     const { id, bot, source, message, session, seq, expires } = answer
     return this.db.transaction(() => {
       // The transport records recalls durably, including those received before an ACK.
-      const associated = [source, ...(answer.preceding ?? []), message]
-      if (recalledMessageIds(this.db, associated).size) return false
+      if (this.revoked(answer)) return false
       this.db.prepare('DELETE FROM live_answers WHERE expires <= ?').run(Date.now())
       this.db.prepare(`DELETE FROM live_answers WHERE id IN (
         SELECT id FROM live_answers ORDER BY expires DESC LIMIT -1 OFFSET 999)`).run()
@@ -40,8 +54,11 @@ export class AnswerRepository {
   read(id: string): Answer | undefined {
     const row = this.db.prepare('SELECT payload FROM live_answers WHERE id=? AND expires>?')
       .get(id, Date.now())
-    if (row) return JSON.parse(String(row.payload))
-    return undefined
+    if (!row) return
+    const answer: Answer = JSON.parse(String(row.payload))
+    if (!this.revoked(answer)) return answer
+    // The recall can precede the workbench callback, or the process can restart before it runs.
+    this.db.prepare('DELETE FROM live_answers WHERE id = ?').run(id)
   }
 
   highestSeq(session: string) {
@@ -55,9 +72,16 @@ export class AnswerRepository {
     return row && this.read(String(row.id))
   }
 
-  revoke(bot: string, message: string) {
-    return this.db.prepare(`DELETE FROM live_answers WHERE bot=? AND (source=? OR message=? OR
-      EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value=?)) RETURNING id`)
-      .all(bot, message, message, message)
+  revoke(bot: string, message: string, chatId?: string) {
+    const marker = this.db.prepare(`SELECT chat_id FROM outbound_card_contents
+      WHERE message_id = ? AND text = ''`).get(message)
+    const chat = chatId || marker?.chat_id || null
+    return this.db.prepare(`DELETE FROM live_answers
+      WHERE (? IS NULL OR json_extract(payload, '$.chat') = ?)
+        AND (bot = ? OR (json_extract(payload, '$.group') = 1 AND json_extract(payload, '$.chat') = ?))
+        AND (source = ? OR message = ?
+          OR EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value = ?)
+          OR EXISTS (SELECT 1 FROM json_each(payload, '$.anchors') WHERE value = ?))
+      RETURNING id`).all(chat, chat, bot, marker?.chat_id ?? null, message, message, message, message)
   }
 }

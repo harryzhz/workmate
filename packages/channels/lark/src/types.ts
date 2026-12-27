@@ -1148,6 +1148,8 @@ export interface LarkDownloadedResource {
 }
 
 export interface LarkMessageDetail extends LarkHistoryMessage {
+  /** Source IDs for rechecking a merged quote after it has been prefetched. */
+  readonly forwardedMessageIds?: readonly string[]
   readonly rawContent?: string
   readonly downloaded?: readonly LarkDownloadedResource[]
 }
