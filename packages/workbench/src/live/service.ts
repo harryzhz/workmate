@@ -7,11 +7,13 @@ import { liveEnabled } from './policy.js'
 import { answerMessages, AnswerRepository, type Answer, type PageAnswer } from './repository.js'
 import { LiveFollow, type FollowPolicy } from './follow.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
+import { PagePreviews } from './previews.js'
 import { PagePublications } from './publication.js'
 import { validatePage } from './page-sandbox.js'
 
 interface Host {
-  store: Pick<LarkBridgeStore, 'db' | 'getBot' | 'getEffectiveGroup' | 'getBindingBySessionId' | 'getManagedSession'>
+  store: Pick<LarkBridgeStore, 'db' | 'getBot' | 'getEffectiveGroup' | 'getBindingBySessionId' | 'getManagedSession'> &
+    Partial<Pick<LarkBridgeStore, 'watchPreviewAccess'>>
   follow?: FollowPolicy
   origin(): string
   signal: AbortSignal
@@ -23,11 +25,15 @@ const expired = { error: '交互页已失效，请重新发起 /page。', unavai
 export class LiveService {
   readonly recalls = new MessageRecalls()
   private readonly repo: AnswerRepository
+  readonly previews: PagePreviews
   readonly publications: PagePublications
   readonly follow: LiveFollow
 
   constructor(private readonly host: Host) {
     this.repo = new AnswerRepository(host.store.db)
+    this.previews = new PagePreviews(host.store, () => host.origin(), host.signal,
+      (msg, ids) => this.hasRecalled(msg, ids))
+    host.store.watchPreviewAccess?.(host.signal, this.previews)
     this.publications = new PagePublications(host.signal)
     this.follow = new LiveFollow({
       policy: host.follow, repo: this.repo, origin: () => host.origin(),
@@ -47,6 +53,7 @@ export class LiveService {
     const firstSeen = this.recalls.mark(bot, message, Date.now(), chatId)
     const { removed, chat } = this.repo.revoke(bot, message.trim(), chatId)
     this.publications.revoke(bot, message.trim(), chat)
+    this.previews.recheck()
     for (const { id } of removed) this.follow.remove(String(id))
     return firstSeen
   }

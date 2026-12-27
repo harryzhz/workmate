@@ -27,4 +27,9 @@ export const INTERACTIVE_AND_RESPONSIVE_CSS = `@media (hover: hover) {
   .fb-schedule-dialog-body { padding: 0 16px 12px; }
   .fb-schedule-dialog-foot { margin: 0 16px; }
   .fb-env-row { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 440px) {
+  .fb-page-overrides .fb-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .fb-page-overrides .fb-row-text { padding-right: 0; }
+  .fb-page-overrides .fb-row-control { max-width: 100%; }
 }`

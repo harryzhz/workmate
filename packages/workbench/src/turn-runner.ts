@@ -119,6 +119,8 @@ export function runTurnAndCollectReply(
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
       onCotEvent: options.onCotEvent,
       onAssistantTextDelta: options.onAssistantTextDelta,
+      onPreviewInput: options.onPreviewInput,
+      onPreviewInvalidated: options.onPreviewInvalidated,
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
       ...(options.onEventSeq ? { onEventSeq: options.onEventSeq } : {}),
@@ -134,11 +136,13 @@ export function runTurnAndCollectReply(
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
       onComplete: ({ replyText, live }) => {
+        if (!live?.program) options.onPreviewInvalidated?.()
         if (live) options.onLive?.(live)
         stopAdmission?.()
         resolve(replyText)
       },
       onError: (error) => {
+        options.onPreviewInvalidated?.()
         stopAdmission?.()
         reject(error)
       },
@@ -270,6 +274,8 @@ export function reattachTurnAndCollectReply(
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
       onCotEvent: options.onCotEvent,
       onAssistantTextDelta: options.onAssistantTextDelta,
+      onPreviewInput: options.onPreviewInput,
+      onPreviewInvalidated: options.onPreviewInvalidated,
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
       ...(options.onEventSeq ? { onEventSeq: options.onEventSeq } : {}),
@@ -286,6 +292,7 @@ export function reattachTurnAndCollectReply(
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
       onComplete: (payload) => {
+        if (!payload.live?.program) options.onPreviewInvalidated?.()
         if (payload.live) options.onLive?.(payload.live)
         resolve({
           outcome: 'completed',
@@ -295,7 +302,10 @@ export function reattachTurnAndCollectReply(
           ...(payload.silenceReason ? { silenceReason: payload.silenceReason } : {}),
         })
       },
-      onError: reject,
+      onError: error => {
+        options.onPreviewInvalidated?.()
+        reject(error)
+      },
     })
 
     const settleNotFound = () => {

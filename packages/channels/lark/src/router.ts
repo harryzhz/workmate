@@ -201,7 +201,7 @@ function isBotAdmin(bot: LarkBotConfig, senderOpenId?: string): boolean {
   return Boolean(clean && bot.adminUsers.includes(clean))
 }
 
-function isUserAllowedForP2p(
+export function isUserAllowedForP2p(
   bot: LarkBotConfig,
   senderOpenId?: string,
   senderType?: 'user' | 'bot',

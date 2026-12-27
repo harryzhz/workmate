@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isTopLevelDocumentNavigation, matchesAnyAllowedAuthority, sendHtml, sendPlainText } from '../http-navigation-guard.js'
+import { servePreview } from './live-stream.js'
 import type { LiveService } from '../live/service.js'
 
 export const LIVE_PAGE = '/workmate-live'
@@ -24,7 +25,7 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
         'cross-origin-resource-policy': 'same-origin', 'x-content-type-options': 'nosniff' })
       return res.end(req.method === 'HEAD' ? undefined : script)
     }
-    if (!isTopLevelDocumentNavigation(req)) return deny()
+    if (req.url !== LIVE_PAGE || !isTopLevelDocumentNavigation(req)) return deny()
     // srcdoc inherits script-src. Authorize the generated bootstrap without
     // enabling inline scripts on the shell or allowing external frames.
     const nonce = randomBytes(18).toString('base64')
@@ -44,7 +45,13 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
     return sendPlainText(res, 400, 'Invalid request')
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) return deny()
-  const result = await service.sidebar(body as Record<string, unknown>)
+  const request = body as Record<string, unknown>
+  if (request.op === 'stream') {
+    if (req.url !== LIVE_PAGE || Object.keys(request).length !== 2 ||
+        typeof request.id !== 'string' || !/^[\w-]{32}$/.test(request.id)) return deny()
+    return servePreview(res, service.previews, request.id)
+  }
+  const result = await service.sidebar(request)
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store',
     'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' })
   res.end(JSON.stringify(result))

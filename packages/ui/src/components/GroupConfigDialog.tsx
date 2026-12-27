@@ -534,13 +534,22 @@ export function GroupConfigDialog({
 
       {section === 'experimental' && <>
         <GroupTitle>交互式回答</GroupTitle>
-        <SettingRow title="WorkMate 交互页" desc="仅对这位数字伙伴在本群生效。关闭后，已有回答保留文字。">
-          <SelectMenu
-            value={draft.liveEnabled ?? 'inherit'}
-            options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.live ? 'on' : 'off')}
-            onChange={(liveEnabled) => patch({ liveEnabled })}
-          />
-        </SettingRow>
+        <div className="fb-page-overrides">
+          <SettingRow title="WorkMate 交互页" desc="仅对这位数字伙伴在本群生效。关闭后，已有回答保留文字。">
+            <SelectMenu
+              value={draft.liveEnabled ?? 'inherit'}
+              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.live ? 'on' : 'off')}
+              onChange={(liveEnabled) => patch({ liveEnabled })}
+            />
+          </SettingRow>
+          <SettingRow title="生成时实时预览" desc="开启后，本群的交互页卡片会向本题接收者分享生成中的内容。">
+            <SelectMenu
+              value={draft.livePreviewEnabled ?? 'inherit'}
+              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.livePreview ? 'on' : 'off')}
+              onChange={(livePreviewEnabled) => patch({ livePreviewEnabled })}
+            />
+          </SettingRow>
+        </div>
         <GroupCollabSection
           bot={bot}
           value={draft.collab}

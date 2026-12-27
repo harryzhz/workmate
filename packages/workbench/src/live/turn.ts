@@ -3,6 +3,8 @@ import type { AgentDecision } from '../session-coordinator.js'
 import type { LarkPendingTurn } from '../types.js'
 
 export type PageTurn = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'> & {
+  /** Persist only a claim or verified platform receipt, never the draft or its capability. */
+  readonly early?: 'claimed' | import('./delivery.js').PreviewCardReceipt
   readonly mode: 'explicit' | 'auto' | 'empty' | 'batch-text'
 }
 

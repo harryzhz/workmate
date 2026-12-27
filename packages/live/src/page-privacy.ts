@@ -51,6 +51,7 @@ function publicLink(url: string): string {
 export function stripCapabilityLinks(text: string): string {
   return text.replace(LINK, publicLink)
     .replace(/(\b(?:launchToken|ticket|access_token)\s*["']?\s*[:=]\s*["']?)[^\s"'&`\\,}]+/gi, '$1[已隐藏]')
+    .replace(/preview(?:\.|%(?:25){0,2}2e)[\w-]{32}(?![\w-])/gi, '[已隐藏]')
     .replace(/\bv2\.\d{9,12}\.[\w-]{43}(?![\w-])/g, '[已隐藏]')
 }
 

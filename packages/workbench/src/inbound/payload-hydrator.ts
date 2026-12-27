@@ -684,6 +684,7 @@ export class InboundPayloadHydrator {
       visibleQuoteImages.push(...blocks)
       if (quote.messageId === primaryQuote?.messageId) attachedImageCount += blocks.length
     }
+    let privateMemory = false
     const reminders: string[] = []
     const { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders } =
       collectBatchReminders(items, effectiveDecision)
@@ -744,7 +745,10 @@ export class InboundPayloadHydrator {
           ...(inMultiTeamContext ? { inMultiTeamContext: true } : {}),
         },
       )
-      if (memoryReminder) reminders.push(memoryReminder)
+      if (memoryReminder) {
+        privateMemory = !/^<memory [^>]* active="0"/.test(memoryReminder)
+        reminders.push(memoryReminder)
+      }
     }
 
     const handoffTurns = items.flatMap((i) => i.handoffTurns ?? [])
@@ -798,6 +802,11 @@ export class InboundPayloadHydrator {
       reminders.push(...staticListenerReminders)
     }
     reminders.push(...dynamicTurnReminders)
+
+    // Source eligibility comes from hydration, never from model-supplied prose.
+    if (primary.activeTurn) primary.activeTurn.previewInput = items.length === 1 && isNewSession &&
+      !privateMemory && !source && !handoffTurns.length && !leadingSlashCommand && !dynamicTurnReminders.size &&
+      !staticListenerReminders.size && !admittedContextBlocks.length && !admittedMessageBlocks.length
 
     const combinedUserText =
       items.length === 1

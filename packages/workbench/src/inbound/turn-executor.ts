@@ -1668,7 +1668,7 @@ export class InboundTurnExecutor {
       snapshot.acquired.sessionId,
       envelope.executingTurnCtx,
     )
-    const cotController = isEligibleForNativeCot(snapshot.effectiveDecision)
+    const cotController = !snapshot.latestItem.activeTurn.pageDelivery?.early && isEligibleForNativeCot(snapshot.effectiveDecision)
       ? this.delivery.createTurnCotController({
           bot: turn.bot,
           transport: turn.transport,

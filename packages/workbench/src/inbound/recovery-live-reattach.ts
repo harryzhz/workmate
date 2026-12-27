@@ -1,4 +1,4 @@
-import { deliverLive } from '../live/delivery.js'
+import { finishPage } from '../live/preview-turn.js'
 import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -359,7 +359,7 @@ async function adoptOrCloseBatchCot(
   const { boundDecision, batchItems, latestItem, envelope, isBatchCancelled } = prepared
   // Adopt the existing open CoT bubble across a lossless hot-reload swap so Feishu
   // keeps streaming inside the same bubble instead of marking it `Task failed`.
-  const cotEligible = isEligibleForNativeCot(boundDecision)
+  const cotEligible = !latestItem.activeTurn.pageDelivery?.early && isEligibleForNativeCot(boundDecision)
   const adoptedCot = cotEligible ? selectAdoptedBatchCot(registry, batchItems, latestItem) : undefined
 
   const orphanCotMembers = batchItems
@@ -992,14 +992,14 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
   const modelLabel = plan.cardBot.replyFooterEnabled && plan.cardBot.replyFooterModel && original
     ? await formatReplyModelLabel(host, original) : undefined
   try {
-    const result = await deliverLive({
+    const result = await finishPage({
       msg, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
       useCard: plan.useCard, footer: { bot: plan.cardBot, topicTitle, modelLabel }, text,
       empty: original?.mode === 'empty', recoveredText: true, cancelled,
       signal: AbortSignal.any([targets.signal, host.shutdownSignal]),
       record: id => hydrator.recordSentLarkMessage(turn.sessionId, undefined, id),
       warn: message => host.ctx.logger.warn(message),
-    })
+    }, { pageDelivery: original })
     return { text: result.text, sentMissedIntermediates: 0, finalSent: true, sentReply: result.sent, sendError: undefined }
   } catch (sendError) {
     return { text, sentMissedIntermediates: 0, finalSent: false, sentReply: undefined, sendError }

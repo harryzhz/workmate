@@ -1,11 +1,13 @@
 import { stripCapabilityLinks } from './capability-links.js'
 import { replyRequest } from './lark-contact-request.js'
+import type { PreviewCardReceipt } from './page-card.js'
 import type { OutboundMessageContentStore } from './outbound-card-content.js'
 
 export interface CardPatchOptions {
   readonly throwOnError?: boolean
   readonly signal?: AbortSignal
   readonly httpDeadlineMs?: number
+  readonly pageReceipt?: PreviewCardReceipt
 }
 
 // Multiple transports can share the same cache. A newer PATCH or a recall
@@ -18,12 +20,22 @@ export function recallCard(store: OutboundMessageContentStore, id: string, bot: 
   store.recall(id, bot, chat)
 }
 
-function checkReceipt(result: unknown): void {
+function checkReceipt(result: unknown, id: string, page?: PreviewCardReceipt): void {
   if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'code') ||
       !('code' in result) || !Number.isSafeInteger(result.code)) {
     throw new Error('patchMessageCard: 未收到有效业务回执')
   }
-  if (result.code === 0) return
+  if (result.code === 0) {
+    const data = 'data' in result ? result.data : undefined
+    if (!page || data === undefined) return
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('卡片更新回执格式无效')
+    const expected = { message_id: id, chat_id: page.chatId, root_id: page.rootId,
+      thread_id: page.threadId, parent_id: page.parentId, msg_type: 'interactive', deleted: false }
+    for (const [key, value] of Object.entries(expected)) {
+      if (key in data && Reflect.get(data, key) !== value) throw Error('卡片更新回执与原消息不一致')
+    }
+    return
+  }
   const msg = 'msg' in result && typeof result.msg === 'string' && result.msg.trim()
     ? stripCapabilityLinks(result.msg.trim()) : 'patchMessageCard failed'
   throw Object.assign(new Error(msg), { code: result.code, msg })
@@ -59,7 +71,7 @@ export async function confirmCardPatch(
     const result = await Promise.race([replyRequest.run({ signal, deadlineMs }, send), aborted])
     signal.throwIfAborted()
     if (Date.now() >= deadlineMs) throw Error('卡片更新请求已超时')
-    checkReceipt(result)
+    checkReceipt(result, id, options.pageReceipt)
     if (store.isRecalled(id)) throw Error('卡片更新回执已失效')
     commit()
   } finally {

@@ -67,6 +67,7 @@ export {
   buildReminderNoticeCard,
   buildReminderStatusCard,
   buildReplyCard,
+  buildPagePreviewCard,
   redactSecretsAndPii,
   redactSecretsAndPiiPreservingWhitespace,
   sanitizeApprovalReasonForCard,
@@ -144,6 +145,7 @@ export {
   describeLarkApiError,
   explainLarkErrorCode,
   formatSdkLogArgs,
+  isLarkApiRejection,
   isLarkCardFallbackError,
   isLarkMessageRecalledError,
   isLarkRateLimitError,
@@ -363,6 +365,7 @@ export {
   isNativeThreadRouteKey,
   isSubstituteChatAllowed,
   isSubstituteSenderAllowed,
+  isUserAllowedForP2p,
   matchesSubstituteRule,
   matchesSubstituteTextFilters,
   type ComposeTurnPromptOptions,
@@ -694,5 +697,6 @@ export {
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
+export { previewCardHash, type PreviewCardReceipt, type PageCardCheck } from './page-card.js'
 export { pageLinks, type PageEntry } from './page-entry.js'
 export { liveReplyParts, liveReplyText, pageFooter } from './live-post.js'

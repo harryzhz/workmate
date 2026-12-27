@@ -2,7 +2,8 @@ import {
   defaultTreeAdapter, Parser, serializeOuter, Token, Tokenizer,
   type DefaultTreeAdapterTypes as Tree, type DefaultTreeAdapterMap,
 } from 'parse5'
-import { MAX_PAGE_BYTES } from './index.js'
+import { MAX_PAGE_BYTES, MAX_PROGRAM_ANSWER } from './index.js'
+import { isPagePublic } from './page-privacy.js'
 import { pageScript, safeScriptPrefix } from './page-script.js'
 
 const html = new Set((
@@ -78,9 +79,9 @@ function readTree(raw: string, streaming: boolean) {
   return { tree: parser.document, incomplete, invalidCharacter, pending: tokens?.pendingTag }
 }
 
-function inspectPage(raw: string, privacy: (text: string) => boolean, streaming: boolean) {
-  if (typeof raw !== 'string' || raw.length > MAX_PAGE_BYTES ||
-      new TextEncoder().encode(raw).length > MAX_PAGE_BYTES || !privacy(raw)) return 'rejected' as const
+function inspectPage(raw: string, privacy: (text: string) => boolean, streaming: boolean, limit = MAX_PAGE_BYTES) {
+  if (typeof raw !== 'string' || raw.length > limit ||
+      new TextEncoder().encode(raw).length > limit || !privacy(raw)) return 'rejected' as const
   // A single UTF-16 code unit or incomplete numeric entity may decode to a
   // control character at EOF. Wait for the next unit before parsing that tail.
   const source = streaming ? raw.replace(/(?:[\ud800-\udbff]|&#(?:x[\da-f]*|\d*))$/i, '') : raw
@@ -172,12 +173,30 @@ export function compilePageSource(raw: string, complete: boolean, privacy: (text
   const result = inspectPage(raw, privacy, !complete)
   if (result === 'rejected' || (!result && complete)) return { kind: 'rejected' as const }
   if (!result) return
-  const preview = {
+  const preview = staticFrame(result)
+  if (!complete) return preview
+  return { kind: 'complete' as const, source: raw, ...executable(result), preview }
+}
+
+function staticFrame(result: Approved) {
+  return {
     kind: 'streaming' as const,
     markup: result.roots.filter(visual).map(node => serializeOuter(node, { treeAdapter: previewAdapter })).join(''),
     styles: result.styles.join('\n'),
     hasScriptPending: result.hasScriptPending,
   }
-  if (!complete) return preview
-  return { kind: 'complete' as const, source: raw, ...executable(result), preview }
+}
+
+// Entity escaping can expand an approved page beyond the source budget. Only
+// the serialized, script-free preview format may use the larger wire limit.
+export function readStaticFrame(frame: unknown) {
+  if (!frame || typeof frame !== 'object') return
+  const { kind, markup, styles, hasScriptPending } = frame as Record<string, unknown>
+  if (kind !== 'streaming' || typeof markup !== 'string' || typeof styles !== 'string' ||
+      typeof hasScriptPending !== 'boolean' || markup.length + styles.length > MAX_PROGRAM_ANSWER) return
+  const source = '<style>' + styles + '</style>' + markup
+  const result = inspectPage(source, isPagePublic, false, MAX_PROGRAM_ANSWER + '<style></style>'.length)
+  if (!result || result === 'rejected' || result.hasScriptPending ||
+      result.styles.length !== 1 || result.styles[0] !== styles) return
+  return staticFrame(result)
 }

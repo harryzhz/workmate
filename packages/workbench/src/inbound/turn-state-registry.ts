@@ -151,6 +151,8 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  preview?: import('../live/preview-turn.js').PreviewTurn
+  previewInput?: boolean
   mergedInput?: true
   pageDelivery?: import('../live/turn.js').PageTurn
   live?: import('../turn-stream-collector.js').LiveProposal
@@ -502,6 +504,8 @@ export class TurnStateRegistry {
     const { tainted, restoreOn } = taintExecutingTurnContextForSteer(prev, msg, (query) =>
       this.host.identity?.resolveCanonicalMemberId(query).unionId,
     )
+    // The driver can emit steered text before its acknowledgement or user/message.
+    for (const turn of this.resolveExecutingActiveTurns(sid)) void turn.preview?.stop()
     this.executingTurnBySession.set(sid, tainted)
     return () => {
       const current = this.executingTurnBySession.get(sid)
@@ -618,6 +622,7 @@ export class TurnStateRegistry {
     }
     const trimmedReason = reason?.trim()
     for (const turn of matching) {
+      void turn.preview?.stop()
       transitionTurnLifecycle(turn, 'silenced', {
         ...(trimmedReason ? { silenceReason: trimmedReason } : {}),
       })

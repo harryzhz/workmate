@@ -1,0 +1,158 @@
+import { expect, it, vi } from 'vitest'
+import {
+  buildPagePreviewCard, InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport,
+  liveReplyParts, pageLinks, previewCardHash, stripCapabilityLinks,
+} from '../src/index.js'
+import { publicMessageBody } from '../src/capability-links.js'
+
+const entry = { origin: 'https://example.org', id: 'a'.repeat(32) }
+const bot = LarkBotConfigSchema.parse({
+  id: 'bot', name: '示例', larkAppId: 'app', larkAppSecret: 'sec_test', defaultWorkingDir: '~',
+})
+const preview = buildPagePreviewCard(entry)
+const receipt = {
+  messageId: 'early', parentId: 'source', chatId: 'room', rootId: 'root', threadId: 'omt_demo',
+  larkAppId: bot.larkAppId, previewHash: previewCardHash(entry),
+}
+const platform = (card: unknown) => ({
+  message_id: 'early', parent_id: 'source', root_id: 'root', thread_id: 'omt_demo', chat_id: 'room',
+  msg_type: 'interactive', sender: { id: bot.larkAppId, id_type: 'app_id', sender_type: 'app' },
+  body: { content: JSON.stringify(card) },
+})
+
+function fixture() {
+  const store = new InMemoryOutboundMessageContentStore()
+  const transport = new LarkBotTransport(bot, { onMessage: () => {} }, { outboundMessageStore: store })
+  const get = vi.fn().mockResolvedValue({ code: 0, data: { items: [platform(preview)] } })
+  const remove = vi.fn().mockResolvedValue({ code: 0 })
+  const patch = vi.fn().mockResolvedValue({ code: 0 })
+  const list = vi.fn()
+  Object.assign(transport, { client: { im: { message: { get, delete: remove, patch, list } } } })
+  const budget = { signal: new AbortController().signal, deadlineMs: Date.now() + 3000 }
+  const verify = () => transport.pageCardReceipt({ action: 'verify', receipt, ...budget })
+  return { store, transport, get, remove, patch, list, budget, verify }
+}
+
+it('restricts the preview card to a single non-forwardable button and never exposes its grant through public history', () => {
+  expect(preview.config.enable_forward).toBe(false)
+  expect(preview.body.elements).toHaveLength(1)
+  const button = preview.body.elements[0]!
+  expect(button.text.content).toBe('打开交互页')
+  const urls = button.behaviors[0]!
+  const target = 'https://example.org/workmate-live#preview.' + entry.id
+  expect(urls.default_url).toBe(target)
+  expect(urls.ios_url).toBe(target)
+  expect(urls.android_url).toBe(target)
+  expect(new URL(urls.pc_url).searchParams.get('url')).toBe(target)
+  expect(pageLinks(entry).page).not.toBe(target)
+  const raw = publicMessageBody(JSON.stringify(preview))
+  expect(() => JSON.parse(raw)).not.toThrow()
+  expect(raw).not.toContain(entry.id)
+  for (const secret of [target, urls.pc_url, encodeURIComponent(urls.pc_url), '#preview.' + entry.id, 'preview%2E' + entry.id]) {
+    expect(stripCapabilityLinks(secret)).not.toContain(entry.id)
+  }
+})
+
+it('checks the platform multi-url representation, including every client destination', async () => {
+  const { get, verify } = fixture()
+  const source = preview.body.elements[0]!.behaviors[0]!
+  const multi = { url: source.default_url, pc_url: source.pc_url, ios_url: source.ios_url, android_url: source.android_url }
+  async function check(links: Record<string, unknown>) {
+    const card = { schema: '2.0', config: { streaming_mode: false },
+      body: { elements: [{ tag: 'button', text: preview.body.elements[0]!.text, multi_url: links }] } }
+    get.mockResolvedValueOnce({ code: 0, data: { items: [platform(card)] } })
+    return verify()
+  }
+  expect(await check(multi)).toMatchObject({ messageId: 'early', chatId: 'room' })
+  expect(get).toHaveBeenCalledWith({ params: { card_msg_content_type: 'user_card_content' }, path: { message_id: 'early' } })
+  for (const key of Object.keys(multi)) {
+    expect(await check({ ...multi, [key]: 'https://example.org/other' })).toBeUndefined()
+  }
+  expect(await check({ ...multi, pc_url: multi.pc_url + '&url=other' })).toBeUndefined()
+})
+
+it.each(['id', 'app', 'chat', 'thread', 'parent', 'root', 'forwardable', 'deleted', 'wrong version', 'placeholder', 'code'])(
+  'never deletes a preview on uncertain or conflicting platform evidence (%s)', async reason => {
+    const { transport, get, remove, store, budget } = fixture()
+    store.record({ messageId: 'early', botId: 'bot', chatId: 'room', text: '公开正文', updatedAtMs: Date.now() })
+    const row = { ...platform(preview), update_time: String(Date.now()), deleted: false }
+    if (reason === 'id') row.message_id = 'other'
+    if (reason === 'app') row.sender.id = 'other'
+    if (reason === 'chat') row.chat_id = 'other'
+    if (reason === 'thread') row.thread_id = 'omt_other'
+    if (reason === 'parent') row.parent_id = 'other'
+    if (reason === 'root') row.root_id = 'other'
+    if (reason === 'deleted') row.deleted = true
+    if (reason === 'wrong version') row.body = platform(buildPagePreviewCard({ ...entry, id: 'b'.repeat(32) })).body
+    if (reason === 'forwardable') row.body = platform({ ...preview, config: { enable_forward: true } }).body
+    if (reason === 'placeholder') row.body.content = '请升级至最新版本客户端，以查看内容'
+    get.mockResolvedValueOnce({ code: reason === 'code' ? 400 : 0, data: { items: [row] } })
+    const check = transport.pageCardReceipt({ action: 'retire', receipt, ...budget })
+    if (reason === 'deleted') await expect(check).rejects.toMatchObject({ code: 230006 })
+    else if (reason === 'code') await expect(check).rejects.toMatchObject({ code: 400 })
+    else expect(await check).toBeUndefined()
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+it('requires the exact message id on a PATCH response and scopes its cache to the original chat', async () => {
+  const { patch, transport, store, budget } = fixture()
+  const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '公开正文' }] } }
+  const options = { pageReceipt: receipt, signal: budget.signal, httpDeadlineMs: budget.deadlineMs, throwOnError: true }
+  patch.mockResolvedValueOnce({ code: 0, data: { message_id: 'other' } })
+  await expect(transport.patchMessageCard('early', card, options)).rejects.toThrow()
+  expect(store.getMany(['early']).size).toBe(0)
+  await transport.patchMessageCard('early', card, options)
+  expect(store.getMany(['early'], 'room').get('early')).toBe('公开正文')
+  expect(store.getMany(['early'], 'other').size).toBe(0)
+})
+
+it('does not certify matching text, a duplicate version or a cache entry when recovering a send', async () => {
+  const { store, transport, list, budget } = fixture()
+  const body = { bot: { ...bot, replyFooterEnabled: false } }
+  const card = () => liveReplyParts('同一段文字', body, true, entry, 'preview')[0]!.card!
+  const expected = card()
+  store.record({ messageId: 'early', text: '同一段文字', updatedAtMs: Date.now() })
+  const resolve = (items: unknown[]) => {
+    list.mockResolvedValueOnce({ code: 0, data: { items } })
+    return transport.pageCardReceipt({ action: 'send', receipt, card: expected, ...budget })
+  }
+  expect(await resolve([])).toBeUndefined()
+  expect(await resolve([platform(card())])).toBeUndefined()
+  expect(await resolve([platform(expected), { ...platform(expected), message_id: 'other' }])).toBeUndefined()
+  expect(await resolve([platform(card()), platform(expected)])).toMatchObject({ messageId: 'early' })
+})
+
+it.each(['short', 'long'])('confirms the exact PATCH version after user_card_content normalization (%s)', async size => {
+  const { transport, get, budget } = fixture()
+  const text = size === 'short' ? '完整正文' : '正文'.repeat(3800)
+  const footer = { bot: { ...bot, replyFooterEnabled: true, replyFooterSignature: true, signature: '署名' } }
+  const parts = liveReplyParts(text, footer, true, entry, 'preview')
+  const expected = parts[0]!.card!
+  const { elements } = JSON.parse(JSON.stringify(expected)).body
+  const first = elements[0]
+  expect(first.element_id).toBeTruthy()
+  expect(elements.length).toBe(size === 'short' ? 4 : 1)
+  for (const [index, item] of elements.entries()) {
+    // The platform assigns missing IDs and serializes pageButton as multi_url.
+    item.element_id ??= 'assigned_' + index
+    if (item.tag !== 'button') continue
+    const { default_url, pc_url, ios_url, android_url } = item.behaviors[0]
+    item.multi_url = { url: default_url, pc_url, ios_url, android_url }
+    delete item.behaviors
+  }
+  async function verify(firstElement: unknown, rest = elements.slice(1)) {
+    const card = { schema: '2.0', config: { streaming_mode: false }, body: { elements: [firstElement, ...rest] } }
+    get.mockResolvedValueOnce({ code: 0, data: { items: [platform(card)] } })
+    return transport.pageCardReceipt({ ...budget, action: 'patch', receipt, card: expected })
+  }
+  expect(await verify(first)).toMatchObject({ messageId: 'early' })
+  expect(await verify({ ...first, element_id: undefined })).toBeUndefined()
+  expect(await verify({ ...first, element_id: 'assigned_0' })).toBeUndefined()
+  expect(await verify({ ...first, content: first.content + ' 其他回答' })).toBeUndefined()
+  if (size === 'short') {
+    const [, button, rule, footerRow] = elements
+    expect(await verify(first, [button, rule, { ...footerRow, content: '其他署名' }])).toBeUndefined()
+    button.multi_url.pc_url += '&mode=other'
+    expect(await verify(first)).toBeUndefined()
+  }
+})

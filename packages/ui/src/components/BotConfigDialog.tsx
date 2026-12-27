@@ -283,6 +283,7 @@ export function newBotConfig(
     },
     experimental: {
       live: false,
+      livePreview: false,
       dreaming: {
         ...DEFAULT_DREAMING_CONFIG,
         enabled: true,
@@ -333,6 +334,7 @@ function toBotConfig(record: BotRecord): BotConfig {
     },
     experimental: {
       live: cloned.experimental?.live === true,
+      livePreview: cloned.experimental?.livePreview === true,
       dreaming: {
         ...DEFAULT_DREAMING_CONFIG,
         ...(cloned.experimental?.dreaming ?? {}),
