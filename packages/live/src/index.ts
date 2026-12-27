@@ -117,7 +117,7 @@ function splitOpener(
   const marker = repeated[0] ?? raw[at]!
   let pos = at
   let size = repeated.length
-  let isolated = false
+  let isolatedWidth = 0
   let crossedNative = false
   let separators = breaks
   const advance = () => {
@@ -129,19 +129,22 @@ function splitOpener(
   }
   while (raw[pos] === marker) {
     // A preceding marker may still be attached to the last line of a longer field.
-    if (legacy?.has(pos + 1) && (pos === 0 || breaks.has(pos - 1))) isolated = true
+    if (legacy && (pos === 0 || breaks.has(pos - 1))) {
+      if (legacy.has(pos + 1)) isolatedWidth = 1
+      else if (raw[pos + 1] === marker && legacy.has(pos + 2)) isolatedWidth = 2
+    }
     size++
     advance()
     // A complete outer example may contain another fence on the next line.
     if (size >= 3 && breaks.has(pos - 1) && raw.startsWith(marker.repeat(3), pos)) break
   }
-  // Old caches collapsed repeated one-character fields. Only infer a
+  // Old caches collapsed repeated one- or two-character fields. Only infer a
   // missing run at an isolated field boundary followed by a full language.
   const collapsed = size < 3
   if (collapsed) {
     // Retry the next short field independently if it starts an embedded cache.
-    if (!isolated || crossedNative) return { size, end: crossedNative ? at + 1 : pos }
-    size = 3
+    if (!isolatedWidth || crossedNative) return { size, end: crossedNative ? at + 1 : pos }
+    size = isolatedWidth === 2 ? 4 : 3
   }
   // An inferred opener must get its entire language from the same cached field.
   const inferred = collapsed || !!repeated

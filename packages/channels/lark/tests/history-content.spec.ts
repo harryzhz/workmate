@@ -188,9 +188,10 @@ describe('a split private fence immediately after a public code block', () => {
     }
   })
 
-  it.each([fence, '~~~'])('hides an ambiguous suffix only for unversioned cache hits (%s)', async marker => {
+  it.each(['`', '~', '``', '~~'])('hides an ambiguous suffix only for unversioned cache hits (%s)', async mark => {
+    const marker = mark[0]!.repeat(3)
     const code = [prefix + '\n\n正文', marker + 'js', 'const n=1', marker]
-    const blocks = [...code, 'workmate-page 是本文介绍的标记。', '公开补充']
+    const blocks = [...code, ...(mark.length === 2 ? [mark] : []), 'workmate-page 是本文介绍的标记。', '公开补充']
     const input = card(blocks)
     const native = await read(item('interactive', input))
     expect(native.raw).toBe(input)
@@ -206,7 +207,7 @@ describe('a split private fence immediately after a public code block', () => {
     store.record({ ...ids, text: [text, page, secret, fence].join('\n'), sanitizedV: 2, updatedAtMs: 1 })
     expectPublic((await readHistory(transport)).texts, 'const n=1')
 
-    // The old extractor produced identical bytes if a second marker followed the example.
+    // The old extractor collapsed adjacent identical marker fields.
     store.record({ ...ids, text, updatedAtMs: 2 })
     for (const visible of (await readHistory(transport)).texts) {
       expect(visible.replace(/\n+/g, '\n')).toBe(code.join('\n').replace(/\n+/g, '\n'))
@@ -216,7 +217,10 @@ describe('a split private fence immediately after a public code block', () => {
   it('never infers a missing marker or language across native fields', async () => {
     const summary = prefix + '\n\n正文'
     const label = 'workmate-page 是本文介绍的标记。'
-    for (const parts of [['`', label], ['~', '~', label], ['`\n\nworkmate-pa', 'ge 是本文介绍的标记。']]) {
+    for (const parts of [
+      ['`', label], ['~', '~', label], ['``', label], ['`\n\nworkmate-pa', 'ge 是本文介绍的标记。'],
+      ['~~~js', '~~', '~~', label], ['`````md', '``', '``', label, '`````'],
+    ]) {
       const blocks = [summary, ...parts, '公开补充']
       const input = card(blocks)
       const { texts, raw } = await read(item('interactive', input))
@@ -241,9 +245,12 @@ describe('a split private fence immediately after a public code block', () => {
     expect(texts.every(body => body.includes('后记'))).toBe(true)
   })
 
-  it.each(['`', '~'])('redacts a deduplicated field after an attached %s in old and embedded cache text', async mark => {
-    const code = [prefix, mark.repeat(4) + 'md', page, '公开示例', fence, mark.repeat(4)].join('\n')
-    const text = [code + '\n' + mark, mark, 'workmate-pa', 'ge', secret, mark.repeat(3), '公开补充'].join('\n\n')
+  it.each(['`', '~', '``', '~~'])('redacts deduplicated %s in old and embedded cache text', async mark => {
+    const outer = mark[0]!.repeat(4)
+    const code = [prefix, outer + 'md', page, '公开示例', fence, outer].join('\n')
+    const head = mark.length === 1 ? [code + '\n' + mark, mark] : [code, mark]
+    const closing = mark.length === 1 ? mark.repeat(3) : mark.repeat(2)
+    const text = [...head, 'workmate-pa', 'ge', secret, closing, '公开补充'].join('\n\n')
     for (const fields of [[text], ['摘要', text, '后记']]) {
       const input = card(fields)
       const { texts, raw } = await read(item('interactive', input))

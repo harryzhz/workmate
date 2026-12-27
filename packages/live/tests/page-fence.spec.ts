@@ -121,6 +121,26 @@ describe('adjacent public code and private source', () => {
     }
   })
 
+  it.each(RESERVED_FENCES)('recovers only isolated repeated pairs before %s in old caches', name => {
+    for (const mark of ['`', '~']) {
+      const pair = mark.repeat(2)
+      const example = [body, mark.repeat(3) + 'js', 'const n = 1', mark.repeat(3)].join('\n')
+      const shorterClose = [example, pair, name, html, mark.repeat(3), '仍在围栏内']
+      expect(publicReplyBlocks(shorterClose, { deduplicatedMarkers: true })).toEqual([example])
+      for (const copies of [2, 3]) {
+        const tail = [name.slice(0, 6), name.slice(6), html, pair.repeat(copies), '公开尾句']
+        const fields = [example, ...Array<string>(copies).fill(pair), ...tail]
+        const cached = [example, pair, ...tail]
+        const visible = [example + '\n\n公开尾句']
+        expect(projectReplyBlocks(fields)).toEqual({ texts: visible, pageDetected: true })
+        expect(projectReplyBlocks(cached)).toEqual({ texts: cached, pageDetected: false })
+        expect(publicReplyBlocks(cached, { deduplicatedMarkers: true })).toEqual(visible)
+        const attached = [example + '\n' + pair, ...tail]
+        expect(publicReplyBlocks(attached, { deduplicatedMarkers: true })).toEqual(attached)
+      }
+    }
+  })
+
   it('keeps a long series of short literal markers intact before a separate private block', () => {
     const prefix = ['````md', ...Array<string>(16_000).fill('`'), '````']
     const blocks = [...prefix, '`', '`', '`workmate-page', html, '```']

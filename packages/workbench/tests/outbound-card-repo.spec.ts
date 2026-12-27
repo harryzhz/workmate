@@ -6,6 +6,7 @@ import {
   FEISHU_CARD_FALLBACK_TEXT,
   LarkBotConfigSchema,
   LarkBotTransport,
+  OUTBOUND_CARD_TEXT_MAX_CHARS,
 } from '@workmate/channel-lark'
 import {
   OUTBOUND_CARD_MAX_ROWS,
@@ -164,6 +165,53 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
     }
   })
 
+  it('requires a matching stored body even after reopening an early v43 database or a legacy PATCH', () => {
+    const path = join(makeTempDir(), 'workmate.db')
+    const entry = { messageId: 'card', botId: 'bot', chatId: 'room', updatedAtMs: Date.now(), sanitizedV: 1 }
+    const sql = 'ALTER TABLE outbound_card_contents ADD COLUMN sanitized_v INTEGER NOT NULL DEFAULT 0'
+    const migrations = ALL_MIGRATIONS.map(m => m.version === 43 ? { ...m, sql } : m)
+    const early = new BridgeDatabase(path, { migrations })
+    try {
+      early.prepare(`INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms, sanitized_v)
+        VALUES ('card', 'bot', 'room', '旧版正文', ?, 1)`).run(entry.updatedAtMs)
+    } finally {
+      early.close()
+    }
+
+    const upgraded = new BridgeDatabase(path)
+    const verified = vi.fn()
+    try {
+      const repo = new OutboundCardRepo(upgraded)
+      expect(repo.getMany(['card'], 'room', verified).get('card')).toBe('旧版正文')
+      expect(verified).not.toHaveBeenCalled()
+      repo.record({ ...entry, text: '长'.repeat(OUTBOUND_CARD_TEXT_MAX_CHARS + 1) })
+      expect(repo.getMany(['card'], 'other', verified).size).toBe(0)
+      expect(verified).not.toHaveBeenCalled()
+      expect(repo.getMany(['card'], 'room', verified).get('card')).toMatch(/…$/)
+      expect(verified).toHaveBeenCalledExactlyOnceWith('card')
+      // A v42 writer only updates the body and leaves newer metadata untouched.
+      upgraded.prepare("UPDATE outbound_card_contents SET text = '旧程序覆盖' WHERE message_id = 'card'").run()
+    } finally {
+      upgraded.close()
+    }
+
+    const reopened = new BridgeDatabase(path)
+    try {
+      const repo = new OutboundCardRepo(reopened)
+      verified.mockClear()
+      expect(repo.getMany(['card'], 'room', verified).get('card')).toBe('旧程序覆盖')
+      expect(verified).not.toHaveBeenCalled()
+      repo.record({ ...entry, text: '新正文' })
+      repo.getMany(['card'], 'room', verified)
+      expect(verified).toHaveBeenCalledExactlyOnceWith('card')
+      repo.recall('card', 'peer', 'room')
+      expect(reopened.prepare('SELECT text, sanitized_hash FROM outbound_card_contents').get())
+        .toEqual({ text: '', sanitized_hash: null })
+    } finally {
+      reopened.close()
+    }
+  })
+
   it('preserves leading indentation for public fence examples and removes split sources in old rows', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
@@ -177,7 +225,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
       const get = async () => ({ code: 0, data: { items: [item] } })
       Object.assign(transport, { client: { im: { message: { get } } } })
       const text = '    ```workmate-page\n    公开示例\n    ```'
-      store.outboundCardRepo.record({ ...entry, text })
+      store.outboundCardRepo.record({ ...entry, text, sanitizedV: 1 })
       expect((await transport.getMessageDetail(entry.messageId))?.text).toBe(text)
       store.db.prepare('UPDATE outbound_card_contents SET text = ? WHERE message_id = ?')
         .run(['公开结论', '`', '`workmate-page', 'privateSource'].join('\n\n'), entry.messageId)
