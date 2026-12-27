@@ -99,6 +99,23 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
   } = input
 
   const isSuppressed = () => isSilenced() || isBatchCancelled()
+  const mergedInput = input.mergedInput || batchItems.length > 1 || batchItems.some(item => item.activeTurn.mergedInput)
+
+  // Save the original input shape together with the submission ID, before followup can run.
+  function persistBinding(userMessageId?: string, turn?: number) {
+    for (const { activeTurn } of batchItems) {
+      const changed = activeTurn.sessionId !== sessionId ||
+        (turn !== undefined && activeTurn.targetTurn !== turn) ||
+        (userMessageId && activeTurn.userMessageId !== userMessageId) ||
+        (mergedInput && !activeTurn.mergedInput)
+      if (!changed) continue
+      activeTurn.sessionId = sessionId
+      if (turn !== undefined) activeTurn.targetTurn = turn
+      if (userMessageId) activeTurn.userMessageId = userMessageId
+      if (mergedInput) activeTurn.mergedInput = true
+      registry.persistActiveTurn(activeTurn)
+    }
+  }
 
   const intermediateHooks = decision.sendIntermediateMessages
     ? (() => {
@@ -125,7 +142,7 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
     onLive: (proposal) => {
       if (host.isDisposed() || isBatchCancelled()) return
       const turn = latestItem.activeTurn
-      if (batchItems.length > 1 || input.mergedInput || turn.pageDelivery?.mode === 'batch-text') {
+      if (mergedInput || turn.pageDelivery?.mode === 'batch-text') {
         // Any member can survive a recall. Preserve the restriction on every pending row,
         // without replacing an existing single-recipient binding or retaining executable code.
         for (const { activeTurn } of batchItems) {
@@ -152,25 +169,13 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
           },
         }
       : {}),
-    ...(onUserMessageSubmitted ? { onUserMessageSubmitted } : {}),
+    onUserMessageSubmitted: userMessageId => {
+      onUserMessageSubmitted?.(userMessageId)
+      persistBinding(userMessageId)
+    },
     onTurnBound: (info) => {
       onTurnBound?.(info)
-      for (const item of batchItems) {
-        let changed = false
-        if (item.activeTurn.sessionId !== sessionId) {
-          item.activeTurn.sessionId = sessionId
-          changed = true
-        }
-        if (item.activeTurn.targetTurn !== info.turn) {
-          item.activeTurn.targetTurn = info.turn
-          changed = true
-        }
-        if (info.userMessageId && item.activeTurn.userMessageId !== info.userMessageId) {
-          item.activeTurn.userMessageId = info.userMessageId
-          changed = true
-        }
-        if (changed) registry.persistActiveTurn(item.activeTurn)
-      }
+      persistBinding(info.userMessageId, info.turn)
     },
     onEventSeq: (seq) => {
       for (const item of batchItems) {

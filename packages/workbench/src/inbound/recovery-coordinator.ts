@@ -771,7 +771,11 @@ export class TurnRecoveryCoordinator {
     nowMs: number,
     hooks: RecoveryHooks = {},
   ): Promise<number> {
-    const members = group.members.filter(member => this.isPendingRecovery(member))
+    // Only a shared runtime turn proves a merge. Queued follow-ups are separate inputs.
+    const members = group.members.filter(member => this.isPendingRecovery(member)).map(member =>
+      group.members.length > 1 && member.inboundMsg && !member.inboundMsg.mergedInput
+        ? { ...member, inboundMsg: { ...member.inboundMsg, mergedInput: true as const } } : member,
+    )
     if (members.length === 0) return 0
 
     const { surviving: survivingMembers, recalledCount } = this.filterRecalledMembers(members)
@@ -1103,6 +1107,7 @@ export class TurnRecoveryCoordinator {
       traceId,
       {
         pendingTurnId: item.id,
+        mergedInput: replayMsg.mergedInput,
         pageDelivery: replayMsg.pageDelivery ??
           peerItems.find(peer => peer.inboundMsg?.pageDelivery)?.inboundMsg?.pageDelivery,
         ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),

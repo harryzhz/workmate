@@ -8,6 +8,9 @@ import type {
   LarkBotConfig,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
+import { LiveService } from '../src/live/service.js'
+import * as pageSandbox from '../src/live/sandbox.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
@@ -257,14 +260,9 @@ const pageConclusion = pageMessage(2, [
   'function view(s){return <button id="go" onClick={()=>s.n++}>点我</button>}', '```',
 ].join('\n'))
 
-function pageSession(tail?: SessionEvent, end = 'completed', answer = pageConclusion) {
+function pageEventStream(events: SessionEvent[] = []) {
   const listeners = new Set<(s: Session, event: SessionEvent) => void>()
-  const events = [
-    { type: 'turn/start', seq: 1, data: { turn: 1 } },
-    answer, ...(tail ? [tail] : []),
-    { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: end } } },
-  ] as SessionEvent[]
-  const session = { id: 'sess_1', snapshotEvents: () => events } as unknown as Session
+  const session = { id: 'sess_1', snapshotEvents: () => events.slice() } as unknown as Session
   const ctx = {
     sessions: { get: () => session },
     on(_: string, listener: (s: Session, event: SessionEvent) => void) {
@@ -272,6 +270,20 @@ function pageSession(tail?: SessionEvent, end = 'completed', answer = pageConclu
       return () => listeners.delete(listener)
     },
   } as unknown as InboundPipelineHost['ctx']
+  const emit = (event: SessionEvent) => {
+    events.push(event)
+    for (const listener of listeners) listener(session, event)
+  }
+  return { ctx, session, listeners, emit }
+}
+
+function pageSession(tail?: SessionEvent, end = 'completed', answer = pageConclusion) {
+  const events = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    answer, ...(tail ? [tail] : []),
+    { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: end } } },
+  ] as SessionEvent[]
+  const { ctx, session, listeners } = pageEventStream(events)
   const agent = { session, followup() {
     for (const event of events) for (const listener of listeners) listener(session, event)
   } } as unknown as AcquiredAgent['agent']
@@ -287,8 +299,9 @@ function automaticReply(useCard: boolean, questions: string[]) {
   })
   const h = createHarness({ bot })
   const acquired = makeAcquired()
+  const startedAtMs = Date.now() - questions.length
   const batchItems = questions.map((text, index) => {
-    const item = h.makeItem({ messageId: `question-${index}` })
+    const item = h.makeItem({ messageId: `question-${index}`, startedAtMs: startedAtMs + index })
     const routeKey = 'app:room:topic'
     Object.assign(item.msg, { text, botId: bot.id, larkAppId: bot.larkAppId, rootId: 'root', threadId: 'omt_demo' })
     Object.assign(item.decision, { userText: text, promptText: text, routeKey, useCard })
@@ -466,6 +479,201 @@ it.each([0, 1])('keeps a merged reply text-only when just member %i reattaches a
   expect(listeners.size).toBe(0)
   expect(h.send).toHaveBeenCalledOnce()
   expectProtectedBatch(h, false, h.batchItems[index]!)
+})
+
+function reloadFixture(h: ReturnType<typeof automaticReply>) {
+  const { host, acquired, effectiveDecision, latestItem, bot, transport } = h
+  const dir = mkdtempSync(join(tmpdir(), 'wm-page-reload-'))
+  const store = new LarkBridgeStore(dir)
+  const evaluate = vi.spyOn(pageSandbox, 'evaluateLive')
+  onTestFinished(() => {
+    evaluate.mockRestore()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  store.upsertBot({ ...bot, defaultWorkingDir: dir, replyFooterModel: false })
+  store.upsertBinding({
+    botId: bot.id, larkAppId: bot.larkAppId, chatId: latestItem.msg.chatId, chatType: 'group',
+    sessionId: acquired.sessionId, routeKey: effectiveDecision.routeKey, workspaceName: 'Demo',
+    workingDir: dir, agentPreset: effectiveDecision.agentPreset, trigger: effectiveDecision.trigger,
+    createdAtMs: Date.now(), lastActivityMs: Date.now(),
+  })
+  const liveAnswers = new LiveService({ store, origin: () => 'https://example.org', signal: host.shutdownSignal })
+  const preparePage = vi.spyOn(liveAnswers, 'prepare')
+  const { ctx, session, listeners, emit } = pageEventStream()
+  const started = Promise.withResolvers<{ id: string; pending: ReturnType<typeof store.listPendingTurns> }>()
+  const followup = vi.fn((user: { id: string; content: unknown }) => {
+    started.resolve({ id: user.id, pending: store.listPendingTurns() })
+    emit({ type: 'turn/start', seq: 1, data: { turn: 1 } } as SessionEvent)
+    emit({ type: 'user/message', seq: 2, data: { turn: 1, ...user } } as SessionEvent)
+  })
+  const agent = { session, status: 'running', followup } as unknown as AcquiredAgent['agent']
+  Object.assign(host, { store, liveAnswers })
+  for (const item of h.batchItems) h.registry.persistActiveTurn(item.activeTurn)
+  Object.assign(host.ctx, ctx)
+  Object.assign(host.triage!.context, { removeMessage: vi.fn() })
+  Object.assign(host.connections, { getTransport: () => transport })
+  Object.assign(host.sessions, {
+    reclaimLiveAgent: () => agent, getActor: () => undefined,
+    markTurnRegistered: vi.fn(), markTurnFinished: vi.fn(), acquireTurnSlot: async () => vi.fn(),
+  })
+  const routing = { resolveDecisionForMessage: () => effectiveDecision }
+  const recover = new TurnRecoveryCoordinator(host, h.registry, h.hydrator, h.delivery, routing as never, vi.fn())
+  return { ...h, store, recover, liveAnswers, evaluate, preparePage, started, emit, runtime: { agent, ctx, listeners } }
+}
+
+type ReloadFixture = ReturnType<typeof reloadFixture>
+
+async function suspendBeforeReply(h: ReloadFixture) {
+  const shutdown = new AbortController()
+  Object.assign(h.host, { shutdownSignal: shutdown.signal })
+  const input = { ...h, mergedInput: h.batchItems.length > 1 }
+  const running = collectAutomaticReply(input, 'submit', h.runtime)
+  const { id, pending: submitted } = await Promise.race([h.started.promise, running.then(() => {
+    throw Error('turn completed before user submission')
+  })])
+  await h.recover.suspendActiveTurnsForShutdown({ preserveLiveAgents: true })
+  shutdown.abort()
+  await expect(running).rejects.toMatchObject({ kind: 'disposed' })
+  expect(h.runtime.listeners.size).toBe(0)
+  expect(id).toBeTruthy()
+  expect(submitted).toHaveLength(h.batchItems.length)
+  for (const row of submitted) {
+    expect(row.userMessageId).toBe(id)
+    expect(row.inboundMsg?.mergedInput).toBe(input.mergedInput || undefined)
+    expect(row.inboundMsg?.pageDelivery).toBeUndefined()
+  }
+  const pending = h.store.listPendingTurns()
+  expect(pending).toHaveLength(h.batchItems.length)
+  for (const row of pending) expect(row).toMatchObject({ userMessageId: id, targetTurn: 1, interruptKind: 'hot_reload' })
+  expect(h.preparePage).not.toHaveBeenCalled()
+}
+
+function recallDuringReload(h: ReloadFixture, index: number, actor: string) {
+  const { messageId, chatId } = h.batchItems[index]!.msg
+  h.store.outboundCardRepo.recall(messageId, actor, chatId)
+  h.registry.handleMessageRecalled(actor, h.transport, {
+    messageId, chatId, botId: actor, larkAppId: h.bot.larkAppId,
+  }, { cancelMessage: () => false } as never)
+  expect(h.store.listPendingTurns()).toHaveLength(actor === h.bot.id ? 1 : 2)
+}
+
+async function reattachBeforeReply(h: ReloadFixture) {
+  const shutdown = new AbortController()
+  Object.assign(h.host, { shutdownSignal: shutdown.signal })
+  await h.recover.recoverStalePendingTurns()
+  await vi.waitFor(() => expect(h.runtime.listeners.size).toBe(1))
+  return shutdown
+}
+
+function interruptSecondWrite(h: ReloadFixture) {
+  const write = h.store.upsertPendingTurn.bind(h.store)
+  return vi.spyOn(h.store, 'upsertPendingTurn')
+    .mockImplementationOnce(write)
+    .mockImplementationOnce(() => { throw Error('interrupted pending write') })
+}
+
+it('stops before runtime submission if a batch member cannot persist its input binding', async () => {
+  const h = reloadFixture(mergedQuestions(true))
+  const write = interruptSecondWrite(h)
+  await expect(collectAutomaticReply(h, 'submit', h.runtime)).rejects.toThrow('interrupted pending write')
+  expect(write).toHaveBeenCalledTimes(2)
+  expect(h.runtime.agent.followup).not.toHaveBeenCalled()
+  expect(h.runtime.listeners.size).toBe(0)
+  expect(h.send).not.toHaveBeenCalled()
+})
+
+async function interruptReattach(h: ReloadFixture) {
+  const members = h.store.listPendingTurns()
+  const write = interruptSecondWrite(h)
+  // Discard this process's in-memory state and recover from the partially rewritten SQLite rows.
+  await expect(runLiveTurnReattach({
+    ...h, registry: new TurnStateRegistry(h.host), onReattachNotFoundReplay: () => false,
+  }, {
+    bot: h.bot, transport: h.transport, liveAgent: h.runtime.agent, sessionId: h.acquired.sessionId,
+    lead: members.at(-1)!, members, decision: h.effectiveDecision, groupConfig: undefined,
+    skipFirstIntermediates: 0, nowMs: Date.now(),
+  })).rejects.toThrow('interrupted pending write')
+  write.mockRestore()
+  const rows = h.store.listPendingTurns()
+  expect(rows.map(row => row.status)).toEqual(['running', 'interrupted'])
+  expect(rows.every(row => row.inboundMsg?.mergedInput && !row.inboundMsg.pageDelivery)).toBe(true)
+}
+
+it('preserves a merged survivor on replay without marking separate queued follow-ups', async () => {
+  const h = reloadFixture(mergedQuestions(false))
+  await suspendBeforeReply(h)
+  recallDuringReload(h, 0, h.bot.id)
+  const [lead] = h.store.listPendingTurns()
+  for (const [index, id] of ['queued-first', 'queued-last'].entries()) {
+    h.store.upsertPendingTurn({
+      ...lead!, id, messageId: id, startedAtMs: lead!.startedAtMs + index + 1,
+      targetTurn: undefined, userMessageId: undefined, inboundMsg: { ...h.latestItem.msg, messageId: id },
+    })
+  }
+  Object.assign(h.host.sessions, { reclaimLiveAgent: () => undefined })
+  const replay = vi.fn<ReplayTurnRunner>(async (...args) => { args[6].onTurnSlotAcquired?.() })
+  const coordinator = new TurnRecoveryCoordinator(h.host, h.registry, h.hydrator, h.delivery,
+    { resolveDecisionForMessage: () => h.effectiveDecision } as never, replay)
+  await coordinator.recoverStalePendingTurns()
+  await vi.waitFor(() => expect(replay).toHaveBeenCalledTimes(3))
+  await coordinator.waitForRecoveries()
+  expect(replay.mock.calls.map(([, , msg, , , , recovery]) => [msg.messageId, recovery.mergedInput]))
+    .toEqual([[lead!.messageId, true], ['queued-first', undefined], ['queued-last', undefined]])
+  expect(h.store.listPendingTurns().map(row => row.inboundMsg?.mergedInput)).toEqual([true, undefined, undefined])
+})
+
+describe.each([true, false])('hot reload before page detection (card %s)', useCard => {
+  it.each([
+    'single', 'both', 'ordinary', 'local-first', 'local-last', 'peer-first', 'peer-last', 'twice',
+    'interrupted-first', 'interrupted-last',
+  ] as const)(
+    'preserves the submitted audience and reply format (%s)', async mode => {
+      const single = mode === 'single'
+      const ordinary = mode === 'ordinary'
+      const h = reloadFixture(single ? automaticReply(useCard, ['估算变化趋势']) : mergedQuestions(useCard))
+      await suspendBeforeReply(h)
+      if (mode.startsWith('interrupted')) await interruptReattach(h)
+      const recalled = mode.endsWith('last') ? 1 : 0
+      if (!single && mode !== 'both') {
+        recallDuringReload(h, recalled, mode.startsWith('peer') || mode === 'ordinary' || mode === 'twice' ? 'peer' : h.bot.id)
+      }
+      if (mode === 'twice') {
+        const shutdown = await reattachBeforeReply(h)
+        await h.recover.suspendActiveTurnsForShutdown({ preserveLiveAgents: true })
+        shutdown.abort()
+        await h.recover.waitForRecoveries()
+        expect(h.runtime.listeners.size).toBe(0)
+        expect(h.store.listPendingTurns()).toHaveLength(1)
+      }
+      await reattachBeforeReply(h)
+      h.emit(ordinary ? pageMessage(3, '普通结论') : { ...pageConclusion, seq: 3 })
+      h.emit({ type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } } as SessionEvent)
+      await h.recover.waitForRecoveries()
+      expect(h.runtime.listeners.size).toBe(0)
+      expect(h.store.listPendingTurns()).toHaveLength(0)
+      expect(h.runtime.agent.followup).toHaveBeenCalledOnce()
+      expect(h.send).toHaveBeenCalledOnce()
+      const payload = h.send.mock.calls[0]![0]
+      expect(payload.replyToMessageId).toBe((recalled === 1 ? h.batchItems[0]! : h.latestItem).msg.messageId)
+      const body = JSON.stringify(useCard ? payload.card : payload.post)
+      expect(body).toContain(ordinary ? '普通结论' : '公开结论')
+      expect(body).toContain('合成署名')
+      expect(body).not.toMatch(/workmate-live-jsx|function view/)
+      expect(h.url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
+      expect(body.includes('接管会话')).toBe(ordinary)
+      if (!ordinary) expect(JSON.stringify(payload)).not.toMatch(/sessions\/|ticket=/)
+      expect.soft(h.preparePage).toHaveBeenCalledTimes(single ? 1 : 0)
+      expect.soft(h.evaluate).toHaveBeenCalledTimes(single ? 1 : 0)
+      expect.soft(body.includes('打开交互页')).toBe(single)
+      const rows = h.store.db.prepare('SELECT id FROM live_answers').all()
+      expect(rows).toHaveLength(single ? 1 : 0)
+      if (single) {
+        const id = String(rows[0]!.id)
+        expect(body).toContain(id)
+        expect((await h.liveAnswers.sidebar({ op: 'read', id })).snapshot).toBeDefined()
+      }
+    })
 })
 
 describe.each(['submit', 'reattach'] as const)('merged page delivery via %s', path => {

@@ -417,7 +417,7 @@ export class InboundTurnExecutor {
       (isExplicitPage(requested) ? pageTurn(requested, decision) : undefined)
     return this.registry.registerActiveTurn({
       ...(pageDelivery ? { pageDelivery, silenceForbidden: isExplicitPage(pageDelivery.mode) } : {}),
-      ...(recovery ? { id: recovery.pendingTurnId } : {}),
+      ...(recovery ? { id: recovery.pendingTurnId, mergedInput: recovery.mergedInput } : {}),
       traceId,
       botId: bot.id,
       chatId: msg.chatId,
@@ -1738,14 +1738,7 @@ export class InboundTurnExecutor {
         isSilenced: options.cancelHelpers.isSilenced,
         isBatchCancelled: options.cancelHelpers.isBatchCancelled,
         onRoutePromoted: options.onRoutePromoted,
-        onUserMessageSubmitted: (userMessageId) => {
-          turn.recovery?.questionReply?.onDispatched(userMessageId)
-          for (const item of snapshot.batchItems) {
-            item.activeTurn.sessionId = snapshot.acquired.sessionId
-            item.activeTurn.userMessageId = userMessageId
-            this.registry.persistActiveTurn(item.activeTurn)
-          }
-        },
+        onUserMessageSubmitted: userMessageId => turn.recovery?.questionReply?.onDispatched(userMessageId),
       })
       const question = turn.recovery?.questionReply
       if (question && (!question.canSubmit() || snapshot.acquired.sessionId !== question.view.sessionId)) {

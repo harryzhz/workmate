@@ -158,7 +158,11 @@ export interface LarkPendingTurn {
   readonly traceId?: string
   readonly startedAtMs: number
   readonly status?: PendingTurnStatus
-  readonly inboundMsg?: InboundLarkMessage & { readonly pageDelivery?: import('./live/turn.js').PageTurn }
+  readonly inboundMsg?: InboundLarkMessage & {
+    /** The submitted prompt combined multiple inputs, even if only this record survives. */
+    readonly mergedInput?: true
+    readonly pageDelivery?: import('./live/turn.js').PageTurn
+  }
   readonly senderName?: string
   readonly intermediateSentCount?: number
   readonly recoveryAttempts?: number

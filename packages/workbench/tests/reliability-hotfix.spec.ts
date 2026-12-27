@@ -803,6 +803,12 @@ describe('PR-1 Item 2: Crash Replay peerItems merge, deferred cleanup & offline 
     ])
     expect(capturedRecovery?.peerCollabFinalRound).toBe(true)
     expect(capturedRecovery?.originHumanConflict).toBe(true)
+    expect(capturedRecovery?.mergedInput).toBe(true)
+    // A second interruption can happen after the recovering write but before replay takes the slot.
+    const recovering = store.listPendingTurns().find(turn => turn.id === lead.id)
+    expect(recovering?.status).toBe('recovering')
+    expect(recovering?.inboundMsg?.mergedInput).toBe(true)
+    expect(recovering?.inboundMsg?.pageDelivery).toBeUndefined()
 
     // Verify assembleBatchExecutionEnvelope enforces originHumanAmbiguous when originHumanConflict is true
     const envelope = assembleBatchExecutionEnvelope({

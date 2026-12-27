@@ -205,6 +205,7 @@ function buildReattachBatchItems(
       startedAtMs: member.startedAtMs,
       transport,
       inboundMsg: mMsg,
+      mergedInput: member.inboundMsg?.mergedInput,
       pageDelivery: member.inboundMsg?.pageDelivery,
       silenceForbidden: isExplicitPage(member.inboundMsg?.pageDelivery?.mode),
       ...(member.senderName ? { senderName: member.senderName } : {}),
