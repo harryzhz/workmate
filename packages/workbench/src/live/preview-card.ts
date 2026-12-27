@@ -53,6 +53,16 @@ interface PreviewSend {
   cancelled(): boolean
 }
 
+function privateScope(msg: InboundLarkMessage) {
+  return { privateBotId: msg.chatType === 'p2p' ? msg.botId : undefined }
+}
+
+// Older receipts do not carry a private scope. Always derive it from the original inbound message.
+export function restoredPreviewReceipt(msg: InboundLarkMessage | undefined, receipt?: PreviewCardReceipt | 'claimed') {
+  if (!msg || !receipt || receipt === 'claimed' || receipt.chatId !== msg.chatId || receipt.larkAppId !== msg.larkAppId) return
+  return { ...receipt, ...privateScope(msg) }
+}
+
 export async function sendPreviewCard(input: PreviewSend): Promise<PreviewCardReceipt> {
   const { msg, transport, replyMode, entry, signal, cancelled } = input
   if (signal.aborted || cancelled()) throw new PreviewCardError('cancelled')
@@ -69,7 +79,7 @@ export async function sendPreviewCard(input: PreviewSend): Promise<PreviewCardRe
     }))
     if (!sent.messageId || !confirmedParts(msg, replyMode, [sent])) throw new PreviewCardError('unknown')
     // Never persist the raw card or the preview grant alongside the message ID.
-    return { messageId: sent.messageId, chatId: sent.chatId, larkAppId: sent.larkAppId,
+    return { ...privateScope(msg), messageId: sent.messageId, chatId: sent.chatId, larkAppId: sent.larkAppId,
       rootId: sent.rootId, threadId: sent.threadId, parentId: replyMode === 'chat' ? undefined : anchor,
       previewHash: previewCardHash(entry) }
   } catch {
@@ -137,7 +147,7 @@ export async function reconcilePageSend(input: CardDelivery, anchor: string, car
   if (!read) return
   const { msg, replyMode } = input
   return pageRequest(input.signal, Math.min(overall, Date.now() + VERIFY_MS), budget => read({
-    ...budget, action: 'send', card, receipt: { chatId: msg.chatId, larkAppId: msg.larkAppId,
+    ...budget, action: 'send', card, receipt: { ...privateScope(msg), chatId: msg.chatId, larkAppId: msg.larkAppId,
       parentId: replyMode === 'chat' ? undefined : anchor, threadId: first?.threadId ?? msg.threadId },
   }))
 }

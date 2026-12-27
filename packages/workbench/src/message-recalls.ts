@@ -1,42 +1,65 @@
 const RECALLED_MESSAGE_TTL_MS = 10 * 60_000
 const MAX_RECALLED_MESSAGES = 2_000
 
-// Shared by inbound cancellation and the Live receipt check. A recall can
-// precede the send acknowledgement, before there is a durable reply to delete.
+// Each index is bounded independently. An unrelated chat with the same
+// message ID must neither replace nor inherit a previous recall.
+class RecentIds {
+  private readonly entries = new Map<string, number>()
+
+  has(key: string, now: number) {
+    const at = this.entries.get(key)
+    if (at === undefined) return false
+    if (now - at <= RECALLED_MESSAGE_TTL_MS) return true
+    this.entries.delete(key)
+    return false
+  }
+
+  add(key: string, now: number) {
+    this.entries.delete(key)
+    this.entries.set(key, now)
+    if (this.entries.size > MAX_RECALLED_MESSAGES) this.entries.delete(this.entries.keys().next().value!)
+  }
+}
+
+// A new manager on the same database must not re-authorize an old draft.
+// Its ordinary first-seen decisions still belong to that manager alone.
+const pageIndexes = new WeakMap<object, RecentIds>()
+
 export class MessageRecalls {
-  private readonly entries = new Map<string, { at: number; chatId?: string }>()
+  private readonly received = new RecentIds()
+  private readonly scoped = new RecentIds()
+  private readonly pages: RecentIds
 
-  private recallKey(botId: string, messageId: string): string {
-    return JSON.stringify([botId, messageId.trim()])
+  constructor(database?: object) {
+    this.pages = (database && pageIndexes.get(database)) ?? new RecentIds()
+    if (database) pageIndexes.set(database, this.pages)
   }
 
-  has(botId: string, messageId: string, nowMs = Date.now(), chatId?: string): boolean {
-    const key = this.recallKey(botId, messageId)
-    const entry = this.entries.get(key)
-    if (!entry) return false
-    if (nowMs - entry.at > RECALLED_MESSAGE_TTL_MS) {
-      this.entries.delete(key)
-      return false
-    }
-    return !chatId || !entry.chatId || entry.chatId === chatId
+  // Ordinary inbound deduplication stays local to the receiving partner.
+  has(botId: string, messageId: string, now = Date.now(), chatId?: string): boolean {
+    const id = messageId.trim()
+    if (!chatId) return this.received.has(JSON.stringify([botId, id]), now)
+    return this.scoped.has(JSON.stringify([botId, id, chatId]), now) ||
+      this.scoped.has(JSON.stringify([botId, id, null]), now)
   }
 
-  mark(botId: string, messageId: string, nowMs = Date.now(), chatId?: string): boolean {
-    const key = this.recallKey(botId, messageId)
-    if (this.has(botId, messageId, nowMs, chatId)) return false
-    this.entries.set(key, { at: nowMs, chatId })
-    if (this.entries.size > MAX_RECALLED_MESSAGES) {
-      for (const [k, { at }] of this.entries) {
-        if (nowMs - at > RECALLED_MESSAGE_TTL_MS) {
-          this.entries.delete(k)
-        }
-      }
-      while (this.entries.size > MAX_RECALLED_MESSAGES) {
-        const oldest = this.entries.keys().next().value
-        if (!oldest) break
-        this.entries.delete(oldest)
-      }
+  hasForPage(bot: string, chat: string, group: boolean, message: string, now = Date.now()) {
+    const id = message.trim()
+    return this.pages.has(JSON.stringify([bot, null, id]), now) ||
+      this.pages.has(JSON.stringify([group && chat ? null : bot, chat, id]), now)
+  }
+
+  mark(botId: string, messageId: string, now = Date.now(), chatId?: string): boolean {
+    const id = messageId.trim()
+    if (!id) return false
+    const chat = chatId?.trim() || undefined
+    const first = !this.has(botId, id, now, chat)
+    if (chat) this.pages.add(JSON.stringify([null, chat, id]), now)
+    this.pages.add(JSON.stringify([botId, chat, id]), now)
+    if (first) {
+      this.received.add(JSON.stringify([botId, id]), now)
+      this.scoped.add(JSON.stringify([botId, id, chat]), now)
     }
-    return true
+    return first
   }
 }

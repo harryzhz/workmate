@@ -4,7 +4,7 @@ import { PAGE_FORMAT, type LiveResponse } from '@workmate/live'
 import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { liveEnabled } from './policy.js'
-import { answerMessages, AnswerRepository, type Answer, type PageAnswer } from './repository.js'
+import { AnswerRepository, type Answer, type PageAnswer } from './repository.js'
 import { LiveFollow, type FollowPolicy } from './follow.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
 import { PagePreviews } from './previews.js'
@@ -23,14 +23,15 @@ const key = () => randomBytes(24).toString('base64url')
 const expired = { error: '交互页已失效，请重新发起 /page。', unavailable: true }
 
 export class LiveService {
-  readonly recalls = new MessageRecalls()
+  readonly recalls: MessageRecalls
   private readonly repo: AnswerRepository
   readonly previews: PagePreviews
   readonly publications: PagePublications
   readonly follow: LiveFollow
 
   constructor(private readonly host: Host) {
-    this.repo = new AnswerRepository(host.store.db)
+    this.recalls = new MessageRecalls(host.store.db)
+    this.repo = new AnswerRepository(host.store.db, this.recalls, host.signal)
     this.previews = new PagePreviews(host.store, () => host.origin(), host.signal,
       (msg, ids) => this.hasRecalled(msg, ids))
     host.store.watchPreviewAccess?.(host.signal, this.previews)
@@ -45,16 +46,29 @@ export class LiveService {
   }
 
   hasRecalled(msg: InboundLarkMessage, ids: readonly string[]) {
-    return ids.some(id => this.recalls.has(msg.botId, id, Date.now(), msg.chatId)) ||
-      this.repo.hasRecalled(msg.chatId, msg.chatType === 'group', msg.botId, ids)
+    return this.repo.hasRecalled(msg.chatId, msg.chatType === 'group', msg.botId, ids)
   }
 
   revoke(bot: string, message: string, chatId?: string) {
-    const firstSeen = this.recalls.mark(bot, message, Date.now(), chatId)
-    const { removed, chat } = this.repo.revoke(bot, message.trim(), chatId)
-    this.publications.revoke(bot, message.trim(), chat)
+    const id = message.trim()
+    if (!id) return false
+    let chat = chatId?.trim()
+    if (!chat) {
+      try {
+        chat = this.repo.recallChat(id)
+      } catch {
+        process.emitWarning('撤回范围暂不可读，仅按原伙伴取消')
+      }
+    }
+    const firstSeen = this.recalls.mark(bot, id, Date.now(), chat)
+    this.publications.revoke(bot, id, chat)
     this.previews.recheck()
-    for (const { id } of removed) this.follow.remove(String(id))
+    try {
+      for (const removed of this.repo.revoke(bot, id, chat)) this.follow.remove(removed)
+    } catch {
+      // A failed lookup must not prevent the inbound caller from cancelling its turn.
+      process.emitWarning('交互页撤回记录暂不可读，已保留内存撤权')
+    }
     return firstSeen
   }
 
@@ -104,7 +118,6 @@ export class LiveService {
         const message = ids.pop()!
         const published = { ...answer, message, ...(ids.length && { preceding: ids }),
           ...(targets.size && { anchors: [...targets] }) }
-        if (answerMessages(published).some(id => this.recalls.has(answer.bot, id, Date.now(), answer.chat))) return false
         return this.repo.insert(published)
       },
     }

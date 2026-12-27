@@ -2,6 +2,7 @@ import type { StatementSync } from 'node:sqlite'
 import {
   OUTBOUND_CARD_TEXT_MAX_CHARS,
   stripCapabilityLinks,
+  type CardRecallScope,
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,
 } from '@workmate/channel-lark'
@@ -28,9 +29,7 @@ interface OutboundCardRow {
   readonly sanitized_hash: string | null
 }
 
-interface RecallScope { chatId: string; botId?: string }
-
-export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: RecallScope): ReadonlySet<string> {
+export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: CardRecallScope): ReadonlySet<string> {
   if (!db.isOpen || !ids.length) return new Set()
   const rows = db.prepare(`SELECT message_id FROM outbound_card_contents
     WHERE message_id IN (SELECT value FROM json_each(?)) AND text = ''
@@ -149,7 +148,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     this.afterWrite(now)
   }
 
-  isRecalled(messageId: string, scope?: RecallScope): boolean {
+  isRecalled(messageId: string, scope?: CardRecallScope): boolean {
     if (scope) return recalledMessageIds(this.db, [messageId.trim()], scope).size > 0
     return this.db.isOpen && !!this.isRecalledStmt.get(messageId.trim())
   }

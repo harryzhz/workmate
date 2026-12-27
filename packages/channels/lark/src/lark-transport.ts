@@ -1,4 +1,4 @@
-import { pageCardReceipt, type PageCardCheck } from './page-card.js'
+import { matchesPageBot, pageCardReceipt, type PageCardCheck } from './page-card.js'
 import { pageReceiptScope } from './page-entry.js'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
@@ -1359,8 +1359,7 @@ export class LarkBotTransport {
   }
 
   async pageCardReceipt(query: PageCardCheck) {
-    const result = await pageCardReceipt(this.client, this.bot.larkAppId, this.botOpenId, query,
-      id => this.isMessageRecalled(id))
+    const result = await pageCardReceipt(this.client, this.bot, this.botOpenId, query, this.outboundMessageStore)
     if (result && query.action === 'retire') {
       recallCard(this.outboundMessageStore, result.messageId!, this.bot.id, result.chatId!)
     } else if (result && 'card' in query) {
@@ -1376,7 +1375,7 @@ export class LarkBotTransport {
   ): Promise<void> {
     try {
       const receipt = options.pageReceipt
-      if (receipt && (receipt.messageId !== messageId || !receipt.chatId || receipt.larkAppId !== this.bot.larkAppId)) {
+      if (receipt && (receipt.messageId !== messageId || !matchesPageBot(receipt, this.bot))) {
         throw Error('预览卡原受众不匹配')
       }
       const rawContent = JSON.stringify(card)

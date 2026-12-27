@@ -4,7 +4,8 @@ import type { TurnExecutionHooksInput } from '../inbound/turn-execution-hooks.js
 import type { ActiveTurnRecord } from '../inbound/turn-state-registry.js'
 import { directLive } from '../live.js'
 import { confirmedParts } from './audience.js'
-import { deliverLive, LiveDeliveryError, PreviewCardError, retirePreviewCard, sendPreviewCard, type PreviewCardReceipt } from './delivery.js'
+import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback, retirePreviewCard, sendPreviewCard, type PreviewCardReceipt } from './delivery.js'
+import { restoredPreviewReceipt } from './preview-card.js'
 import { pageTurn, samePageRecipient } from './turn.js'
 import type { PagePreview } from './previews.js'
 
@@ -146,8 +147,8 @@ export type PreviewTurn = NonNullable<ReturnType<typeof createPreviewTurn>>
 
 export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string) => void) {
   if (turn.preview) return turn.preview.stop()
-  const saved = turn.pageDelivery?.early
-  if (saved && saved !== 'claimed') {
+  const saved = restoredPreviewReceipt(turn.inboundMsg, turn.pageDelivery?.early)
+  if (saved) {
     try {
       await retirePreviewCard(turn.transport, saved)
     } catch {
@@ -160,8 +161,7 @@ type Delivery = Parameters<typeof deliverLive>[0]
 
 export async function finishPage(input: Delivery, turn: Pick<ActiveTurnRecord, 'preview' | 'pageDelivery'>) {
   const preview = turn.preview
-  const saved = turn.pageDelivery?.early
-  const receipt = preview ? await preview.take() : saved && saved !== 'claimed' ? saved : undefined
+  const receipt = preview ? await preview.take() : restoredPreviewReceipt(input.msg, turn.pageDelivery?.early)
   const original = turn.pageDelivery?.early
   if (original && original !== 'claimed' &&
       input.service?.hasRecalled(input.msg, [original.messageId])) {
@@ -172,8 +172,7 @@ export async function finishPage(input: Delivery, turn: Pick<ActiveTurnRecord, '
   if (!input.useCard || !input.service?.previews?.admitted(input.msg, input.session) ||
       !confirmedParts(input.msg, input.replyMode, [receipt])) {
     preview?.stop()
-    await retirePreviewCard(input.transport, receipt, input.signal)
-      .catch(() => input.warn('预览入口撤销未确认，已停止共享'))
+    await retireForFallback(input, receipt)
     return deliverLive({ ...input, previewAttempt: true })
   }
   try {

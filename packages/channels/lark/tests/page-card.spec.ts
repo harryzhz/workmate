@@ -3,6 +3,7 @@ import {
   buildPagePreviewCard, InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport,
   liveReplyParts, pageLinks, previewCardHash, stripCapabilityLinks,
 } from '../src/index.js'
+import { recallCard } from '../src/card-update.js'
 import { publicMessageBody } from '../src/capability-links.js'
 
 const entry = { origin: 'https://example.org', id: 'a'.repeat(32) }
@@ -155,4 +156,51 @@ it.each(['short', 'long'])('confirms the exact PATCH version after user_card_con
     button.multi_url.pc_url += '&mode=other'
     expect(await verify(first)).toBeUndefined()
   }
+})
+
+
+const recalls = [
+  { scope: 'group', by: 'peer', chat: 'room', revoked: true },
+  { scope: 'group', by: 'peer', chat: 'elsewhere', revoked: false },
+  { scope: 'group', by: 'bot', chat: 'elsewhere', revoked: false },
+  { scope: 'p2p', by: 'peer', chat: 'room', revoked: false },
+  { scope: 'p2p', by: 'bot', chat: 'room', revoked: true },
+]
+it.each(recalls)('checks $scope readback and PATCH against recalls by $by in $chat', async ({ scope, by, chat, revoked }) => {
+  const { store, transport, patch, list, budget } = fixture()
+  const pageReceipt = scope === 'p2p' ? { ...receipt, privateBotId: bot.id } : receipt
+  const card = liveReplyParts('公开正文', { bot }, true, entry, 'preview')[0]!.card!
+  list.mockResolvedValue({ code: 0, data: { items: [platform(card)] } })
+  store.recall('early', by, chat)
+  const check = transport.pageCardReceipt({ action: 'verify', receipt: pageReceipt, ...budget })
+  if (revoked) await expect(check).rejects.toMatchObject({ code: 230006 })
+  else expect(await check).toMatchObject({ messageId: 'early' })
+  const sent = await transport.pageCardReceipt({ action: 'send', receipt: pageReceipt, card, ...budget })
+  expect(sent?.messageId).toBe(revoked ? undefined : 'early')
+  const update = transport.patchMessageCard('early', card, { pageReceipt, throwOnError: true })
+  if (revoked) await expect(update).rejects.toMatchObject({ code: 230006 })
+  else await expect(update).resolves.toBeUndefined()
+  expect(patch).toHaveBeenCalledTimes(revoked ? 0 : 1)
+})
+
+it.each(recalls)('scopes in-flight $scope PATCH cancellation by $by in $chat', async ({ scope, by, chat, revoked }) => {
+  const { store, transport, patch } = fixture()
+  const pageReceipt = scope === 'p2p' ? { ...receipt, privateBotId: bot.id } : receipt
+  const ack = Promise.withResolvers<{ code: number }>()
+  patch.mockReturnValueOnce(ack.promise)
+  const pending = transport.patchMessageCard('early', preview, { pageReceipt, throwOnError: true })
+  expect(patch).toHaveBeenCalledOnce()
+  recallCard(store, 'early', by, chat)
+  if (revoked) await expect(pending).rejects.toThrow('撤回')
+  ack.resolve({ code: 0 })
+  if (!revoked) await expect(pending).resolves.toBeUndefined()
+})
+
+it('does not accept a private receipt attributed to a different partner', async () => {
+  const { transport, patch, get, budget } = fixture()
+  const pageReceipt = { ...receipt, privateBotId: 'peer' }
+  expect(await transport.pageCardReceipt({ action: 'verify', receipt: pageReceipt, ...budget })).toBeUndefined()
+  await expect(transport.patchMessageCard('early', preview, { pageReceipt, throwOnError: true })).rejects.toThrow()
+  expect(get).not.toHaveBeenCalled()
+  expect(patch).not.toHaveBeenCalled()
 })

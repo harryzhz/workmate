@@ -68,6 +68,18 @@ async function sendPart(input: Delivery, part: Part, anchor: string, stopped: ()
   }
 }
 
+// A successful cleanup is ours. A user withdrawal during failed cleanup
+// still forbids the fallback, even after the early card left the send set.
+export async function retireForFallback(input: Delivery, receipt: PreviewCardReceipt) {
+  try {
+    await retirePreviewCard(input.transport, receipt, input.signal)
+  } catch (error) {
+    if (isLarkMessageRecalledError(error) || input.service?.hasRecalled(input.msg, [receipt.messageId])) throw retired()
+    // The server already revoked the preview. Never delete an unverified card.
+    input.warn('[workmate] 预览卡无法核实或撤销，单独发送终稿')
+  }
+}
+
 // Only a preflight refusal or an explicit business rejection reaches this
 // fallback. An uncertain mutation is never deleted, retried, or sent anew.
 async function updateFirst(input: Delivery, part: Part, associated: Set<string>, stopped: () => boolean, overall: number) {
@@ -77,13 +89,7 @@ async function updateFirst(input: Delivery, part: Part, associated: Set<string>,
   if (stopped()) throw retired()
   input.onPreviewRevoked?.()
   associated.delete(receipt.messageId)
-  try {
-    await retirePreviewCard(input.transport, receipt, input.signal)
-  } catch (error) {
-    if (isLarkMessageRecalledError(error)) throw retired()
-    // The server already revoked the preview. Never delete an unverified card.
-    input.warn('[workmate] 预览卡无法核实或撤销，单独发送终稿')
-  }
+  await retireForFallback(input, receipt)
   if (stopped()) throw retired()
 }
 

@@ -9,6 +9,8 @@ import type {
   RecalledLarkMessageEvent,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ListenerDebounceBuffer } from '../src/listener-debounce.js'
+import { TurnStateRegistry, type DebouncedInboundItem } from '../src/inbound/turn-state-registry.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
 import { LarkBridgeStore } from '../src/store.js'
 
@@ -243,6 +245,60 @@ function makeRecallEvent(messageId: string, chatId = 'oc_recall_chat'): Recalled
 }
 
 describe('Feishu message recall cancellation', () => {
+  it('cancels only matching work before any failed recall cleanup, including in-flight and debounced inputs', async () => {
+    const event = makeRecallEvent('shared', 'room')
+    const { botId, messageId, chatId } = event
+    const transport = {} as LarkBotTransport
+    const warn = vi.fn()
+    const active = new AbortController()
+    const inflight = new AbortController()
+    const unrelated = new AbortController()
+    const failures: boolean[] = []
+    const failWrite = () => {
+      failures.push(active.signal.aborted && inflight.signal.aborted)
+      throw Error('private diagnostic')
+    }
+    const cancelQuestions = vi.fn(failWrite)
+    const deletion = vi.fn(failWrite)
+    const pending = ['room', 'another'].map(id => ({ id, botId, messageId, chatId: id }))
+    const store = { upsertPendingTurn: vi.fn(), recordEvent: failWrite, deletePendingTurn: deletion, listPendingTurns: () => pending }
+    const registry = new TurnStateRegistry({
+      store, cancelQuestions, isDisposed: () => false, ctx: { logger: { info: vi.fn(), warn } },
+      connections: { isActiveTransport: () => true },
+    } as never)
+    const record = registry.registerActiveTurn({
+      botId, chatId, messageId, transport, traceId: 'trace', routeKey: 'route', replyMode: 'reply',
+      trigger: 'mention', allowSilentEmptyReply: false, startedAtMs: Date.now(), cancelController: active,
+      intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
+      pendingHandoff: { targetOpenId: 'peer', targetName: 'Peer', mode: 'local', summary: 'draft',
+        artifacts: [], files: [], stagedAtMs: Date.now() },
+    })
+    registry.trackInflightController(botId, chatId, 'group', messageId, inflight)
+    registry.trackInflightController(botId, 'another', 'group', messageId, unrelated)
+    const buffer = new ListenerDebounceBuffer<DebouncedInboundItem>(async () => {})
+    const waits = pending.map(row => buffer.enqueue({ ...row, bucketKey: row.id, debounceMs: 500, payload: {} as never }))
+    store.upsertPendingTurn.mockImplementation(failWrite)
+    try {
+      registry.handleMessageRecalled(botId, transport, event, buffer)
+      expect(record.cancelledByRecall).toBe(true)
+      expect(record.pendingHandoff).toBeUndefined()
+      expect(active.signal.aborted && inflight.signal.aborted).toBe(true)
+      expect(unrelated.signal.aborted).toBe(false)
+      expect(buffer.pendingCount).toBe(1)
+      expect(registry.isTurnRecalled(botId, { msg: makeMessage({ messageId, text: 'test', chatId: 'another' }),
+        activeTurn: { ...record, chatId: 'another', cancelledByRecall: false }, cancelController: unrelated })).toBe(false)
+      expect(cancelQuestions).toHaveBeenCalledWith({ botId, chatId, messageId })
+      expect(deletion.mock.calls).toEqual([['room']])
+      expect(failures.length).toBeGreaterThanOrEqual(4)
+      expect(failures.every(Boolean)).toBe(true)
+      expect(warn).toHaveBeenCalled()
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private diagnostic|shared/)
+    } finally {
+      buffer.dispose()
+      await Promise.all(waits)
+    }
+  })
+
   it('cancels an actively running turn via agent.cancel, suppresses replies, skips removeReaction, and preserves active multi-turn sessions', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
@@ -311,6 +367,8 @@ describe('Feishu message recall cancellation', () => {
     const turn2 = await t2Ready
     expect(manager.inbound.getActiveCount()).toBe(1)
 
+    manager.inbound.handleMessageRecalled('bot-recall', fakeTransport, makeRecallEvent('om_msg_2', 'another'))
+    expect(runtime.cancelCalls).toHaveLength(0)
     manager.inbound.handleMessageRecalled('bot-recall', fakeTransport, makeRecallEvent('om_msg_2'))
     // Intermediate commentary after recall must be suppressed.
     turn2.emitIntermediate('不应该被发出的过程消息')

@@ -266,3 +266,16 @@ it('checks a missing final ACK against the exact version even when preview creat
   expect(list).toHaveBeenCalledOnce()
   expect((await read()).page?.html).toBe(proposal.program)
 })
+
+it('stops fallback when a peer reports withdrawal while retirement is unconfirmed', async () => {
+  const { send, request, service, patch, remove, reply, read } = fixture()
+  const earlyCard = await send()
+  patch.mockResolvedValueOnce({ code: 230099 })
+  remove.mockImplementationOnce(async () => {
+    service.revoke('peer', earlyCard.messageId, msg.chatId)
+    throw Error('unconfirmed')
+  })
+  await expect(deliverLive({ ...request, earlyCard })).rejects.toMatchObject({ retired: true })
+  expect(reply).toHaveBeenCalledOnce()
+  expect((await read()).unavailable).toBe(true)
+})

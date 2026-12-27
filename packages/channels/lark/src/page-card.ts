@@ -3,12 +3,27 @@ import type { Client } from '@larksuiteoapi/node-sdk'
 import { assertLarkApiResponseOk } from './lark-logger.js'
 import { replyRequest } from './lark-contact-request.js'
 import type { SendLarkReplyResult } from './lark-transport.js'
+import type { CardRecallScope, OutboundMessageContentStore } from './outbound-card-content.js'
+import type { LarkBotConfig } from './types.js'
 import { pageLinks, pageSidebarUrl, type PageEntry } from './page-entry.js'
 
 export interface PreviewCardReceipt extends SendLarkReplyResult {
   readonly messageId: string
   readonly parentId?: string
+  readonly privateBotId?: string
   readonly previewHash: string
+}
+
+type ReceiptScope = Pick<PreviewCardReceipt, 'chatId' | 'larkAppId' | 'privateBotId'>
+type PageBot = Pick<LarkBotConfig, 'id' | 'larkAppId'>
+
+export function matchesPageBot(receipt: ReceiptScope, bot: PageBot) {
+  return !!receipt.chatId && !!bot.larkAppId && receipt.larkAppId === bot.larkAppId &&
+    (receipt.privateBotId === undefined || receipt.privateBotId === bot.id)
+}
+
+export function pageRecallScope(receipt?: ReceiptScope): CardRecallScope | undefined {
+  if (receipt?.chatId) return { chatId: receipt.chatId, botId: receipt.privateBotId }
 }
 
 interface CardCheck {
@@ -99,8 +114,8 @@ function matchesSource(item: PlatformMessage, query: PageCardCheck, botOpenId?: 
 // Read the original SDK payload directly. Public history deliberately strips
 // capability URLs and may replace a platform placeholder from a local cache.
 export async function pageCardReceipt(
-  client: Client, appId: string, botOpenId: string | undefined, query: PageCardCheck,
-  recalled: (id: string) => boolean,
+  client: Client, bot: PageBot, botOpenId: string | undefined, query: PageCardCheck,
+  store: Pick<OutboundMessageContentStore, 'isRecalled'>,
 ): Promise<SendLarkReplyResult | undefined> {
   const { signal, deadlineMs, receipt } = query
   const check = () => {
@@ -108,7 +123,9 @@ export async function pageCardReceipt(
     if (!Number.isFinite(deadlineMs) || deadlineMs <= Date.now()) throw Error('交互页卡片核验超时')
   }
   check()
-  if (!receipt.chatId || !appId || receipt.larkAppId !== appId) return
+  if (!matchesPageBot(receipt, bot)) return
+  const scope = pageRecallScope(receipt)
+  const recalled = (id: string) => store.isRecalled(id, scope)
   return replyRequest.run({ signal, deadlineMs }, async () => {
     const params = { card_msg_content_type: 'user_card_content' }
     const res = query.action === 'send'
@@ -135,6 +152,6 @@ export async function pageCardReceipt(
       if (removed.code !== 0 || (id !== undefined && id !== item.message_id)) throw Error('预览入口撤销未确认')
     }
     return { messageId: item.message_id, rootId: item.root_id, threadId: item.thread_id,
-      chatId: item.chat_id, larkAppId: appId }
+      chatId: item.chat_id, larkAppId: bot.larkAppId }
   })
 }

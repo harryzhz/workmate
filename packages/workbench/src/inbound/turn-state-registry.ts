@@ -218,7 +218,7 @@ export interface ActiveTurnRecord {
 export interface InboundPipelineHost {
   readonly liveAnswers?: import('../live/service.js').LiveService
   readonly pendingQuestionForTurn?: (sessionId: string, activeTurnId: string) => PendingQuestionDelivery | undefined
-  readonly cancelQuestions?: (scope: { botId: string; sessionId?: string; routeKey?: string }) => number
+  readonly cancelQuestions?: (scope: { botId: string; chatId?: string; messageId?: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
   readonly dataDir?: string
   readonly store: LarkBridgeStore
@@ -428,7 +428,7 @@ export class TurnStateRegistry {
       execution.topic.chatId === target.topic.chatId &&
       execution.topic.topicAnchor === target.topic.topicAnchor &&
       !turn.cancelledByRecall && !turn.cancelledByUser && !turn.cancelledByDisable &&
-      !turn.cancelController?.signal.aborted && !this.isMessageRecalled(turn.botId, turn.messageId))
+      !turn.cancelController?.signal.aborted && !this.isMessageRecalled(turn.botId, turn.messageId, Date.now(), turn.chatId))
   }
 
   registerExecutingTurnContext(
@@ -837,7 +837,7 @@ export class TurnStateRegistry {
     botId: string,
     item: Pick<QueuedWorkerTurnItem, 'msg' | 'activeTurn' | 'cancelController'>,
   ): boolean {
-    if (item.activeTurn.cancelledByRecall || this.isMessageRecalled(botId, item.msg.messageId)) {
+    if (item.activeTurn.cancelledByRecall || this.isMessageRecalled(botId, item.msg.messageId, Date.now(), item.msg.chatId)) {
       return true
     }
     return (
@@ -991,75 +991,71 @@ export class TurnStateRegistry {
     const messageId = event.messageId.trim()
     if (!messageId) return
 
-    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId, event.chatId) ?? this.markMessageRecalled(botId, messageId)
-    this.host.triage?.context.removeMessage(messageId)
+    const chatId = event.chatId?.trim() || undefined
+    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId, chatId) ??
+      this.recalledMessages.mark(botId, messageId, Date.now(), chatId)
     if (!firstSeen) return
-
+    const matches = (item: Pick<InflightCancelEntry, 'botId' | 'messageId' | 'chatId'>) =>
+      item.botId === botId && item.messageId === messageId && (!chatId || item.chatId === chatId)
     const reason = createRecalledAbortError()
+    const handoffs: ActiveTurnRecord[] = []
     let matchedAny = false
 
-    if (listenerDebounce.cancelMessage(botId, messageId)) {
+    // Complete cancellation before touching persisted handoffs, waiting questions or audit rows.
+    for (const turn of this.activeTurns.values()) {
+      if (turn.settled || !matches(turn)) continue
+      matchedAny = true
+      if (turn.pendingHandoff) handoffs.push(turn)
+      transitionTurnLifecycle(turn, 'cancelled_recall')
+      turn.cancelController?.abort(reason)
+    }
+    for (const entry of [...this.inflightCancels]) {
+      if (!matches(entry)) continue
+      matchedAny = true
+      entry.controller.abort(reason)
+    }
+
+    const buffered = listenerDebounce.cancelMessage(botId, messageId, chatId)
+    this.recallCleanup('取消关联提问', () => this.host.cancelQuestions?.({ botId, chatId, messageId }))
+    this.recallCleanup('清理分流上下文', () => this.host.triage?.context.removeMessage(messageId))
+    for (const turn of handoffs) this.recallCleanup('清理待交棒记录', () => this.persistActiveTurn(turn))
+    if (buffered) {
       matchedAny = true
       this.host.onActivityChange?.()
-      this.host.store.recordEvent({
-        botId,
-        chatId: event.chatId,
-        kind: 'lifecycle',
-        summary: '原消息已撤回，已取消防抖缓冲中的监听消息',
-      })
+      this.recallCleanup('记录防抖取消', () => this.host.store.recordEvent({
+        botId, chatId, kind: 'lifecycle', summary: '原消息已撤回，已取消防抖缓冲中的监听消息',
+      }))
     }
 
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.botId !== botId || turn.messageId !== messageId) continue
+    const pending = this.recallCleanup('读取待恢复轮次', () => this.host.store.listPendingTurns())
+    for (const turn of pending ?? []) {
+      if (!matches(turn) || this.activeTurns.has(turn.id)) continue
+      const deleted = this.recallCleanup('删除待恢复轮次', () => this.host.store.deletePendingTurn(turn.id))
+      if (!deleted) continue
       matchedAny = true
-      const hadHandoff = Boolean(turn.pendingHandoff)
-      transitionTurnLifecycle(turn, 'cancelled_recall')
-      if (hadHandoff) {
-        this.persistActiveTurn(turn)
+      if (turn.cotId && turn.cotMessageId) {
+        void closePendingTurnOrphanCot(transport, turn, 'error', '原消息已撤回，已取消执行')
       }
-      if (turn.cancelController && !turn.cancelController.signal.aborted) {
-        turn.cancelController.abort(reason)
-      }
-    }
-
-    for (const entry of [...this.inflightCancels]) {
-      if (entry.botId !== botId || entry.messageId !== messageId) continue
-      matchedAny = true
-      if (!entry.controller.signal.aborted) {
-        entry.controller.abort(reason)
-      }
-    }
-
-    const activeTurnIds = new Set(this.activeTurns.keys())
-    for (const pending of this.host.store.listPendingTurns()) {
-      if (pending.botId !== botId || pending.messageId !== messageId) continue
-      if (activeTurnIds.has(pending.id)) continue
-      matchedAny = true
-      this.host.store.deletePendingTurn(pending.id)
-      if (pending.cotId && pending.cotMessageId) {
-        void closePendingTurnOrphanCot(
-          transport,
-          pending,
-          'error',
-          '原消息已撤回，已取消执行',
-        )
-      }
-      this.host.store.recordEvent({
-        botId: pending.botId,
-        chatId: pending.chatId,
-        ...(pending.chatName ? { chatName: pending.chatName } : {}),
-        routeKey: pending.routeKey,
-        ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
-        ...(pending.traceId ? { traceId: pending.traceId } : {}),
+      this.recallCleanup('记录待恢复轮次取消', () => this.host.store.recordEvent({
+        botId, chatId: turn.chatId,
+        ...(turn.chatName ? { chatName: turn.chatName } : {}),
+        routeKey: turn.routeKey,
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+        ...(turn.traceId ? { traceId: turn.traceId } : {}),
         kind: 'lifecycle',
         summary: '原消息已撤回，已取消待恢复轮次',
-      })
+      }))
     }
 
-    if (matchedAny) {
-      this.host.ctx.logger.info(
-        `[workmate][bot=${botId}][msg=${messageId}] message recalled; cancelling in-flight turn`,
-      )
+    if (matchedAny) this.host.ctx.logger.info('[workmate] 原消息已撤回，已取消关联轮次')
+  }
+
+  private recallCleanup<T>(action: string, run: () => T): T | undefined {
+    try {
+      return run()
+    } catch {
+      // Keep processing independent cleanup steps even if storage remains read-only.
+      this.host.ctx.logger.warn(`[workmate] 原消息已撤回，${action}失败`)
     }
   }
 

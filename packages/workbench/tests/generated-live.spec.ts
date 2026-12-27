@@ -337,7 +337,7 @@ describe('published sandbox pages', () => {
       if (order === 'other bot') recall('other', 'late')
       receipt.resolve(receiptFor('late')[0]!)
       const ended = await result
-      const retired = order === 'reply first' || order === 'source'
+      const retired = order === 'reply first' || order === 'source' || order === 'other bot'
       if (retired) expect(ended).toMatchObject({ retired: true })
       expect(record).toHaveBeenCalledTimes(retired ? 0 : 1)
       expect(send).toHaveBeenCalledOnce()

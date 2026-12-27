@@ -1403,7 +1403,8 @@ it('keeps a queued claim until followup admission, retries on rejection, cancels
   expect(job.canSubmit()).toBe(false)
   expect(service.answerFromOwnerWeb(id, { skip: true }).ok).toBe(true)
   expect(host.resumeQuestion.mock.calls[1]![0].status).toBe('skipped')
-  service.cancelMatching({ botId: 'bot_alpha', messageId: 'om_ask' })
+  expect(service.cancelMatching({ botId: 'bot_alpha', chatId: 'another', messageId: 'om_ask' })).toBe(0)
+  expect(service.cancelMatching({ botId: 'bot_alpha', chatId: 'oc_team', messageId: 'om_ask' })).toBe(1)
   const second = host.resumeQuestion.mock.calls[1]![0]
   expect(second.canSubmit()).toBe(false)
   second.onAccepted()

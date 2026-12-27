@@ -1,7 +1,7 @@
 import { stripCapabilityLinks } from './capability-links.js'
 import { replyRequest } from './lark-contact-request.js'
-import type { PreviewCardReceipt } from './page-card.js'
-import type { OutboundMessageContentStore } from './outbound-card-content.js'
+import { pageRecallScope, type PreviewCardReceipt } from './page-card.js'
+import { matchesCardRecall, type CardRecallScope, type OutboundMessageContentStore } from './outbound-card-content.js'
 
 export interface CardPatchOptions {
   readonly throwOnError?: boolean
@@ -12,11 +12,13 @@ export interface CardPatchOptions {
 
 // Multiple transports can share the same cache. A newer PATCH or a recall
 // invalidates any outstanding writer for the same message.
-const updates = new WeakMap<OutboundMessageContentStore, Map<string, AbortController>>()
+interface PendingCard { update: AbortController; scope?: CardRecallScope }
+const updates = new WeakMap<OutboundMessageContentStore, Map<string, PendingCard>>()
 const MAX_PENDING = 500
 
 export function recallCard(store: OutboundMessageContentStore, id: string, bot: string, chat: string) {
-  updates.get(store)?.get(id)?.abort(new Error('卡片已撤回'))
+  const writer = updates.get(store)?.get(id)
+  if (writer && matchesCardRecall(writer.scope, bot, chat)) writer.update.abort(new Error('卡片已撤回'))
   store.recall(id, bot, chat)
 }
 
@@ -53,13 +55,14 @@ export async function confirmCardPatch(
   const update = new AbortController()
   const signal = options.signal ? AbortSignal.any([options.signal, update.signal]) : update.signal
   signal.throwIfAborted()
-  if (store.isRecalled(id)) throw Object.assign(new Error('卡片已撤回'), { code: 230006 })
+  const scope = pageRecallScope(options.pageReceipt)
+  if (store.isRecalled(id, scope)) throw Object.assign(new Error('卡片已撤回'), { code: 230006 })
 
-  const pending = updates.get(store) ?? new Map<string, AbortController>()
+  const pending = updates.get(store) ?? new Map<string, PendingCard>()
   updates.set(store, pending)
   if (pending.size >= MAX_PENDING && !pending.has(id)) throw Error('待确认卡片更新过多')
-  pending.get(id)?.abort(new Error('卡片已有更新请求'))
-  pending.set(id, update)
+  pending.get(id)?.update.abort(new Error('卡片已有更新请求'))
+  pending.set(id, { update, scope })
   const timer = setTimeout(() => update.abort(new Error('卡片更新请求已超时')), deadlineMs - Date.now())
   timer.unref?.()
   let onAbort: () => void
@@ -72,11 +75,11 @@ export async function confirmCardPatch(
     signal.throwIfAborted()
     if (Date.now() >= deadlineMs) throw Error('卡片更新请求已超时')
     checkReceipt(result, id, options.pageReceipt)
-    if (store.isRecalled(id)) throw Error('卡片更新回执已失效')
+    if (store.isRecalled(id, scope)) throw Error('卡片更新回执已失效')
     commit()
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', onAbort!)
-    if (pending.get(id) === update) pending.delete(id)
+    if (pending.get(id)?.update === update) pending.delete(id)
   }
 }

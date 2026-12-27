@@ -314,7 +314,7 @@ export class InboundTurnExecutor {
         recovery: Boolean(recovery),
         ...(replaySources ? {
           recoverySources: () => replaySources.filter(source =>
-            !this.registry.isMessageRecalled(bot.id, source.messageId)),
+            !this.registry.isMessageRecalled(bot.id, source.messageId, Date.now(), source.chatId)),
         } : {}),
       })
       const reactionId = execution && !execution.isLive()
@@ -943,7 +943,7 @@ export class InboundTurnExecutor {
     const isSelfUserCancelled = () =>
       this.registry.isSignalUserCancelled(msgCancelController.signal)
     const isSelfRecalled = () =>
-      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
+      this.registry.isMessageRecalled(bot.id, msg.messageId, Date.now(), msg.chatId) ||
       (msgCancelController.signal.aborted &&
         !this.registry.isSignalDisabled(msgCancelController.signal) &&
         !this.registry.isSignalUserCancelled(msgCancelController.signal))
