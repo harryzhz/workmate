@@ -60,7 +60,7 @@ import {
   type LarkEventScope,
 } from './lark-transport-events.js'
 import { buildLarkPostPayload } from './markdown.js'
-import { parseLarkMessageContent } from './message-parser.js'
+import { historyContent } from './history-content.js'
 import {
   InMemoryOutboundMessageContentStore,
   backfillInteractiveHistoryMessages,
@@ -1774,7 +1774,7 @@ export class LarkBotTransport {
     if (Boolean(primary.deleted) || primary.message_id !== messageId || this.isMessageRecalled(messageId)) {
       return undefined
     }
-    const rawBase = await this.formatApiMessageItem(primary)
+    const rawBase = await this.formatApiMessageItem(primary, options.includeRaw)
     const rawSubs: LarkHistoryMessage[] = []
     if (rawBase.msgType === 'merge_forward' && items.length > 1) {
       const visible = visibleHistoryItems(items.slice(1), this.outboundMessageStore)
@@ -1796,8 +1796,6 @@ export class LarkBotTransport {
             .join('\n')
         : resolvedBase.text
 
-    const body = (primary.body ?? {}) as Record<string, unknown>
-    const rawContent = typeof body.content === 'string' ? body.content : ''
     let downloaded: LarkDownloadedResource[] | undefined
 
     if (options.downloadResources && resolvedBase.resources.length > 0) {
@@ -1822,7 +1820,6 @@ export class LarkBotTransport {
       ...resolvedBase,
       text,
       ...(options.forQuote && forwardedMessageIds.length ? { forwardedMessageIds } : {}),
-      ...(options.includeRaw ? { rawContent: publicMessageBody(rawContent) } : {}),
       ...(downloaded && downloaded.length > 0 ? { downloaded } : {}),
     }
   }
@@ -1849,7 +1846,7 @@ export class LarkBotTransport {
     )
   }
 
-  private async formatApiMessageItem(item: Record<string, unknown>): Promise<LarkHistoryMessage> {
+  private async formatApiMessageItem(item: Record<string, unknown>, includeRaw = false): Promise<LarkMessageDetail> {
     const messageId = typeof item.message_id === 'string' ? item.message_id : ''
     const chatId = typeof item.chat_id === 'string' && item.chat_id ? item.chat_id : undefined
     const rootId = typeof item.root_id === 'string' && item.root_id ? item.root_id : undefined
@@ -1857,7 +1854,7 @@ export class LarkBotTransport {
     const threadId = typeof item.thread_id === 'string' && item.thread_id ? item.thread_id : undefined
     const msgType = typeof item.msg_type === 'string' ? item.msg_type : 'text'
     const body = (item.body ?? {}) as Record<string, unknown>
-    const rawContent = typeof body.content === 'string' ? body.content : ''
+    const content = typeof body.content === 'string' ? body.content : ''
     const sender = (item.sender ?? {}) as Record<string, unknown>
     const senderId = typeof sender.id === 'string' && sender.id ? sender.id : undefined
     const senderTypeRaw = typeof sender.sender_type === 'string' ? sender.sender_type : 'user'
@@ -1872,8 +1869,8 @@ export class LarkBotTransport {
       }
     })
 
-    const parsed = parseLarkMessageContent(msgType, rawContent)
-    let text = parsed.text
+    const { rawContent, text: display } = historyContent(msgType, content, senderType)
+    let text = display
     for (const m of mentions) {
       if (m.key && m.name) {
         text = text.split(m.key).join(`@${m.name}`)
@@ -1910,6 +1907,7 @@ export class LarkBotTransport {
       ...(senderName ? { senderName } : {}),
       senderType,
       msgType,
+      ...(includeRaw ? { rawContent: publicMessageBody(rawContent) } : {}),
       text: stripCapabilityLinks(text) || (resources.length > 0 ? `[${msgType}]` : ''),
       createTimeMs: Number.isFinite(createTimeMs) && createTimeMs > 0 ? createTimeMs : 0,
       resources,

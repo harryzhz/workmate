@@ -1,4 +1,4 @@
-import { publicReply, publicReplyBlocks } from '@workmate/live'
+import { pendingFence, publicReplyBlocks, trimReplyEdges } from '@workmate/live'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
@@ -70,25 +70,75 @@ export function isFeishuCardPlaceholderText(text: string): boolean {
 }
 
 function extractTextObject(value: unknown): string {
-  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'string') return value
   const rec = asRecord(value)
   if (!rec) return ''
-  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content.trim()
-  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text.trim()
+  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content
+  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text
   return ''
 }
 
-function pushFragment(chunks: string[], raw: string): void {
-  const normalized = raw.replace(/\r\n/g, '\n').trim()
-  if (!normalized) return
-  if (PURE_SEPARATOR_PATTERN.test(normalized)) return
-  if (isPlaceholderLine(normalized)) return
-  if (normalized === '(空回复)') return
-  if (chunks[chunks.length - 1] === normalized) return
-  chunks.push(normalized)
+// A caller projecting raw JSON must be able to leave all fields untouched if
+// the only fences were public examples (including four-space code blocks).
+function projectHistoryBlocks(blocks: string[]): string[] {
+  const visible = publicReplyBlocks(blocks)
+  return visible === blocks || visible[0] === blocks.join('\n') ? blocks : visible
 }
 
-function collectElementFragments(node: unknown, chunks: string[]): void {
+// Older cards joined fragments with blank lines after deduplicating adjacent
+// identical runs. Only recover a lost marker when the next part names a fence.
+export function cleanHistoryText(text: string): string {
+  if (!/[`~]/.test(text)) return text
+  const blocks = text.split(/\r?\n\r?\n/)
+  for (let i = 0; i + 1 < blocks.length; i++) {
+    const part = blocks[i]!
+    if (part !== '`' && part !== '~') continue
+    const next = blocks[i + 1]!
+    const previous = blocks[i - 1]?.split(/\r?\n/).at(-1)
+    if (previous?.endsWith(part) && /^ {0,3}(?:`+|~+)$/.test(previous)) continue
+    if (next === part || next.startsWith(part.repeat(2))) continue
+    const marker = part.repeat(next.startsWith(part) ? 2 : 3)
+    let header = marker
+    for (let j = i + 1; j < blocks.length; j++) {
+      const tail = blocks[j]!
+      if (!tail.trim()) break
+      header += tail
+      const match = pendingFence(header)
+      if (match?.at !== 0) break
+      if (match.complete) {
+        blocks[i] = marker
+        break
+      }
+    }
+  }
+  const visible = projectHistoryBlocks(blocks)
+  return visible === blocks ? text : visible.join('\n\n')
+}
+
+// Older cached content can be nested inside native fields. Scan its boundaries
+// with the rest of the card, including any enclosing public code example.
+export function cleanHistoryBlocks(blocks: string[]): string[] {
+  if (blocks.some(text => /\r?\n\r?\n/.test(text))) {
+    const combined = blocks.join('\n\n')
+    const visible = cleanHistoryText(combined)
+    if (visible !== combined) return [visible]
+  }
+  return projectHistoryBlocks(blocks)
+}
+
+type CardPart = string | string[]
+
+function readableParts(parts: string[]): string[] {
+  const result: string[] = []
+  for (const raw of parts) {
+    const text = trimReplyEdges(raw.replace(/\r\n/g, '\n'))
+    if (!text || PURE_SEPARATOR_PATTERN.test(text) || isPlaceholderLine(text) || text === '(空回复)') continue
+    if (result.at(-1) !== text) result.push(text)
+  }
+  return result
+}
+
+function collectElementFragments(node: unknown, chunks: CardPart[]): void {
   if (!node) return
   if (Array.isArray(node)) {
     for (const item of node) {
@@ -121,23 +171,23 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   if (tag === 'markdown') {
     if (typeof rec.content === 'string') {
-      pushFragment(chunks, rec.content)
+      chunks.push(rec.content)
     }
     return
   }
 
   if (tag === 'plain_text' || tag === 'lark_md') {
-    pushFragment(chunks, extractTextObject(rec))
+    chunks.push(extractTextObject(rec))
     return
   }
 
   if (tag === 'div') {
-    pushFragment(chunks, extractTextObject(rec.text))
+    chunks.push(extractTextObject(rec.text))
     if (Array.isArray(rec.fields)) {
       for (const field of rec.fields) {
         const fieldRec = asRecord(field)
         if (fieldRec) {
-          pushFragment(chunks, extractTextObject(fieldRec.text))
+          chunks.push(extractTextObject(fieldRec.text))
         }
       }
     }
@@ -146,10 +196,10 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   if (tag === 'note') {
     if (Array.isArray(rec.elements)) {
-      const noteParts: string[] = []
+      const noteParts: CardPart[] = []
       collectElementFragments(rec.elements, noteParts)
       if (noteParts.length > 0) {
-        pushFragment(chunks, noteParts.join(' '))
+        chunks.push(noteParts.flat())
       }
     }
     return
@@ -172,7 +222,7 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
     if (headerRec) {
       const panelTitle = extractTextObject(headerRec.title)
       if (panelTitle) {
-        pushFragment(chunks, panelTitle)
+        chunks.push(panelTitle)
       }
     }
     if (Array.isArray(rec.elements)) {
@@ -190,11 +240,11 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   // Fallback for Schema 1.0 or custom nested containers
   if (typeof rec.content === 'string') {
-    pushFragment(chunks, rec.content)
+    chunks.push(rec.content)
   } else if (typeof rec.text === 'string') {
-    pushFragment(chunks, rec.text)
+    chunks.push(rec.text)
   } else if (rec.text && typeof rec.text === 'object') {
-    pushFragment(chunks, extractTextObject(rec.text))
+    chunks.push(extractTextObject(rec.text))
   }
   if (Array.isArray(rec.elements)) {
     collectElementFragments(rec.elements, chunks)
@@ -217,14 +267,14 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
   const card = asRecord(parsed)
   if (!card) return ''
 
-  const chunks: string[] = []
+  const chunks: CardPart[] = []
 
   const header = asRecord(card.header)
   if (header) {
     const title = extractTextObject(header.title)
-    if (title) pushFragment(chunks, title)
+    if (title) chunks.push(title)
     const subtitle = extractTextObject(header.subtitle)
-    if (subtitle) pushFragment(chunks, subtitle)
+    if (subtitle) chunks.push(subtitle)
   }
 
   const body = asRecord(card.body)
@@ -235,9 +285,14 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
     collectElementFragments(card.elements, chunks)
   }
 
-  const joined = stripCapabilityLinks(publicReplyBlocks(chunks).join('\n\n'))
+  // Do not merge notes, trim or deduplicate identical backticks before scanning.
+  const blocks = chunks.flat()
+  const visible = cleanHistoryBlocks(blocks)
+  const parts = visible === blocks
+    ? chunks.map(part => typeof part === 'string' ? part : readableParts(part).join(' '))
+    : visible
+  const joined = stripCapabilityLinks(readableParts(parts).join('\n\n'))
     .replace(/\n{3,}/g, '\n\n')
-    .trim()
 
   if (!joined) return ''
   if (joined.length <= OUTBOUND_CARD_TEXT_MAX_CHARS) return joined
@@ -258,7 +313,7 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
 
   record(entry: OutboundMessageContentRecord): void {
     const messageId = entry.messageId?.trim()
-    const rawText = stripCapabilityLinks(entry.text.trim())
+    const rawText = stripCapabilityLinks(trimReplyEdges(entry.text))
     if (!messageId || !rawText) return
     const previous = this.entries.get(messageId)
     if (previous && (!previous.text || previous.botId !== entry.botId ||
@@ -387,6 +442,6 @@ export function backfillInteractiveHistoryMessages<
       return msg
     }
     const resolved = cached.get(msg.messageId)
-    return resolved ? { ...msg, text: stripCapabilityLinks(publicReply(resolved)) } : msg
+    return resolved ? { ...msg, text: stripCapabilityLinks(cleanHistoryText(resolved)) } : msg
   })
 }

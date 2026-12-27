@@ -76,6 +76,15 @@ describe('page publication', () => {
     }
   })
 
+  it('admits embedded raster data while refusing remote images and executable SVG data', () => {
+    const image = (src: string) => '<img alt="像素" src="' + src + '">'
+    const pixel = image('data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
+    expect(validatePage(pixel)).toBe(pixel)
+    for (const src of ['https://example.invalid/image.png', '//example.invalid/img', '/img', 'data:image/svg+xml;base64,AA==']) {
+      expect(validatePage(image(src))).toBeUndefined()
+    }
+  })
+
   it('keeps local canvas, inline SVG paint references, arrays and controls without evaluating the script', () => {
     expect(validatePage(script('const button_label = document.body.getBoundingClientRect().top'))).toBeTruthy()
     const html = '<!doctype html><html><head><style>button{color:var(--wm-accent)}</style></head>' +
@@ -103,9 +112,11 @@ it('uses a fresh bootstrap nonce per document while prohibiting other inline scr
     await serveLivePage(req, res, { origins: ['https://example.org'], service: {} as never, read: async () => ({}) })
     const nonce = html.match(/<script nonce="([\w+/=]+)" src="\/workmate-live\?client">/)?.[1]
     expect(nonce).toHaveLength(24)
-    expect(csp).toContain("default-src 'none'; script-src 'self' 'nonce-" + nonce + "'; frame-src 'none';")
-    expect(csp).toContain("connect-src 'self'")
-    expect(csp).toContain("frame-ancestors 'none'")
+    expect(csp.split('; ')).toEqual([
+      "default-src 'none'", "script-src 'self' 'nonce-" + nonce + "'", "frame-src 'none'",
+      "style-src 'unsafe-inline'", 'img-src data: blob:', 'font-src data:', "connect-src 'self'",
+      "base-uri 'none'", "frame-ancestors 'none'", "form-action 'none'",
+    ])
     return nonce
   }
   expect(await open()).not.toBe(await open())

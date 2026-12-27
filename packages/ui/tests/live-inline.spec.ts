@@ -4,8 +4,6 @@ import { expect, it, vi } from 'vitest'
 import { bridgeApi } from '../src/api.js'
 import { installLiveAnswers } from '../src/host-compat/live-answer.js'
 
-vi.mock('../src/live/LivePanel.js', () => ({ LivePanel: () => null }))
-
 it('mounts each completed program inline automatically, keeps previous results and respects session access', async () => {
   const win = createWindow('<html><body><main></main></body></html>')
   vi.stubGlobal('window', win)

@@ -120,6 +120,29 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
     }
   })
 
+  it('preserves leading indentation for public fence examples and removes split sources in old rows', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const entry = { messageId: 'example', chatId: 'room', botId: 'bot', updatedAtMs: Date.now() }
+    const bot = LarkBotConfigSchema.parse({ id: 'bot', name: 'Test', larkAppId: 'example',
+      larkAppSecret: 'sec_test', defaultWorkingDir: dir })
+    try {
+      const transport = new LarkBotTransport(bot, { onMessage() {} }, { outboundMessageStore: store.outboundCardRepo })
+      const item = { message_id: entry.messageId, chat_id: entry.chatId, msg_type: 'interactive',
+        sender: { sender_type: 'app' }, body: { content: '{}' } }
+      const get = async () => ({ code: 0, data: { items: [item] } })
+      Object.assign(transport, { client: { im: { message: { get } } } })
+      const text = '    ```workmate-page\n    公开示例\n    ```'
+      store.outboundCardRepo.record({ ...entry, text })
+      expect((await transport.getMessageDetail(entry.messageId))?.text).toBe(text)
+      store.db.prepare('UPDATE outbound_card_contents SET text = ? WHERE message_id = ?')
+        .run(['公开结论', '`', '`workmate-page', 'privateSource'].join('\n\n'), entry.messageId)
+      expect((await transport.getMessageDetail(entry.messageId))?.text).toBe('公开结论')
+    } finally {
+      store.close()
+    }
+  })
+
   it('enforces bounded 30-day retention and 5,000-row rolling cap using updated_at_ms index', () => {
     expect(OUTBOUND_CARD_MAX_ROWS).toBe(5_000)
     expect(OUTBOUND_CARD_RETENTION_MS).toBe(30 * 24 * 60 * 60 * 1000)

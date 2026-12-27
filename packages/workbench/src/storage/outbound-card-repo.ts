@@ -5,6 +5,7 @@ import {
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,
 } from '@workmate/channel-lark'
+import { trimReplyEdges } from '@workmate/live'
 import type { BridgeDatabase } from './database.js'
 
 export const OUTBOUND_CARD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
@@ -116,7 +117,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void {
     if (!this.db.isOpen) return
     const messageId = entry.messageId?.trim()
-    const rawText = stripCapabilityLinks(entry.text.trim())
+    const rawText = stripCapabilityLinks(trimReplyEdges(entry.text))
     if (!messageId || !rawText) return
 
     const botId = entry.botId?.trim() || 'unknown'
