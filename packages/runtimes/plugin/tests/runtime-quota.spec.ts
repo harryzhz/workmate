@@ -443,11 +443,16 @@ describe('Antigravity subscription quota probe & parser', () => {
     await expect(abortPending).rejects.toThrow(/fallback cancelled/)
   })
 
-  it('runAgyStatusLineFallback captures quota JSON via real PTY wrapper (with spaces in path) and cleans up on abort', async () => {
+  it.each(['commonjs', 'module'])('captures quota via real PTY and cleans up on abort under a %s package', async (parentType) => {
     if (process.platform === 'win32') return
 
     const tmp = makeTempDir('wm-pty-test ')
-    const fakeAgyPath = join(tmp, 'fake agy')
+    writeFileSync(join(tmp, 'package.json'), JSON.stringify({ type: parentType }))
+    const binDir = join(tmp, 'bin')
+    mkdirSync(binDir, { mode: 0o700 })
+    // The extensionless fake agy uses require() even under an enclosing ES module package.
+    writeFileSync(join(binDir, 'package.json'), JSON.stringify({ type: 'commonjs' }))
+    const fakeAgyPath = join(binDir, 'fake agy')
     const baseSettingsPath = join(tmp, 'base.settings.json')
     writeFileSync(baseSettingsPath, JSON.stringify({ theme: 'dark', model: 'gemini-4-neon' }))
 
@@ -490,7 +495,7 @@ describe('Antigravity subscription quota probe & parser', () => {
     })
 
     // Abort while fake agy hangs without emitting quota -> rejects promptly
-    const hangAgyPath = join(tmp, 'hang agy')
+    const hangAgyPath = join(binDir, 'hang agy')
     writeFileSync(hangAgyPath, `#!${process.execPath}\nsetTimeout(() => {}, 30000);\n`, {
       mode: 0o755,
     })
