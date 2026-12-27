@@ -111,10 +111,10 @@ export function pendingFence(text: string) {
 
 // Only the newlines inserted between logical text blocks may split a reserved
 // opener. Read across those positions for redaction, never for execution.
-function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>) {
-  const marker = raw[at]!
+function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>, deduplicated: boolean, repeated = '') {
+  const marker = repeated[0] ?? raw[at]!
   let pos = at
-  let size = 0
+  let size = repeated.length
   const advance = () => {
     pos++
     while (breaks.has(pos)) pos++
@@ -125,7 +125,13 @@ function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>) {
     // A complete outer example may contain another fence on the next line.
     if (size >= 3 && breaks.has(pos - 1) && raw.startsWith(marker.repeat(3), pos)) break
   }
-  if (size < 3) return { size, end: pos }
+  // Old caches collapsed repeated one-character fields. Only infer a
+  // missing run at an isolated field boundary followed by a full language.
+  const collapsed = size < 3
+  if (collapsed) {
+    if (!deduplicated || (at > 0 && !breaks.has(at - 1)) || !breaks.has(at + 1)) return { size, end: pos }
+    size = 3
+  }
   while (raw[pos] === ' ' || raw[pos] === '\t') advance()
   let name = ''
   while (pos < raw.length && !/\s/.test(raw[pos]!)) {
@@ -134,12 +140,12 @@ function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>) {
     advance()
     if (RESERVED_FENCES.includes(name) && breaks.has(pos - 1) && !(name === LIVE_FENCE && raw[pos] === '-')) break
   }
-  const partial = pos === raw.length && partialName(name)
+  const partial = !collapsed && !repeated && pos === raw.length && partialName(name)
   return { name: RESERVED_FENCES.includes(name) ? name : partial ? PAGE_FENCE : undefined, size, end: pos }
 }
 
 // Track enclosing Markdown fences too. A literal example inside a longer code fence is ordinary text.
-function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
+function splitAnswer(raw: string, breaks?: ReadonlySet<number>, deduplicated = false) {
   let outer: { char: string; size: number; reserved: boolean; header: string; start: number } | undefined
   let keepFrom = 0
   const visible: string[] = []
@@ -154,36 +160,49 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
   let checkedUntil = 0
   let plans = 0
   let histories = 0
-  for (const match of raw.matchAll(/^ {0,3}(`+|~+)([^\r\n]*)/gm)) {
+  let standaloneClose: { next: number; marker: string } | undefined
+  // A cached language field can immediately follow a deduplicated close/open pair.
+  const lines = deduplicated ? /^ {0,3}(`+|~+|(?=\S))([^\r\n]*)/gm : /^ {0,3}(`+|~+)([^\r\n]*)/gm
+  for (const match of raw.matchAll(lines)) {
     const [line, marker = '', rest = ''] = match
     const offset = match.index!
     const end = offset + line.length
+    const repeated = !marker && standaloneClose?.next === offset ? standaloneClose.marker : ''
+    if (!marker && !repeated) continue
+    const closes = outer && marker[0] === outer.char && marker.length >= outer.size && !rest.trim()
+    // A public example owns its closing line, never the next block's opener.
+    if (outer && !outer.reserved) {
+      if (!closes) continue
+      if (deduplicated && line === marker && breaks?.has(offset - 1) && breaks.has(end)) {
+        standaloneClose = { next: end + 1, marker }
+      }
+      outer = undefined
+      continue
+    }
     const token = fenceName(rest)
     const mayContinue = !RESERVED_FENCES.includes(token) || (token === LIVE_FENCE && raw[end + 1] === '-')
-    const scan = mayContinue && offset >= checkedUntil && breaks?.has(end)
-      ? splitOpener(raw, offset + line.indexOf(marker), breaks) : undefined
+    const scan = breaks && offset >= checkedUntil && (repeated || (mayContinue && breaks.has(end)))
+      ? splitOpener(raw, repeated ? offset : offset + line.indexOf(marker), breaks, deduplicated, repeated) : undefined
     // Skip repeated lookahead over a run of one-character marker blocks.
     if (scan) checkedUntil = scan.end
     const split = scan?.name ? scan : undefined
     if (outer) {
       if (offset < outer.start) continue
-      if (outer.reserved && (split || (marker.length >= 3 && RESERVED_FENCES.includes(token)))) {
+      if (split || (marker.length >= 3 && RESERVED_FENCES.includes(token))) {
         // Ambiguous nesting has no safe closing boundary. Hide the remaining source.
         fragmented = true
         break
       }
-      if (marker[0] !== outer.char || marker.length < outer.size || rest.trim()) continue
-      if (outer.reserved) {
-        keepFrom = end
-        if (outer.header === '```' + PAGE_FENCE && marker.length === 3) {
-          page = raw.slice(outer.start, offset).replace(/^(?:\r\n?|\n)|(?:\r\n?|\n)$/g, '')
-          pageEnd = end
-        }
-        if (outer.header === '```' + PROGRAM_FENCE) program = raw.slice(outer.start, offset).trim()
-        if (end - outer.start <= MAX_BLOCK) {
-          if (outer.header === '```' + LIVE_FENCE) base = raw.slice(outer.start, offset)
-          if (outer.header === '```' + HISTORY_FENCE) samples = raw.slice(outer.start, offset)
-        }
+      if (!closes) continue
+      keepFrom = end
+      if (outer.header === '```' + PAGE_FENCE && marker.length === 3) {
+        page = raw.slice(outer.start, offset).replace(/^(?:\r\n?|\n)|(?:\r\n?|\n)$/g, '')
+        pageEnd = end
+      }
+      if (outer.header === '```' + PROGRAM_FENCE) program = raw.slice(outer.start, offset).trim()
+      if (end - outer.start <= MAX_BLOCK) {
+        if (outer.header === '```' + LIVE_FENCE) base = raw.slice(outer.start, offset)
+        if (outer.header === '```' + HISTORY_FENCE) samples = raw.slice(outer.start, offset)
       }
       outer = undefined
       continue
@@ -194,7 +213,7 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
     const name = split?.name ?? (partial ? PAGE_FENCE : token)
     const reserved = RESERVED_FENCES.includes(name)
     if (split || partial) fragmented = true
-    outer = { char: marker[0]!, size: split?.size ?? marker.length, reserved,
+    outer = { char: (repeated || marker)[0]!, size: split?.size ?? marker.length, reserved,
       header: split ? '' : line.trim(), start: split?.end ?? end }
     if (!reserved) continue
     visible.push(raw.slice(keepFrom, offset))
@@ -251,7 +270,7 @@ export function trimReplyEdges(raw: string, trimmed = raw.trim()): string {
   return indentedExample.exec(line)?.index === 0 ? line : trimmed
 }
 
-export function projectReplyBlocks(texts: string[]): { texts: string[]; pageDetected?: boolean; program?: string } {
+function projectBlocks(texts: string[], deduplicated: boolean): { texts: string[]; pageDetected?: boolean; program?: string } {
   if (!texts.some(text => /[`~]/.test(text))) return { texts }
   const joined = texts.join('\n')
   const breaks = new Set<number>()
@@ -260,7 +279,7 @@ export function projectReplyBlocks(texts: string[]): { texts: string[]; pageDete
     offset += texts[i]!.length + 1
     breaks.add(offset)
   }
-  const answer = splitAnswer(joined, breaks)
+  const answer = splitAnswer(joined, breaks, deduplicated)
   const visible = publicText(joined, answer)
   // Do not let downstream per-block trimming promote an indented example.
   return {
@@ -270,8 +289,12 @@ export function projectReplyBlocks(texts: string[]): { texts: string[]; pageDete
   }
 }
 
-export function publicReplyBlocks(texts: string[]): string[] {
-  return projectReplyBlocks(texts).texts
+export function projectReplyBlocks(texts: string[]) {
+  return projectBlocks(texts, false)
+}
+
+export function publicReplyBlocks(texts: string[], options?: { deduplicatedMarkers?: boolean }): string[] {
+  return projectBlocks(texts, options?.deduplicatedMarkers === true).texts
 }
 
 function hasPrivateBlock({ pages, programs, plans, histories }: ReturnType<typeof splitAnswer>) {

@@ -1,4 +1,4 @@
-import { pendingFence, publicReplyBlocks, trimReplyEdges } from '@workmate/live'
+import { publicReplyBlocks, trimReplyEdges } from '@workmate/live'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
@@ -80,38 +80,17 @@ function extractTextObject(value: unknown): string {
 
 // A caller projecting raw JSON must be able to leave all fields untouched if
 // the only fences were public examples (including four-space code blocks).
-function projectHistoryBlocks(blocks: string[]): string[] {
-  const visible = publicReplyBlocks(blocks)
+function projectHistoryBlocks(blocks: string[], deduplicatedMarkers = false): string[] {
+  const visible = publicReplyBlocks(blocks, { deduplicatedMarkers })
   return visible === blocks || visible[0] === blocks.join('\n') ? blocks : visible
 }
 
-// Older cards joined fragments with blank lines after deduplicating adjacent
-// identical runs. Only recover a lost marker when the next part names a fence.
+// Only the shared scanner knows whether a marker is inside an example or
+// follows its closing line. Allow it to recover old, deduplicated fields here.
 export function cleanHistoryText(text: string): string {
   if (!/[`~]/.test(text)) return text
   const blocks = text.split(/\r?\n\r?\n/)
-  for (let i = 0; i + 1 < blocks.length; i++) {
-    const part = blocks[i]!
-    if (part !== '`' && part !== '~') continue
-    const next = blocks[i + 1]!
-    const previous = blocks[i - 1]?.split(/\r?\n/).at(-1)
-    if (previous?.endsWith(part) && /^ {0,3}(?:`+|~+)$/.test(previous)) continue
-    if (next === part || next.startsWith(part.repeat(2))) continue
-    const marker = part.repeat(next.startsWith(part) ? 2 : 3)
-    let header = marker
-    for (let j = i + 1; j < blocks.length; j++) {
-      const tail = blocks[j]!
-      if (!tail.trim()) break
-      header += tail
-      const match = pendingFence(header)
-      if (match?.at !== 0) break
-      if (match.complete) {
-        blocks[i] = marker
-        break
-      }
-    }
-  }
-  const visible = projectHistoryBlocks(blocks)
+  const visible = projectHistoryBlocks(blocks, true)
   return visible === blocks ? text : visible.join('\n\n')
 }
 

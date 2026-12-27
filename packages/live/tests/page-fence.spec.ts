@@ -75,3 +75,40 @@ describe('private page fences', () => {
     expect(projectReplyBlocks([body, over])).toEqual({ texts: [body], pageDetected: true })
   })
 })
+
+describe('adjacent public code and private source', () => {
+  it.each(RESERVED_FENCES)('keeps the complete example before every split of %s', name => {
+    for (const marker of ['`', '~']) {
+      const fence = marker.repeat(3)
+      const long = fence + marker
+      const example = [body, long + 'md', fence + name, '公开示例', fence, long].join('\n')
+      const ordinary = [body, fence + 'js', 'const n = 1', fence].join('\n')
+      const open = fence + name
+      for (const prefix of [ordinary, example]) {
+        for (let first = 1; first < open.length; first++) {
+          for (let second = first + 1; second <= open.length; second++) {
+            const parts = [open.slice(0, first), open.slice(first, second), open.slice(second)].filter(Boolean)
+            const blocks = [prefix, ...parts, html, fence, '公开尾句']
+            expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix + '\n\n公开尾句'], pageDetected: true })
+          }
+        }
+      }
+    }
+  })
+
+  it('distinguishes the close of an example from a marker still inside the example', () => {
+    const prefix = [body, '```js', 'const n = 1']
+    const split = ['``', '`workmate-page', html, '```']
+    const example = [...prefix, ...split]
+    expect(publicReplyBlocks(example)).toEqual(example)
+    const adjacent = [...example, ...split]
+    expect(projectReplyBlocks(adjacent)).toEqual({ texts: [example.join('\n')], pageDetected: true })
+    expect(projectReplyBlocks([...prefix, '```', page])).toMatchObject({ program: html })
+  })
+
+  it('keeps a long series of short literal markers intact before a separate private block', () => {
+    const prefix = ['````md', ...Array<string>(16_000).fill('`'), '````']
+    const blocks = [...prefix, '`', '`', '`workmate-page', html, '```']
+    expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix.join('\n')], pageDetected: true })
+  })
+})

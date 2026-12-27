@@ -597,14 +597,18 @@ describe('Read-only guest session viewer & RBAC policy', () => {
     ]
     const entry = { type: 'event', event: { type: 'assistant/message', seq: 5, data: { message: { content }, stream } } }
     const failed = { type: 'event', event: { type: 'assistant/attempt', seq: 4, data: { stream } } }
-    const records = [failed, entry]
+    const example = '公开示例\n```js\nconst n=1\n```'
+    const adjacent = { type: 'event', event: { type: 'assistant/message', seq: 6, data: { message: {
+      content: [example, '``', '`workmate-page', secret, '```', '公开补充'].map(text),
+    } } } }
+    const records = [failed, entry, adjacent]
     const chunk = (attemptId: string, index: number, value: string) => ({
       type: 'assistant-stream', frame: { type: 'chunk', attemptId, index, chunk: { type: 'text-delta', index: 0, text: value } },
     })
     const h = createViewerHarness({
       liveOrigin: 'https://example.org',
       sharedFetch: async request => Response.json({ type: 'server-response', result: {
-        ok: true, value: request.url.endsWith('wait') ? { output: { records } } : { records, cursor: 5 },
+        ok: true, value: request.url.endsWith('wait') ? { output: { records } } : { records, cursor: 6 },
       } }),
       streamOpen: async () => ({
         async *[Symbol.asyncIterator]() {
@@ -619,6 +623,7 @@ describe('Read-only guest session viewer & RBAC policy', () => {
           yield chunk('next', 4, '``workmate-page\n')
           yield chunk('next', 5, secret)
           yield entry
+          yield adjacent
         },
       }),
     })
@@ -639,6 +644,8 @@ describe('Read-only guest session viewer & RBAC policy', () => {
       const result = await post(LARK_VIEW_RPC_PATH, { path: '/api/' + method, envelope: { method } })
       expect(result.status).toBe(200)
       expect(result.text).toContain('公开结论')
+      expect(result.text).toContain('const n=1')
+      expect(result.text).toContain('公开补充')
       expect(result.text).not.toMatch(/workmate-pa|privateSource/)
     }
     const result = await post(LARK_VIEW_STREAM_PATH, { endpoint: 'session/follow', payload: { sessionId } })
@@ -648,7 +655,10 @@ describe('Read-only guest session viewer & RBAC policy', () => {
     expect(result.text).toContain('```js')
     expect(result.text).toContain('publicExample')
     const frames = result.text.trim().split('\n').map(line => JSON.parse(line))
-    expect(frames.at(-2).value.event.data.message.content[0].text).toBe('公开结论')
+    expect(frames.at(-3).value.event.data.message.content[0].text).toBe('公开结论')
+    for (const record of [frames[0].value.records.at(-1), frames.at(-2).value]) {
+      expect(record.event.data.message.content[0].text).toBe(example + '\n\n公开补充')
+    }
     expect(frames.map(frame => frame.value?.frame?.index).filter(Number.isInteger)).toEqual([4, 0, 1, 2, 3, 4, 5])
     expect(JSON.stringify(records)).toContain(secret)
   })

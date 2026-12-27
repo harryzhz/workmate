@@ -94,6 +94,43 @@ describe('published sandbox pages', () => {
     expect(t.liveProposal()).toBeUndefined()
   })
 
+  it.each([
+    ['``', '`workmate-page'], ['`', '``workmate-page'], ['`', '`', '`workmate-page'], ['``', '`workmate-pa', 'ge'],
+  ])('protects a split page following a public code block in progress and final delivery %#', async (...header) => {
+    const example = '公开结论\n```js\nconst n=1\n```'
+    const parts = [example, ...header.slice(0, -1), header.at(-1) + '\n<div>privateSource</div>\n```']
+    const content = parts.map(text => ({ type: 'text', text }))
+    const progress = vi.fn()
+    const tracker = new TurnFinalReplyTracker({ onIntermediate: progress })
+    const emit = (seq: number, blocks: object[]) => tracker.onEvent({
+      type: 'assistant/message', seq, data: { turn: 1, message: { content: blocks } },
+    } as never)
+    emit(5, [...content, { type: 'text', text: '公开补充' }, { type: 'tool-call' }])
+    emit(6, content)
+    await tracker.flush()
+    expect(progress.mock.calls).toEqual([[example + '\n\n公开补充']])
+    expect(tracker.result()).toBe(example)
+    expect(tracker.hasPageOutput).toBe(true)
+    expect(tracker.liveProposal()).toEqual({ seq: 6 })
+
+    const { service } = await setup()
+    const prepare = vi.spyOn(service, 'prepare')
+    for (const useCard of [false, true]) {
+      const sendReply = vi.fn<LarkBotTransport['sendReply']>().mockResolvedValue(receiptFor('reply')[0]!)
+      await deliverLive({ service, msg, session: 'session', proposal: tracker.liveProposal(), transport: { sendReply },
+        signal: new AbortController().signal, cancelled: () => false, record: vi.fn(), warn: vi.fn(),
+        empty: false, useCard, footer: { ...footer, sessionUrl: 'https://example.org/privateSession' },
+        replyMode: 'reply', text: tracker.result() })
+      expect(sendReply).toHaveBeenCalledOnce()
+      const sent = sendReply.mock.calls[0]![0]
+      const payload = JSON.stringify(useCard ? sent.card : sent.post)
+      expect(payload).toContain('const n=1')
+      expect(payload).toContain('公开结论')
+      expect(payload).not.toMatch(/privateSource|workmate-page|打开交互页|privateSession/)
+    }
+    expect(prepare).not.toHaveBeenCalled()
+  })
+
   it('keeps full text and sends one native link with no session, credentials or navigation parameters', () => {
     const id = 'a'.repeat(32)
     const { content } = buildLarkPostPayload('简短结论'.repeat(200), { page: { origin: 'https://example.org', id } }).zh_cn

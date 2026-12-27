@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { projectReplyBlocks } from '@workmate/live'
+import { recordOutboundCardMessage } from '../src/outbound-card-content.js'
 import {
-  InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport,
+  InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport, liveReplyParts, liveReplyText,
 } from '../src/index.js'
 
 const bot = LarkBotConfigSchema.parse({
@@ -27,7 +29,10 @@ function history(items: ReturnType<typeof item>[]) {
 }
 
 async function read(message: ReturnType<typeof item>) {
-  const { transport } = history([message])
+  return readHistory(history([message]).transport)
+}
+
+async function readHistory(transport: LarkBotTransport) {
   const detail = await transport.getMessageDetail('answer', { includeRaw: true })
   const quote = await transport.getMessageDetail('answer', { forQuote: true })
   const [listed] = await transport.listMessages({ chatId: room })
@@ -113,5 +118,92 @@ describe('bot history projects the private source before formatting', () => {
     expect(JSON.stringify(quote)).not.toContain(secret)
     store.recall('private', bot.id, room)
     expect(await transport.getMessageDetail('answer', { forQuote: true })).toBeUndefined()
+  })
+})
+
+describe('a split private fence immediately after a public code block', () => {
+  const example = [prefix, '```js', 'const n=1', fence].join('\n')
+  const outer = [prefix, '````md', page, '公开示例', fence, '````'].join('\n')
+  const cases = [
+    [example, '``', '`workmate-page'],
+    [outer, '`', '``workmate-page'],
+    [example, '`', '`', '`workmate-page'],
+    [outer, '`', '`', '`', 'workmate-page'],
+    [example, '```workmate-pa', 'ge'],
+  ].map(head => [...head, secret, fence, '公开补充'])
+
+  function expectPublic(texts: string[], code: string) {
+    for (const text of texts) {
+      expect(text).toContain(code)
+      expect(text).toContain('公开补充')
+      expect(text).not.toContain(secret)
+    }
+  }
+
+  it.each(cases)('keeps only public prose and examples in both Card and Post payloads %#', (...blocks) => {
+    const projected = projectReplyBlocks(blocks)
+    const text = liveReplyText(projected.texts.join('\n'))
+    for (const useCard of [true, false]) {
+      const parts = liveReplyParts(text, { bot }, useCard)
+      const wire = JSON.stringify(parts.map(part => useCard ? part.card : part.post))
+      expectPublic([wire], blocks[0] === example ? 'const n=1' : '公开示例')
+    }
+  })
+
+  it.each(cases)('protects native history fields without modifying the same user content %#', async (...blocks) => {
+    const post = JSON.stringify({ zh_cn: { content: blocks.map(text => [{ tag: 'md', text }]) } })
+    for (const [kind, input] of [['interactive', card(blocks)], ['post', post]] as const) {
+      const { texts, raw } = await read(item(kind, input))
+      expectPublic(texts, blocks[0]!)
+      expectPublic([JSON.stringify(JSON.parse(raw))], blocks[0] === example ? 'const n=1' : '公开示例')
+      const user = await read(item(kind, input, 'user'))
+      expect(user.raw).toBe(input)
+      expect(user.texts.every(text => text.includes(secret))).toBe(true)
+    }
+  })
+
+  it('recognizes a deduplicated pair of standalone closing and opening fields only in cached text', async () => {
+    const { store, transport } = history([item('interactive', '{}')])
+    for (const marker of [fence, '~~~']) {
+      const code = [prefix, marker + 'js', 'const n=1', marker]
+      const cached = [...code, 'workmate-pa', 'ge', secret, marker, '公开补充']
+      store.record({ messageId: 'answer', chatId: room, botId: bot.id, text: cached.join('\n\n'), updatedAtMs: 1 })
+      for (const visible of (await readHistory(transport)).texts) {
+        expect(visible.replace(/\n+/g, '\n')).toBe([...code, '公开补充'].join('\n'))
+      }
+      expect(projectReplyBlocks(cached).texts).toEqual(cached)
+      const literal = [...code, 'workmate-page-example', '公开补充'].join('\n\n')
+      store.record({ messageId: 'answer', chatId: room, botId: bot.id, text: literal, updatedAtMs: 2 })
+      expect((await transport.getMessageDetail('answer'))?.text).toBe(literal)
+    }
+  })
+
+  it('keeps literal fragments inside a longer example and repairs only the following old cache marker', async () => {
+    const { store, transport } = history([item('interactive', '{}')])
+    const literal = ['````md', fence, '`', '`workmate-page', '公开示例', fence, '````']
+    const text = [...literal, '`', '`workmate-page', secret, fence, '公开补充'].join('\n\n')
+    store.record({ messageId: 'answer', chatId: room, botId: bot.id, text, updatedAtMs: 1 })
+    for (const visible of (await readHistory(transport)).texts) {
+      expect(visible.replace(/\n+/g, '\n')).toBe([...literal, '公开补充'].join('\n'))
+    }
+  })
+
+  it.each(cases)('projects current and deduplicated legacy card caches before backfill %#', async (...blocks) => {
+    for (const legacy of [true, false]) {
+      const { store, transport } = history([item('interactive', '{}')])
+      const ids = { messageId: 'answer', chatId: room, botId: bot.id }
+      if (legacy) {
+        const text = blocks.filter((part, i) => part !== blocks[i - 1]).join('\n\n')
+        store.record({ ...ids, text, updatedAtMs: 1 })
+      } else {
+        recordOutboundCardMessage(store, { ...ids, rawCardContent: card(blocks) })
+        expect(store.getMany(['answer'], room).get('answer')).not.toContain(secret)
+      }
+      const { texts } = await readHistory(transport)
+      expectPublic(texts, blocks[0]!)
+      store.recall('answer', bot.id, room)
+      expect(await transport.getMessageDetail('answer', { includeRaw: true })).toBeUndefined()
+      expect(await transport.listMessages({ chatId: room })).toEqual([])
+    }
   })
 })
