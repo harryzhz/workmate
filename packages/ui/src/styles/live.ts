@@ -66,8 +66,16 @@ export const LIVE_CSS = `
 .wm-program-view { grid-area: 1 / 1; overflow: auto; padding: 4px; margin-block: -4px; }
 .wm-live.wm-program.wm-sandbox { grid-template-columns: minmax(0, 1fr); max-width: none; padding: 0; gap: 8px; }
 .wm-sandbox > .wm-page-tools { grid-area: 1 / 1; justify-self: end; }
-.wm-sandbox > .wm-program-view { grid-area: 2 / 1; padding: 0; margin: 0; overflow: visible; }
+.wm-sandbox > .wm-program-view { position: relative; grid-area: 2 / 1; padding: 0; margin: 0; overflow: visible; }
 .wm-sandbox .wm-page-options small { padding: 4px 10px; }
+.wm-stream-pulse {
+  position: absolute; inset-block-start: 8px; inset-inline-end: 8px; pointer-events: none;
+  width: 6px; height: 6px; border-radius: 50%; background: var(--live-action); opacity: .7;
+}
+@keyframes wm-stream-pulse { from { opacity: .35; } to { opacity: .9; } }
+@media (prefers-reduced-motion: no-preference) {
+  .wm-stream-pulse { animation: wm-stream-pulse 1s ease-in-out infinite alternate; }
+}
 .wm-sandbox iframe[inert] { pointer-events: none; }
 .wm-sandbox iframe { display: block; border: 0; width: 100%; height: 300px; }
 .wm-program-view:has(> :is(section,div) > h3:first-child) { grid-column: 1 / -1; }

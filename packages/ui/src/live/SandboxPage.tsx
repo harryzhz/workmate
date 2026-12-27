@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { frameDocument, type PageTheme } from './frame-document.js'
+import type { StreamingPageFrame } from '@workmate/live/stream-page'
+import { compileFrame, frameDocument, type PageTheme } from './frame-document.js'
 
 const HEARTBEAT_MS = 1000
 const WATCHDOG_MS = 3000
@@ -47,13 +48,35 @@ function watchTheme(frame: HTMLIFrameElement, changed: (theme: PageTheme) => voi
   }
 }
 
-function attachFrame(frame: HTMLIFrameElement, html: string, timeout: () => void) {
+type PageContent = { frame: StreamingPageFrame; html?: never } | { html: string; frame?: never }
+
+function attachFrame(frame: HTMLIFrameElement, html: string | undefined, timeout: () => void) {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
   let ready = false
   let lastReply = Date.now()
   let closed = false
-  // An opaque origin cannot be addressed by URL. Send only public theme values and the frame nonce.
+  let pending: object | undefined
+  let scheduled: number | undefined
+  // Only this opaque iframe can acknowledge the per-document nonce.
   const send = (body: object) => frame.contentWindow?.postMessage({ ...body, nonce }, '*')
+  function schedule() {
+    if (closed || !ready || !pending || scheduled !== undefined) return
+    scheduled = window.requestAnimationFrame(() => {
+      scheduled = undefined
+      if (!closed && pending) send(pending)
+      pending = undefined
+    })
+  }
+  function update(next: PageContent) {
+    if (closed || html !== undefined) return
+    if (next.frame) {
+      pending = { type: 'stream-frame', styles: next.frame.styles, markup: next.frame.markup }
+    } else {
+      pending = { type: 'stream-commit', ...compileFrame(next.html) }
+      html = next.html
+    }
+    schedule()
+  }
   const sync = (next: PageTheme) => {
     if (!closed && ready && JSON.stringify(theme) !== JSON.stringify(next)) {
       theme = next
@@ -71,6 +94,7 @@ function attachFrame(frame: HTMLIFrameElement, html: string, timeout: () => void
       ready = true
       lastReply = Date.now()
       sync(themes.read())
+      schedule()
     } else if (data.type === 'pong' && ready) {
       lastReply = Date.now()
     } else if (data.type === 'resize' && Number.isFinite(data.height) && data.height > 0) {
@@ -93,6 +117,8 @@ function attachFrame(frame: HTMLIFrameElement, html: string, timeout: () => void
     if (closed) return
     closed = true
     clearInterval(timer)
+    if (scheduled !== undefined) window.cancelAnimationFrame(scheduled)
+    pending = undefined
     themes.stop()
     document.removeEventListener('visibilitychange', resume)
     window.removeEventListener('message', receive)
@@ -107,25 +133,39 @@ function attachFrame(frame: HTMLIFrameElement, html: string, timeout: () => void
     stop()
     throw error
   }
-  return stop
+  return { update, stop, get html() { return html } }
 }
 
-export function SandboxPage({ html }: { html: string }) {
+export function SandboxPage(content: PageContent) {
   const ref = useRef<HTMLIFrameElement>(null)
+  const channel = useRef<ReturnType<typeof attachFrame> | null>(null)
   const [failure, fail] = useState('')
+  useLayoutEffect(() => () => {
+    channel.current?.stop()
+    channel.current = null
+  }, [failure])
   useLayoutEffect(() => {
     if (!ref.current) return
     try {
-      return attachFrame(ref.current, html, () => fail('交互脚本响应超时'))
+      if (channel.current?.html !== undefined && channel.current.html !== content.html) {
+        channel.current.stop()
+        channel.current = null
+      }
+      channel.current ??= attachFrame(ref.current, content.html, () => fail('交互脚本响应超时'))
+      channel.current.update(content)
     } catch {
+      channel.current?.stop()
       fail('交互页加载失败')
     }
-  }, [html, failure])
+  }, [content.frame, content.html, failure])
 
   if (failure) return <div className="wm-live-row" role="status">
     <small>{failure}</small>
     <button type="button" onClick={() => fail('')}>重新加载</button>
   </div>
-  return <iframe inert ref={ref} title="WorkMate 交互页" sandbox="allow-scripts" referrerPolicy="no-referrer"
-    onError={() => fail('交互页加载失败')} />
+  return <>
+    <iframe inert ref={ref} title="WorkMate 交互页" sandbox="allow-scripts" referrerPolicy="no-referrer"
+      onError={() => fail('交互页加载失败')} />
+    {content.frame && <span className="wm-stream-pulse" aria-hidden="true" />}
+  </>
 }

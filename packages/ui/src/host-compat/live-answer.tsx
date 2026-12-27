@@ -1,28 +1,15 @@
-import { useCallback, type ComponentType } from 'react'
+import { useMemo, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
-  LIVE_FENCE, RESERVED_FENCES, escapeXmlAttr, readPage, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer,
+  LIVE_FENCE, RESERVED_FENCES, escapeXmlAttr, readPage, readProgram, readLiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
 import { LivePanel } from '../live/LivePanel.js'
+import type { PageRequest } from '../live/page-access.js'
+import { compileStreamingPage, readStreamingPage, type StreamingPageFrame } from '@workmate/live/stream-page'
+import { blockText, completedNode, PREVIEW, previewDefinition, previewText, type PreviewNode, type Turn } from './page-preview.js'
 
-interface Block { kind: string; text?: string }
-interface Step {
-  turn: number
-  step: number
-  status: string
-  finalNode?: {
-    kind: string; turn: number; step: number; seq: number; messageId?: string
-    interrupted?: boolean; blocks: Block[]
-  }
-}
-interface Turn {
-  turn: number
-  status: string
-  end?: { data?: { reason?: { kind?: string } } }
-  data?: { get?: (key: string) => { closing?: Step } | undefined }
-}
 interface ChatSnapshot {
   locations: { getTurn(turn: number): readonly string[] }
   nodes: { get(key: string): {
@@ -90,27 +77,6 @@ interface Face {
   useAccess?: (key: string) => boolean
 }
 
-function blockText(blocks: Block[] | undefined) {
-  if (!Array.isArray(blocks) || blocks.length > 128) return undefined
-  let raw = ''
-  for (const block of blocks) {
-    if (block?.kind !== 'text' || typeof block.text !== 'string') continue
-    if (raw.length + block.text.length > MAX_PROGRAM_ANSWER) return undefined
-    raw += (raw ? '\n' : '') + block.text
-  }
-  return raw
-}
-
-function completedNode(turn: Turn, seq: number) {
-  if (turn?.status !== 'closed' || turn.end?.data?.reason?.kind !== 'completed') return undefined
-  const closing = turn.data?.get?.('turn-tail')?.closing
-  const node = closing?.finalNode
-  if (closing?.status !== 'settled' || node?.kind !== 'assistant' || !node.messageId ||
-      node.interrupted || node.turn !== turn.turn || node.seq !== seq ||
-      closing.turn !== turn.turn || closing.step !== node.step) return undefined
-  return node
-}
-
 function LegacyForecast({ face, raw, turn }: { face: Face; raw: string; turn: number }) {
   const prompt = face.useChat!(snapshot => questionForTurn(snapshot, turn, true))
   const allowed = face.useAccess!('session/prompt')
@@ -121,26 +87,64 @@ function LegacyForecast({ face, raw, turn }: { face: Face; raw: string; turn: nu
   return <LivePanel answer={answer} />
 }
 
-function LiveProgram({ face, seq }: { face: Face; seq: number }) {
-  const allowed = face.useAccess!('session/prompt')
-  const scope = useLiveAccess(face.access)?.scope
-  const request = useCallback((body: object, signal: AbortSignal) =>
-    bridgeApi.liveAnswer(face.sessionId, seq, body, signal), [face.sessionId, seq])
-  return allowed === true && scope ? <Program key={scope} request={request} /> : null
+interface PageProps { face: Face; seq?: number; raw?: string; handoff?: boolean }
+
+// A settled message may invalidate a preview but must never recreate one.
+// The server alone authorizes the executable page.
+function previewFrame(raw: string, handoff: boolean): StreamingPageFrame | 'rejected' | undefined {
+  const result = compileStreamingPage(raw)
+  if (handoff) return result?.kind === 'complete' ? undefined : 'rejected'
+  if (!result) return readStreamingPage(raw)?.state === 'streaming' ? undefined : 'rejected'
+  if (result.kind === 'rejected') return 'rejected'
+  return result.kind === 'complete' ? result.preview : result
 }
 
-function LiveTail(props: Face & { turn: Turn; seq: number }) {
-  const node = completedNode(props.turn, props.seq)
-  if (!node || !props.sessionId || !props.useAccess || !props.access) return null
+function AuthorizedPage({ face, seq, raw, handoff }: PageProps) {
+  const request = useMemo<PageRequest | undefined>(() => {
+    if (seq === undefined) return
+    return (body, signal) => bridgeApi.liveAnswer(face.sessionId, seq, body, signal)
+  }, [face.sessionId, seq])
+  const frame = useMemo(() => raw ? previewFrame(raw, !!handoff) : undefined, [raw, handoff])
+  if (frame === 'rejected') return null
+  return <Program request={request} preview={frame} handoff={handoff} />
+}
+
+function ScopedPage(props: PageProps) {
+  const scope = useLiveAccess(props.face.access)?.scope
+  return scope ? <AuthorizedPage {...props} key={scope} /> : null
+}
+
+function LiveProgram(props: PageProps) {
+  const allowed = props.face.useAccess!('session/prompt')
+  return allowed === true ? <ScopedPage {...props} /> : null
+}
+
+function LiveTail(props: Face & { turn: Turn; seq?: number; seat?: PreviewNode['data'] }) {
+  if (!props.sessionId || !props.useAccess || !props.access) return null
+  const { turn, seq, seat } = props
+  if (seq === undefined) {
+    const raw = seat && previewText(turn, seat.step)
+    return raw ? <LiveProgram face={props} raw={raw} /> : null
+  }
+  const node = completedNode(turn, seq)
+  if (!node) return null
   const raw = blockText(node.blocks)
   if (!raw) return null
-  // Page and JSX fences only identify the authorized server snapshot.
   if (readPage(raw) || readProgram(raw)) {
-    return <LiveProgram face={props} seq={node.seq} key={props.sessionId + ':' + node.seq} />
+    if (!seat && turn.data?.get?.(PREVIEW)?.owner?.seq === seq) return null
+    return <LiveProgram key={seat ? undefined : props.sessionId + ':' + seq}
+      face={props} seq={seq} raw={seat ? raw : undefined} handoff={!!seat} />
   }
   // v1 forecasts predate stored pages. Only the completed answer has a fixed plan.
   if (!raw.includes(LIVE_FENCE) || !props.useChat) return null
   return <LegacyForecast face={props} raw={raw} turn={node.turn} />
+}
+
+function PreviewSeat(props: Face & { node: PreviewNode }) {
+  const { data, location, visibility } = props.node
+  if (!data || visibility !== 'visible' || !location.turn) return null
+  const key = JSON.stringify([props.sessionId, location.turn.turn, data.step, data.attempt])
+  return <LiveTail {...props} key={key} turn={location.turn} seq={data.seq} seat={data} />
 }
 
 // Transform only the bridge's full prompt envelope. Never interpret quoted markup in the question.
@@ -178,4 +182,10 @@ export function installLiveAnswers(ctx: Host, readOnly: boolean) {
   const inject = (sessionId: string) => ({ sessionId, access: accessFor(sessionId) })
   const tail = 'conversation.chat.turnTail'
   ctx.slots.inject(tail, () => ctx.slots.register({ name: tail, id: 'workmate.live', inject }, LiveTail))
+  ctx.inject?.(['uiConversation'], ({ uiConversation }) => {
+    if (typeof uiConversation?.events?.register !== 'function') return
+    const name = 'conversation.chat.node'
+    ctx.slots.inject(name, () => ctx.slots.register({ name, key: PREVIEW, id: PREVIEW, inject }, PreviewSeat))
+    uiConversation.events.register(previewDefinition)
+  })
 }

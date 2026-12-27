@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
 import { projectReplyBlocks, publicReplyBlocks } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
+import { subscribeAssistantStream, type AssistantStreamOptions } from './assistant-text-stream.js'
 import {
   TurnSilenceTracker,
   isSilenceCliToolCallEvent,
@@ -201,59 +202,6 @@ function emitSessionEventForCot(
       isError: Boolean(msg?.isError || data.error),
     })
   }
-}
-
-function subscribeAssistantStreamForCot(
-  ctx: Context,
-  sessionId: string,
-  getTargetTurn: () => number | undefined,
-  canEmit: () => boolean,
-  onCotEvent: ((ev: TurnCotInputEvent) => void) | undefined,
-): (() => void) | undefined {
-  if (!onCotEvent) return undefined
-  const attempts = new Map<string, { readonly turn: number; readonly step: number }>()
-  return (
-    ctx.on as (
-      name: string,
-      listener: (payload: { readonly agent?: Agent; readonly frame?: AssistantStreamFrame }) => void,
-      options?: { readonly global?: boolean },
-    ) => () => void
-  )(
-    'agent/assistant-stream',
-    (payload) => {
-      if (!canEmit()) return
-      const streamAgent = payload?.agent
-      const frame = payload?.frame
-      if (!streamAgent || !frame || String(streamAgent.session.id) !== sessionId) return
-      if (frame.type === 'start') {
-        attempts.set(String(frame.attemptId), { turn: frame.turn, step: frame.step })
-        return
-      }
-      const meta = attempts.get(String(frame.attemptId))
-      if (frame.type === 'end') {
-        attempts.delete(String(frame.attemptId))
-        return
-      }
-      if (!meta) return
-      const targetTurn = getTargetTurn()
-      if (targetTurn === undefined || meta.turn !== targetTurn) return
-      const chunk = frame.chunk
-      if (chunk.type === 'reasoning-delta' && chunk.text) {
-        onCotEvent({
-          type: 'reasoning-delta',
-          blockKey: `${String(frame.attemptId)}:${chunk.index}`,
-          stepKey: `turn:${meta.turn}:step:${meta.step}`,
-          text: chunk.text,
-        })
-      } else if (chunk.type === 'block-end' && chunk.block.type === 'reasoning') {
-        onCotEvent({
-          type: 'reasoning-block-end',
-          blockKey: `${String(frame.attemptId)}:${chunk.index}`,
-        })
-      }
-    },
-    { global: true },
-  )
 }
 
 export type TurnDispatchedReplyKind = 'intermediate' | 'standalone'
@@ -667,7 +615,7 @@ export interface TurnStreamCompletedPayload {
   readonly silenceReason?: string
 }
 
-export interface TurnStreamCollectorOptions {
+export interface TurnStreamCollectorOptions extends AssistantStreamOptions {
   readonly ctx: Context
   readonly agent: Agent
   readonly effectName: string
@@ -683,7 +631,6 @@ export interface TurnStreamCollectorOptions {
   readonly skipFirstIntermediates?: number
   readonly onIntermediate?: (text: string) => void | Promise<void>
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
-  readonly onCotEvent?: (event: TurnCotInputEvent) => void
   readonly onActivity?: (timestampMs: number) => void
   readonly onTurnBound?: (info: { readonly turn: number; readonly userMessageId?: string }) => void
   readonly onEventSeq?: (seq: number) => void
@@ -709,7 +656,7 @@ export interface TurnStreamCollectorOptions {
  * - Event deduplication across snapshot replay and live streaming (`processedRefs` + `maxProcessedSeq`);
  * - Shutdown (`signal`) and user/recall (`cancelSignal` + fallback timer) cancellation, including
  *   immediate abort during `flushing` with 100% listener/timer cleanup;
- * - `TurnFinalReplyTracker`, `TurnSilenceTracker`, live CoT stream/event forwarding, and
+ * - `TurnFinalReplyTracker`, `TurnSilenceTracker`, live assistant stream/event forwarding, and
  *   runtime executor error banner detection.
  */
 export class TurnStreamCollector {
@@ -735,7 +682,7 @@ export class TurnStreamCollector {
   private cancelTimer: ReturnType<typeof setTimeout> | undefined
   private guardTimer: ReturnType<typeof setTimeout> | undefined
   private offEvent: (() => void) | undefined
-  private offStream: (() => void) | undefined
+  private stream: ReturnType<typeof subscribeAssistantStream>
   private offDispose: (() => void) | undefined
   private signalListenerAttached = false
   private cancelListenerAttached = false
@@ -810,6 +757,7 @@ export class TurnStreamCollector {
   private readonly onCancelSignal = (): void => {
     if (this.cancelError) return
     this.cancelError = toCancelAbortError(this.options.cancelSignal?.reason)
+    this.stream?.reset()
     if (this.phase === 'settled') return
     if (this.phase === 'flushing') {
       this.phase = 'settled'
@@ -878,11 +826,11 @@ export class TurnStreamCollector {
         // Listener may already be detached by Cordis fiber disposal.
       }
     }
-    if (this.offStream) {
-      const fn = this.offStream
-      this.offStream = undefined
+    if (this.stream) {
+      const stream = this.stream
+      this.stream = undefined
       try {
-        fn()
+        stream.dispose()
       } catch {
         // Listener may already be detached by Cordis fiber disposal.
       }
@@ -921,7 +869,7 @@ export class TurnStreamCollector {
   }
 
   /**
-   * Registers abort listeners, Cordis `session/event` & CoT stream hooks, and disposal effect.
+   * Registers abort listeners, Cordis `session/event` & assistant stream hooks, and disposal effect.
    * Returns `false` if already pre-aborted before attaching listeners.
    */
   start(config: { readonly bufferLiveEvents?: boolean } = {}): boolean {
@@ -958,12 +906,11 @@ export class TurnStreamCollector {
       { global: true },
     )
 
-    this.offStream = subscribeAssistantStreamForCot(
-      this.options.ctx,
-      this.sessionId,
-      () => (this.targetTurnConfirmed ? this.targetTurn : undefined),
-      () => this.phase === 'running' && !this.buffering && !this.isCancelled(),
-      this.options.onCotEvent,
+    this.stream = subscribeAssistantStream(
+      this.options.ctx, this.sessionId,
+      () => this.phase === 'running' && !this.buffering && !this.isCancelled() && this.targetTurnConfirmed
+        ? this.targetTurn : undefined,
+      this.options,
     )
 
     // Guard against Cordis LIFO fiber disposal detaching `ctx.on` before `turn/end`
@@ -1127,6 +1074,7 @@ export class TurnStreamCollector {
       (event.data as { readonly turn?: number } | undefined)?.turn === this.targetTurn
     if (!belongsToTargetTurn) return
     if (!this.markProcessed(event)) return
+    this.stream?.session(event)
 
     if (event.type === 'user/message') {
       if (!this.targetTurnConfirmed) {

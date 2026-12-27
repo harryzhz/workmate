@@ -7,6 +7,7 @@ import { liveEnabled } from './policy.js'
 import { answerMessages, AnswerRepository, type Answer, type PageAnswer } from './repository.js'
 import { LiveFollow, type FollowPolicy } from './follow.js'
 import { confirmedParts, pageReplyAnchor } from './audience.js'
+import { PagePublications } from './publication.js'
 import { validatePage } from './page-sandbox.js'
 
 interface Host {
@@ -22,10 +23,12 @@ const expired = { error: '交互页已失效，请重新发起 /page。', unavai
 export class LiveService {
   readonly recalls = new MessageRecalls()
   private readonly repo: AnswerRepository
+  readonly publications: PagePublications
   readonly follow: LiveFollow
 
   constructor(private readonly host: Host) {
     this.repo = new AnswerRepository(host.store.db)
+    this.publications = new PagePublications(host.signal)
     this.follow = new LiveFollow({
       policy: host.follow, repo: this.repo, origin: () => host.origin(),
       admitted: answer => {
@@ -42,9 +45,9 @@ export class LiveService {
 
   revoke(bot: string, message: string, chatId?: string) {
     const firstSeen = this.recalls.mark(bot, message, Date.now(), chatId)
-    for (const { id } of this.repo.revoke(bot, message.trim(), chatId)) {
-      this.follow.remove(String(id))
-    }
+    const { removed, chat } = this.repo.revoke(bot, message.trim(), chatId)
+    this.publications.revoke(bot, message.trim(), chat)
+    for (const { id } of removed) this.follow.remove(String(id))
     return firstSeen
   }
 
@@ -100,8 +103,16 @@ export class LiveService {
     }
   }
 
-  async owner(session: string, seq: number, body: Record<string, unknown>) {
-    return this.request(this.repo.locate(session, seq), body)
+  async owner(session: string, seq: number, body: Record<string, unknown>, signal?: AbortSignal): Promise<LiveResponse> {
+    if (this.host.signal.aborted || signal?.aborted) return expired
+    const answer = this.repo.locate(session, seq)
+    if (answer || body.op !== 'read' || body.awaitPublication !== true) return this.request(answer, body)
+    const stop = signal ? AbortSignal.any([this.host.signal, signal]) : this.host.signal
+    const outcome = await this.publications.wait(session, seq, stop)
+    if (stop.aborted || outcome === 'denied') return expired
+    const published = this.repo.locate(session, seq)
+    if (!published && outcome === 'unknown') return { unavailable: true, unpublished: true }
+    return this.request(published, body)
   }
 
   async sidebar(body: Record<string, unknown>): Promise<LiveResponse> {

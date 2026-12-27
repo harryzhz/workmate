@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { watchQuestionAdmission } from './question-admission.js'
-import type { TurnCotInputEvent } from './cot-stream-controller.js'
+import type { AssistantStreamOptions } from './assistant-text-stream.js'
 import {
   TurnStreamCollector,
   extractUserMessageText,
@@ -30,11 +30,10 @@ export {
 const DEFAULT_REATTACH_IDLE_GRACE_MS = 1_500
 const DEFAULT_REATTACH_UNBOUND_TIMEOUT_MS = 5_000
 
-export interface RunTurnOptions {
+export interface RunTurnOptions extends AssistantStreamOptions {
   readonly onLive?: (proposal: import('./turn-stream-collector.js').LiveProposal) => void
   readonly onIntermediate?: (text: string) => void | Promise<void>
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
-  readonly onCotEvent?: (event: TurnCotInputEvent) => void
   readonly onActivity?: (timestampMs: number) => void
   readonly onAdmitted?: () => void
   readonly questionCallId?: string
@@ -118,7 +117,8 @@ export function runTurnAndCollectReply(
       ...(expectedUserMessageId ? { expectedUserMessageId } : {}),
       ...(options.onIntermediate ? { onIntermediate: options.onIntermediate } : {}),
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
-      ...(options.onCotEvent ? { onCotEvent: options.onCotEvent } : {}),
+      onCotEvent: options.onCotEvent,
+      onAssistantTextDelta: options.onAssistantTextDelta,
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
       ...(options.onEventSeq ? { onEventSeq: options.onEventSeq } : {}),
@@ -268,7 +268,8 @@ export function reattachTurnAndCollectReply(
         : {}),
       ...(options.onIntermediate ? { onIntermediate: options.onIntermediate } : {}),
       ...(options.onStandaloneReply ? { onStandaloneReply: options.onStandaloneReply } : {}),
-      ...(options.onCotEvent ? { onCotEvent: options.onCotEvent } : {}),
+      onCotEvent: options.onCotEvent,
+      onAssistantTextDelta: options.onAssistantTextDelta,
       ...(options.onActivity ? { onActivity: options.onActivity } : {}),
       ...(options.onTurnBound ? { onTurnBound: options.onTurnBound } : {}),
       ...(options.onEventSeq ? { onEventSeq: options.onEventSeq } : {}),

@@ -1,4 +1,5 @@
 import { compilePage } from '@workmate/live/sandbox'
+import { streamDocument } from './stream-document.js'
 
 export type PageTheme = Record<'bg' | 'surface' | 'ink' | 'muted' | 'border' | 'accent' |
   'ok' | 'warn' | 'danger' | 'font' | 'mono', string> & {
@@ -26,14 +27,18 @@ const baseline = `
 `
 
 // The guest is a sibling function. It cannot close over the nonce, message
-// channel, watchdog state or injected theme. No string evaluation is needed.
-const bootstrap = `(theme, nonce, denied, run) => {
+// channel, watchdog state or injected theme.
+const bootstrap = `(theme, nonce, denied, run, stream) => {
+  const html = document.documentElement
+  const body = document.body
+  const csp = document.currentScript.nonce
   document.currentScript.remove()
+  let paint
   const emit = (type, height) => parent.postMessage({ type, nonce, height }, '*')
   const clock = performance.now.bind(performance)
   const blocked = new Set(denied)
   const apply = values => {
-    const style = document.documentElement.style
+    const style = html.style
     for (const [key, value] of Object.entries(values)) style.setProperty('--wm-' + key, String(value))
     style.colorScheme = values.colorScheme
     style.setProperty('--wm-color-scheme', values.colorScheme)
@@ -63,6 +68,11 @@ const bootstrap = `(theme, nonce, denied, run) => {
     event.stopImmediatePropagation()
     if (!active || event.source !== parent || event.data?.nonce !== nonce) return
     if (event.data.type === 'ping') emit('pong')
+    if (paint && (event.data.type === 'stream-frame' || event.data.type === 'stream-commit')) {
+      const update = paint
+      if (event.data.type === 'stream-commit') paint = undefined
+      update(event.data)
+    }
     if (event.data.type === 'theme') {
       apply(event.data.theme)
       dispatchEvent(new CustomEvent('wm:themechange', { detail: event.data.theme }))
@@ -80,29 +90,40 @@ const bootstrap = `(theme, nonce, denied, run) => {
   })
   const objects = Object.freeze({ entries: Object.entries, keys: Object.keys, values: Object.values,
     fromEntries: Object.fromEntries, is: Object.is, hasOwn: Object.hasOwn })
-  run(step, key, api, objects)
+  if (stream) paint = stream(csp, (activate, keys) => {
+    for (const name of keys) blocked.add(name)
+    activate(step, key, api, objects)
+  })
+  else run(step, key, api, objects)
   let ready = false
   new ResizeObserver(() => {
     if (!active) return
-    emit('resize', Math.ceil(document.body.getBoundingClientRect().height))
+    emit('resize', Math.ceil(body.getBoundingClientRect().height))
     if (!ready) { ready = true; emit('ready') }
-  }).observe(document.body)
+  }).observe(body)
 }`
 
 function json(value: unknown) {
   return JSON.stringify(value).replace(/</g, '\\u003c')
 }
 
-export function frameDocument(html: string, nonce: string, theme: PageTheme) {
+export function compileFrame(html: string) {
   const page = compilePage(html)
   if (!page) throw new Error('Invalid page')
-  // srcdoc inherits the parent's policy in addition to its own. Only the
-  // generated bootstrap gets the independent, server-issued script nonce.
+  const entry = '(__wmStep,__wmKey,window,Object)=>{\n' + page.body + '\n}'
+  return { markup: page.markup, blockedKeys: page.blockedKeys, entry }
+}
+
+export function frameDocument(html: string | undefined, nonce: string, theme: PageTheme) {
+  const page = html === undefined ? undefined : compileFrame(html)
+  const content = page?.markup ?? '<style id="wm-guest-style"></style><div id="wm-guest-root" style="display:contents"></div>'
+  const entry = page?.entry ?? 'null,' + streamDocument
+  // srcdoc inherits the parent's policy. Its script nonce is independent of the channel nonce.
   const csp = document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce
   const attribute = csp && /^[\w+/-]+=*$/.test(csp) ? ' nonce="' + csp + '"' : ''
   return '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="' + policy +
     '"><meta http-equiv="x-dns-prefetch-control" content="off"><style>' + baseline +
-    '</style></head><body>' + page.markup + '<script' + attribute + '>"use strict";(' + bootstrap +
-    ')(' + [json(theme), json(nonce), json(page.blockedKeys)].join(',') +
-    ',(__wmStep,__wmKey,window,Object)=>{\n' + page.body + '\n});</script></body></html>'
+    '</style></head><body>' + content + '<script' + attribute + '>"use strict";(' + bootstrap +
+    ')(' + [json(theme), json(nonce), json(page?.blockedKeys ?? [])].join(',') +
+    ',' + entry + ');</script></body></html>'
 }

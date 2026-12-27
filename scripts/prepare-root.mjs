@@ -36,6 +36,8 @@ const workspaceAliasPlugin = {
       ['@workmate/brand', brandHostEntry],
       ['@workmate/brand/client', brandClientEntry],
       ['@workmate/channel-lark', channelLarkEntry],
+      ['@workmate/live/stream-page', resolve(repoRoot, 'packages/live/src/stream-page.ts')],
+      ['@workmate/live/page-privacy', resolve(repoRoot, 'packages/live/src/page-privacy.ts')],
       ['@workmate/live/sandbox', resolve(repoRoot, 'packages/live/src/sandbox.ts')],
       ['@workmate/live', resolve(repoRoot, 'packages/live/src/index.ts')],
       ['@workmate/workbench/db-cli', dbCliEntry],

@@ -1,6 +1,7 @@
-import { createElement, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createElement, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { describeLive, inputLabel, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 import { usePageAccess, type PageRequest } from './page-access.js'
+import type { StreamingPageFrame } from '@workmate/live/stream-page'
 import { SandboxPage } from './SandboxPage.js'
 
 function Field({ c }: { c: Exclude<Control, { kind: 'button' }> }) {
@@ -115,26 +116,37 @@ function ExportResult({ snapshot }: { snapshot?: LiveSnapshot }) {
   </>
 }
 
-export function Program({ request, sidebarActions, initial, children }: {
-  request: PageRequest; sidebarActions?: ReactNode; initial?: LiveResponse; children?: ReactNode
+export function Program({ request, sidebarActions, initial, children, preview, handoff }: {
+  request: PageRequest | undefined; preview?: StreamingPageFrame; handoff?: boolean
+  sidebarActions?: ReactNode; initial?: LiveResponse; children?: ReactNode
 }) {
-  const { state, container, retry } = usePageAccess(request, initial)
+  const { state, container, retry } = usePageAccess(request, initial, handoff)
   const [generation, reset] = useState(0)
+  // Only this mounted instance may carry its last draft through the first
+  // read. Any result (including a retryable error) consumes that draft.
+  const [held, hold] = useState<StreamingPageFrame>()
+  useLayoutEffect(() => {
+    if (state) hold(undefined)
+    else if (!request && preview) hold(preview)
+  }, [state, request, preview])
+  if (handoff && state && 'message' in state && !state.retry) return null
+  const draft = state ? undefined : held
+  if (!request && !draft) return null
   const page = state && 'page' in state ? state.page : undefined
   const snapshot = state && 'snapshot' in state ? state.snapshot : undefined
-  return <section className={'wm-live wm-program' + (page ? ' wm-sandbox' : '')}
+  return <section className={'wm-live wm-program' + (page || draft ? ' wm-sandbox' : '')}
     ref={container} aria-label="WorkMate 交互页">
-    {(page || snapshot) && <>
-      <PageTools reset={page ? () => reset(n => n + 1) : undefined}>
+    {(page || snapshot || draft) && <>
+      {!draft && <PageTools reset={page ? () => reset(n => n + 1) : undefined}>
         {sidebarActions ?? <ExportResult snapshot={snapshot} />}
-      </PageTools>
+      </PageTools>}
       <div className="wm-program-view">
-        {page && <SandboxPage key={generation} html={page.html} />}
+        {page ? <SandboxPage key={generation} html={page.html} /> : draft && <SandboxPage key={generation} frame={draft} />}
         {snapshot && render(snapshot.tree, 'root')}
       </div>
       {children}
     </>}
-    {!state && <small>正在加载交互页…</small>}
+    {!state && !draft && <small>正在加载交互页…</small>}
     {state && 'message' in state && <div role="status" className="wm-live-row">
       <small>{state.message}</small>
       {state.retry && <button type="button" onClick={retry}>重试</button>}

@@ -247,25 +247,51 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>, legacy?: Readonl
     else histories++
   }
   visible.push(raw.slice(keepFrom))
-  return { program, programs, page, pages, pageEnd, base, samples, plans, histories, fragmented, text: visible.join('') }
+  const pageStart = outer?.header === '```' + PAGE_FENCE ? outer.start : undefined
+  return { program, programs, page, pages, pageStart, pageEnd, base, samples, plans, histories, fragmented, text: visible.join('') }
 }
 
 function fitsBytes(text: string, limit: number) {
   return text.length <= limit && new TextEncoder().encode(text).byteLength <= limit
 }
 
+function uniquePage({ pages, programs, plans, histories, text, fragmented }: ReturnType<typeof splitAnswer>) {
+  return !fragmented && pages === 1 && !programs && !plans && !histories && !!text.trim()
+}
+
 // Only a single complete, final page following public prose is a proposal.
 // The server separately validates this untrusted source before publication.
 function validPage(raw: string, answer: ReturnType<typeof splitAnswer>) {
-  const { pages, programs, plans, histories, text, fragmented, page, pageEnd } = answer
-  if (fragmented || pages !== 1 || programs || plans || histories || !text.trim() ||
-      !page.trimStart().startsWith('<') || raw.slice(pageEnd).trim()) return
+  const { page, pageEnd } = answer
+  if (!uniquePage(answer) || !page.trimStart().startsWith('<') || raw.slice(pageEnd).trim()) return
   if (fitsBytes(raw, MAX_PROGRAM_ANSWER) && fitsBytes(page, MAX_PAGE_BYTES)) return page
 }
 
 export function readPage(raw: string) {
   if (raw.length > MAX_PROGRAM_ANSWER || !raw.includes(PAGE_FENCE)) return undefined
   return validPage(raw, splitAnswer(raw))
+}
+
+// A streaming reader needs to distinguish “not a page yet” from invalidation
+// of an earlier page. The same top-level scanner owns both interpretations.
+export function inspectPageFence(raw: string) {
+  if (!fitsBytes(raw, MAX_PROGRAM_ANSWER)) return 'rejected' as const
+  if (!raw.includes('```' + PAGE_FENCE)) return
+  const answer = splitAnswer(raw)
+  if (!answer.pages) return
+  if (answer.pageStart === undefined) {
+    // A literal example can contain the complete keyword before the real
+    // opener has finished. Its redaction-only prefix is not a failed page.
+    if (answer.fragmented && !answer.pageEnd) return
+    const source = validPage(raw, answer)
+    return source ? { state: 'complete' as const, source } : 'rejected' as const
+  }
+  if (!uniquePage(answer)) return 'rejected' as const
+  // A split closing marker belongs to Markdown, not the last guest text node.
+  const source = raw.slice(answer.pageStart).replace(/^(?:\r\n?|\n)/, '').replace(/(?:\r\n?|\n) {0,3}`{0,2}$/, '')
+  if (!fitsBytes(source, MAX_PAGE_BYTES)) return 'rejected' as const
+  if (source.trim() && !source.trimStart().startsWith('<')) return 'rejected' as const
+  return { state: 'streaming' as const, source }
 }
 
 // Historical JSX is only a marker for an already-published server snapshot.

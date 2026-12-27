@@ -27,10 +27,11 @@ function fixture(legacy = false) {
   const bot = { id: 'partner', larkAppId: 'app', enabled: true, experimental: { live: true } }
   const binding = { botId: bot.id, sessionId: 'session', chatType: 'group', chatId: 'room', larkAppId: bot.larkAppId }
   const config = { origin: 'https://example.org', guest: true, secret: randomBytes(32).toString('hex') }
+  const shutdown = new AbortController()
   const host = {
     store: { db, getBot: () => bot, getEffectiveGroup: () => ({ enabled: true }),
       getBindingBySessionId: () => binding, getManagedSession: () => binding } as never,
-    signal: new AbortController().signal, origin: () => config.origin,
+    signal: shutdown.signal, origin: () => config.origin,
     follow: { secret: () => config.secret, canView: (id: string) => config.guest && id === binding.sessionId },
   }
   const service = new LiveService(host)
@@ -73,7 +74,7 @@ function fixture(legacy = false) {
   }
   const open = async ({ id, ticket }: { id?: string; ticket?: string }) =>
     service.sidebar({ op: 'follow', id, ticket })
-  return { service, publish, open, bot, binding, config, db, host }
+  return { service, publish, open, bot, binding, config, db, host, shutdown }
 }
 
 it.each([rootId, 'result-1-0'])('honors a partner recall of %s for every page reader and after restart', async id => {
@@ -449,17 +450,25 @@ it.each(['anchor', 'current', 'permission', 'key', 'leave'])(
     expect((await service.sidebar({ op: 'read', watch, view })).snapshot).toBeUndefined()
   })
 
+const awaitPage = { op: 'read', awaitPublication: true }
+
+function timedDelivery() {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  return fixture()
+}
+
 it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
   'gives each Live post its own bounded SDK deadline including the replacement tail (%s)', async mode => {
-    const { publish, service } = fixture()
+    const { publish, service } = timedDelivery()
     const text = '起点' + 'x'.repeat(mode === 'overall' ? 180000 : 8000) + '\n\n末段' + 'y'.repeat(5000)
     const record = vi.fn()
     const cancel = new AbortController()
     const deadlines: number[] = []
     const calls: SendLarkReplyOptions[] = []
     const started = Promise.withResolvers<void>()
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    onTestFinished(() => { vi.useRealTimers() })
+    const read = vi.fn()
+    void service.owner('session', 1, awaitPage).then(read)
     const run = publish(1, { text, cancel, record, send: async (args, i) => {
       calls.push(args)
       deadlines.push(args.httpDeadlineMs! - Date.now())
@@ -476,9 +485,13 @@ it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
     const outcome = run.then(() => 'ok', e => e.retired ? 'stopped' : 'unknown')
     await started.promise
     await vi.advanceTimersByTimeAsync(6000)
+    expect(read).not.toHaveBeenCalled()
     if (mode === 'stop') cancel.abort()
-    await vi.advanceTimersByTimeAsync(60000)
     if (mode === 'overall') {
+      await vi.advanceTimersByTimeAsync(53_999)
+      expect(read).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(read).toHaveBeenCalledWith(expect.objectContaining({ unavailable: true }))
       expect(await outcome).toBe('unknown')
       expect(calls).toHaveLength(15)
       expect(record).toHaveBeenCalledTimes(14)
@@ -486,6 +499,10 @@ it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
       expect(calls.at(-1)!.signal?.aborted).toBe(true)
       return
     }
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledWith(expect.objectContaining(
+      mode === 'success' ? { page: expect.objectContaining({ html: code(1) }) } : { unavailable: true }))
     expect(deadlines).toEqual(mode === 'rejected' ? [5000, 5000, 5000] : [5000, 5000])
     expect(calls[0]!.signal).not.toBe(calls[1]!.signal)
     const delivered = mode === 'success' || mode === 'rejected'
@@ -713,4 +730,176 @@ it('caps a legacy lease at the answer expiry and refuses a later heartbeat', asy
   expect(await check()).toEqual({ expires })
   vi.spyOn(Date, 'now').mockReturnValue(expires)
   expect(await check()).toMatchObject({ ended: true, unavailable: true })
+})
+
+it('hands a pending Owner preview only the exact published answer after the final receipt', async () => {
+  const { service, publish } = fixture()
+  const delivered = vi.fn()
+  const pending = service.owner('session', 2, awaitPage).then(delivered)
+  expect((await service.owner('session', 2, { op: 'read' })).unavailable).toBe(true)
+  expect((await service.owner('session', 2, { ...awaitPage, op: 'check' })).unavailable).toBe(true)
+  await publish(1)
+  expect(delivered).not.toHaveBeenCalled()
+  await publish(2)
+  await pending
+  expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ page: expect.objectContaining({ html: code(2) }) }))
+})
+
+it('cancels publication waits on disconnect and rechecks permission at handoff', async () => {
+  const { service, publish, bot } = fixture()
+  const controller = new AbortController()
+  const aborted = service.owner('session', 1, awaitPage, controller.signal)
+  controller.abort()
+  expect((await aborted).unavailable).toBe(true)
+  const revoked = service.owner('session', 2, awaitPage)
+  await publish(2, { record: () => { bot.enabled = false } })
+  expect((await revoked).unavailable).toBe(true)
+})
+
+it('bounds concurrent Owner waits and never extends missing publications', async () => {
+  const { service } = timedDelivery()
+  const read = vi.fn()
+  const disconnect = new AbortController()
+  const first = service.owner('session', 1, awaitPage, disconnect.signal)
+  for (let seq = 2; seq <= 32; seq++) void service.owner('session', seq, awaitPage).then(read)
+  expect((await service.owner('session', 33, awaitPage)).unavailable).toBe(true)
+  disconnect.abort()
+  expect((await first).unavailable).toBe(true)
+  void service.owner('session', 33, awaitPage).then(read)
+  await vi.advanceTimersByTimeAsync(4999)
+  expect(read).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(read).toHaveBeenCalledTimes(32)
+  expect(read.mock.calls.every(([reply]) => reply.unavailable && reply.unpublished)).toBe(true)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['before registration', 'during delivery'])(
+  'resolves the Owner read started %s exactly once at the end of a three-part delivery', async phase => {
+    const { service, publish } = timedDelivery()
+    const read = vi.fn()
+    const record = vi.fn()
+    const wait = () => service.owner('session', 1, awaitPage).then(read)
+    const partDelay = 2920
+    if (phase === 'before registration') {
+      void wait()
+      await vi.advanceTimersByTimeAsync(4900)
+    }
+    const run = publish(1, { record, text: '正文'.repeat(3800), send: async (_, i) => {
+      await new Promise(resolve => setTimeout(resolve, partDelay))
+      return { messageId: 'part-' + i, rootId, threadId }
+    } })
+    await vi.advanceTimersByTimeAsync(0)
+    if (phase === 'during delivery') void wait()
+    const disconnect = new AbortController()
+    const otherTab = service.owner('session', 1, awaitPage, disconnect.signal)
+    disconnect.abort()
+    expect((await otherTab).unavailable).toBe(true)
+    const unrelated = vi.fn()
+    void service.owner('other', 1, awaitPage).then(unrelated)
+    void service.owner('session', 2, awaitPage).then(unrelated)
+    await vi.advanceTimersByTimeAsync(5001)
+    expect(unrelated).toHaveBeenCalledTimes(2)
+    expect(unrelated.mock.calls.every(([reply]) => reply.unavailable)).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(3 * partDelay - 5001 - 1)
+    expect(read).not.toHaveBeenCalled()
+    expect(record.mock.calls).toEqual([['part-0'], ['part-1']])
+    expect((await service.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read.mock.calls[0]![0].page?.html).toBe(code(1))
+    expect((await run).calls).toHaveLength(3)
+    expect(record.mock.calls).toEqual([['part-0'], ['part-1'], ['part-2']])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+it.each(['cancel', 'shutdown', 'recall question', 'recall prefix', 'partner recall', 'denied', 'failed', 'wrong receipt'])(
+  'retires the pending Owner read on %s without waiting for timeout or repeating a send', async reason => {
+    const { service, publish, bot, shutdown, db } = timedDelivery()
+    const cancel = new AbortController()
+    const read = vi.fn()
+    void service.owner('session', 1, awaitPage).then(read)
+    const second = Promise.withResolvers<void>()
+    const send = vi.fn(async (_: SendLarkReplyOptions, i: number) => {
+      if (i === 1) await second.promise
+      const messageId = i === 1 && reason === 'wrong receipt' ? 'part-0' : 'part-' + i
+      return { messageId, rootId, threadId }
+    })
+    const run = publish(1, { text: '正文'.repeat(3800), cancel, send })
+    const outcome = run.then(() => 'sent', error => error)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(send).toHaveBeenCalledTimes(2)
+    if (reason === 'cancel') cancel.abort()
+    if (reason === 'shutdown') shutdown.abort()
+    if (reason === 'recall question') service.revoke('partner', rootId, 'room')
+    if (reason === 'recall prefix') service.revoke('partner', 'part-0', 'room')
+    if (reason === 'partner recall') {
+      new OutboundCardRepo(db).recall('part-0', 'other-bot', 'room')
+      service.revoke('other-bot', 'part-0')
+    }
+    if (reason === 'denied') bot.enabled = false
+    if (reason === 'failed') second.reject(Error('offline'))
+    if (reason === 'denied' || reason === 'wrong receipt') second.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(read).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unavailable: true }))
+    second.resolve()
+    expect(await outcome).toBeInstanceOf(Error)
+    const late = vi.fn()
+    void service.owner('session', 1, awaitPage).then(late)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(late).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ unavailable: true }))
+    expect(late.mock.calls[0]![0].unpublished).not.toBe(true)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+it('rejects a duplicate delivery while the first waits for its receipt without disrupting its reader', async () => {
+  const { service, publish } = timedDelivery()
+  const release = Promise.withResolvers<void>()
+  const send = vi.fn(async () => {
+    await release.promise
+    return { messageId: 'final', rootId, threadId }
+  })
+  const read = vi.fn()
+  void service.owner('session', 1, awaitPage).then(read)
+  const first = publish(1, { send })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(send).toHaveBeenCalledTimes(1)
+  const duplicate = vi.fn(async () => ({ messageId: 'duplicate', rootId, threadId }))
+  await expect(publish(1, { send: duplicate })).rejects.toMatchObject({ retired: true })
+  expect(duplicate).not.toHaveBeenCalled()
+  expect(read).not.toHaveBeenCalled()
+  release.resolve()
+  await first
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read.mock.calls[0]![0].page?.html).toBe(code(1))
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['other group', 'other private partner'])('keeps an active delivery on an unrelated recall from %s', async scope => {
+  const { service, publish, binding, db } = timedDelivery()
+  const privateChat = scope === 'other private partner'
+  if (privateChat) binding.chatType = 'p2p'
+  const release = Promise.withResolvers<void>()
+  const read = vi.fn()
+  void service.owner('session', 2, awaitPage).then(read)
+  const run = publish(2, {
+    source: privateChat ? { threadId: undefined, rootId: undefined } : undefined,
+    send: async () => {
+      await release.promise
+      return { messageId: 'final', ...(!privateChat && { threadId, rootId }) }
+    },
+  })
+  await vi.advanceTimersByTimeAsync(0)
+  new OutboundCardRepo(db).recall('source-2', 'other-bot', privateChat ? binding.chatId : 'elsewhere')
+  service.revoke('other-bot', 'source-2')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(read).not.toHaveBeenCalled()
+  release.resolve()
+  await run
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read.mock.calls[0]![0].page?.html).toBe(code(2))
+  expect(vi.getTimerCount()).toBe(0)
 })
