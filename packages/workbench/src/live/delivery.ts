@@ -1,3 +1,4 @@
+import { PAGE_DELIVERY_MS } from '@workmate/live'
 import { isLarkCardFallbackError, isLarkMessageRecalledError, isLarkRateLimitError, liveReplyParts, liveReplyText,
   type InboundLarkMessage, type LarkBotTransport, type ReplyFooterOptions,
   type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
@@ -39,7 +40,6 @@ async function prepare(input: Delivery) {
 
 const retired = () => new LiveDeliveryError('交互页已取消或失效，已停止投递', true)
 const PART_TIMEOUT_MS = 5000
-const MAX_DELIVERY_MS = 60_000
 type Part = ReturnType<typeof liveReplyParts>[number]
 
 async function sendPart(input: Delivery, part: Part, anchor: string,
@@ -80,13 +80,31 @@ async function sendPart(input: Delivery, part: Part, anchor: string,
 // Never replay an acknowledged prefix. An explicit card rejection can switch
 // the unsent suffix to post. An uncertain response stops delivery entirely.
 export async function deliverLive(input: Delivery) {
+  const { msg, proposal, service, session } = input
+  const associated = new Set([msg.messageId, pageReplyAnchor(msg, input.replyMode)])
+  const overall = Date.now() + PAGE_DELIVERY_MS
+  const tracker = service?.publications
+  const publication = proposal?.seq === undefined ? undefined
+    : tracker?.begin(session, proposal.seq, msg, associated, overall, input.signal)
+  if (publication === 'duplicate') throw retired()
+  try {
+    return await sendParts(publication ? { ...input, signal: publication.signal } : input,
+      associated, overall, publication?.finish)
+  } finally {
+    publication?.finish()
+  }
+}
+
+async function sendParts(input: Delivery, associated: Set<string>, overall: number, finish?: () => void) {
   const { msg, replyMode, service, footer } = input
   let text = input.empty ? '想用交互页探索什么？请在 /page 后写下问题。' : liveReplyText(input.text)
   let ready = await prepare(input)
-  if (!ready && !input.empty && !input.recoveredText) text += '\n\n未生成可用交互页，请补充条件后用 /page 重试。'
+  if (!ready) {
+    finish?.()
+    if (!input.empty && !input.recoveredText) text += '\n\n未生成可用交互页，请补充条件后用 /page 重试。'
+  }
   const confirmed: SendLarkReplyResult[] = []
   let anchor = pageReplyAnchor(msg, replyMode)
-  const associated = new Set([msg.messageId, anchor])
   const stopped = () => input.signal.aborted || input.cancelled() ||
     (ready ? !ready.available([...associated]) : !!service?.hasRecalled(msg, [...associated]))
   if (stopped()) throw retired()
@@ -95,7 +113,6 @@ export async function deliverLive(input: Delivery) {
   }
   try {
     const parts = liveReplyParts(text, footer, input.useCard, ready?.entry)
-    const overall = Date.now() + MAX_DELIVERY_MS
     while (parts.length) {
       if (stopped()) throw retired()
       const part = parts.shift()!
@@ -106,6 +123,7 @@ export async function deliverLive(input: Delivery) {
           const suffix = [part, ...parts].map(p => p.markdown).join('\n\n')
           parts.splice(0, parts.length, ...liveReplyParts(suffix, footer, false, ready?.entry))
         } else {
+          finish?.()
           ready = undefined
           const notice = '\n\n交互页链接发送失败，请用 /page 重试。'
           text += notice

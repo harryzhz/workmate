@@ -1,5 +1,7 @@
 export const PROGRAM_FENCE = 'workmate-live-jsx'
 export const PAGE_FORMAT = 'html-sandbox-v1'
+export const PAGE_REGISTRATION_MS = 5000
+export const PAGE_DELIVERY_MS = 60_000
 
 export function liveRequest(text: string) {
   const prefix = /^(?:[ \t]*[\r\n])* {0,3}(?:\/page(?=\s|$)|(?:交互页|交互演示)[：:])/iu.exec(text)
@@ -28,6 +30,7 @@ export interface LiveResponse {
   snapshot?: LiveSnapshot
   page?: { format: typeof PAGE_FORMAT; html: string; expires: number }
   unavailable?: boolean
+  unpublished?: boolean
   error?: string
 }
 

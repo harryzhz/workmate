@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createElement, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { describeLive, inputLabel, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
 import { usePageAccess, type PageRequest } from './page-access.js'
 import type { StreamingPageFrame } from '@workmate/live/stream-page'
@@ -116,14 +116,22 @@ function ExportResult({ snapshot }: { snapshot?: LiveSnapshot }) {
   </>
 }
 
-export function Program({ request, sidebarActions, initial, children, preview }: {
-  request: PageRequest | undefined; preview?: StreamingPageFrame
+export function Program({ request, sidebarActions, initial, children, preview, handoff }: {
+  request: PageRequest | undefined; preview?: StreamingPageFrame; handoff?: boolean
   sidebarActions?: ReactNode; initial?: LiveResponse; children?: ReactNode
 }) {
-  const { state, container, retry } = usePageAccess(request, initial)
+  const { state, container, retry } = usePageAccess(request, initial, handoff)
   const [generation, reset] = useState(0)
-  if (preview && state && 'message' in state && !state.retry) return null
-  const draft = state ? undefined : preview
+  // Only this mounted instance may carry its last draft through the first
+  // read. Any result (including a retryable error) consumes that draft.
+  const [held, hold] = useState<StreamingPageFrame>()
+  useLayoutEffect(() => {
+    if (state) hold(undefined)
+    else if (!request && preview) hold(preview)
+  }, [state, request, preview])
+  if (handoff && state && 'message' in state && !state.retry) return null
+  const draft = state ? undefined : held
+  if (!request && !draft) return null
   const page = state && 'page' in state ? state.page : undefined
   const snapshot = state && 'snapshot' in state ? state.snapshot : undefined
   return <section className={'wm-live wm-program' + (page || draft ? ' wm-sandbox' : '')}

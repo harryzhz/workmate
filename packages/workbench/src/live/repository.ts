@@ -97,12 +97,13 @@ export class AnswerRepository {
     const marker = this.db.prepare(`SELECT chat_id FROM outbound_card_contents
       WHERE message_id = ? AND text = ''`).get(message)
     const chat = chatId || marker?.chat_id || null
-    return this.db.prepare(`DELETE FROM live_answers
+    const removed = this.db.prepare(`DELETE FROM live_answers
       WHERE json_valid(payload) AND (? IS NULL OR json_extract(payload, '$.chat') = ?)
         AND (bot = ? OR (json_extract(payload, '$.group') = 1 AND json_extract(payload, '$.chat') = ?))
         AND (source = ? OR message = ?
           OR EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value = ?)
           OR EXISTS (SELECT 1 FROM json_each(payload, '$.anchors') WHERE value = ?))
       RETURNING id`).all(chat, chat, bot, marker?.chat_id ?? null, message, message, message, message)
+    return { removed, chat: chat == null ? undefined : String(chat) }
   }
 }

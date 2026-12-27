@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useState, type ComponentType } from 'react'
+import { useMemo, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
@@ -89,25 +89,24 @@ function LegacyForecast({ face, raw, turn }: { face: Face; raw: string; turn: nu
 
 interface PageProps { face: Face; seq?: number; raw?: string; handoff?: boolean }
 
+// A settled message may invalidate a preview but must never recreate one.
+// The server alone authorizes the executable page.
+function previewFrame(raw: string, handoff: boolean): StreamingPageFrame | 'rejected' | undefined {
+  const result = compileStreamingPage(raw)
+  if (handoff) return result?.kind === 'complete' ? undefined : 'rejected'
+  if (!result) return readStreamingPage(raw)?.state === 'streaming' ? undefined : 'rejected'
+  if (result.kind === 'rejected') return 'rejected'
+  return result.kind === 'complete' ? result.preview : result
+}
+
 function AuthorizedPage({ face, seq, raw, handoff }: PageProps) {
   const request = useMemo<PageRequest | undefined>(() => {
     if (seq === undefined) return
-    return (body, signal) => bridgeApi.liveAnswer(face.sessionId, seq,
-      handoff && 'op' in body && body.op === 'read' ? { ...body, awaitPublication: true } : body, signal)
-  }, [face.sessionId, seq, handoff])
-  const [frame, setFrame] = useState<StreamingPageFrame>()
-  const result = useMemo(() => raw ? compileStreamingPage(raw) : undefined, [raw])
-  useLayoutEffect(() => {
-    if (!raw) return
-    if (result?.kind === 'streaming') setFrame(result)
-    else if (result?.kind === 'complete') setFrame(result.preview)
-    else if (result?.kind === 'rejected' || readStreamingPage(raw)?.state !== 'streaming') setFrame(undefined)
-  }, [result, raw])
-  // Never run model code on the strength of a closing fence. Only the server
-  // snapshot may activate the program, even if the preview already looks complete.
-  if (result?.kind === 'rejected' || (handoff && result?.kind !== 'complete')) return null
-  if (seq === undefined && !frame) return null
-  return <Program request={request} preview={frame} />
+    return (body, signal) => bridgeApi.liveAnswer(face.sessionId, seq, body, signal)
+  }, [face.sessionId, seq])
+  const frame = useMemo(() => raw ? previewFrame(raw, !!handoff) : undefined, [raw, handoff])
+  if (frame === 'rejected') return null
+  return <Program request={request} preview={frame} handoff={handoff} />
 }
 
 function ScopedPage(props: PageProps) {

@@ -1,4 +1,5 @@
 import { createWindow } from '@mixmark-io/domino'
+import { PAGE_DELIVERY_MS, PAGE_REGISTRATION_MS, type LiveResponse } from '@workmate/live'
 import { act, createElement, type ComponentType } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { bridgeApi } from '../src/api.js'
@@ -14,10 +15,15 @@ vi.mock('../src/live/SandboxPage.js', () => ({
 
 const first = '正文\n```workmate-page\n<div>首帧</div>'
 const complete = first + '<p>末帧</p>\n```'
+const published = () => ({
+  page: { format: 'html-sandbox-v1' as const, html: '<p>已授权终稿</p>', expires: Date.now() + 60_000 },
+})
+
 let dispose: (() => void) | undefined
 afterEach(async () => {
   if (dispose) await act(dispose)
   dispose = undefined
+  vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -51,9 +57,7 @@ async function mount() {
   const root = createRoot(document.querySelector('main')!)
   dispose = () => root.unmount()
   const scope = vi.spyOn(bridgeApi, 'liveScope').mockResolvedValue({ scope: 'enabled' })
-  const read = vi.spyOn(bridgeApi, 'liveAnswer').mockResolvedValue({
-    page: { format: 'html-sandbox-v1', html: '<p>已授权终稿</p>', expires: Date.now() + 60_000 },
-  })
+  const read = vi.spyOn(bridgeApi, 'liveAnswer').mockResolvedValue(published())
   const { definition: d, renderers } = slots()
   const seat = renderers.get('conversation.chat.node')!
   const tail = renderers.get('conversation.chat.turnTail')!
@@ -85,6 +89,10 @@ async function mount() {
     const node = d.buildViewNode(context)
     if (node) current.set('chat', node)
     if (node?.data) expect(JSON.stringify(node.data)).not.toContain('首帧')
+    return render(allowed)
+  }
+  async function render(allowed: boolean) {
+    const node = current.get('chat')
     const useAccess = (name: string) => name === 'session/prompt' && allowed
     await act(async () => root.render([
       node && createElement(seat.component, { key: node.key, ...seat.props, node, useAccess }),
@@ -93,7 +101,15 @@ async function mount() {
     expect(document.querySelectorAll('iframe').length).toBeLessThanOrEqual(1)
     return document.querySelector('iframe')
   }
-  return { emit, read, scope, step, win }
+  return { emit, read, scope, step, win, render }
+}
+
+async function settle() {
+  const test = await mount()
+  const frame = await test.emit('assistant/live-chunk')
+  expect(frame).toBeTruthy()
+  expect(await test.emit('assistant/message', complete)).toBe(frame)
+  return { ...test, frame }
 }
 
 it('registers no preview or tail for read-only sessions and never requests a scope without prompt access', async () => {
@@ -165,12 +181,13 @@ it('clears on privilege loss, offline and remote revocation, even before the ans
 })
 
 it('does not keep an executable page or a loading banner if publication is denied', async () => {
-  const { emit, read } = await mount()
+  const { emit, read, win } = await mount()
   read.mockResolvedValue({ unavailable: true })
   expect(await emit('assistant/live-chunk')).toBeTruthy()
   await emit('assistant/message', complete)
   expect(await emit('turn/end', complete)).toBeFalsy()
   expect(document.querySelector('.wm-program')).toBeFalsy()
+  await act(async () => { win.dispatchEvent(new win.Event('focus')) })
   expect(read).toHaveBeenCalledTimes(1)
 })
 
@@ -183,4 +200,162 @@ it('discards a rejected final correction even when settlement and closing arrive
     blocks: [{ kind: 'text', text: invalid }] }
   expect(await emit('turn/end', invalid)).toBeFalsy()
   expect(read).not.toHaveBeenCalled()
+})
+
+it('retains the mounted preview only for the uninterrupted first read and drops it on failure', async () => {
+  const { emit, read, frame } = await settle()
+  const pending = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => pending.promise)
+  expect(await emit('turn/end', complete)).toBe(frame)
+  expect(frame?.getAttribute('data-mode')).toBe('preview')
+  const container = document.querySelector('.wm-program')
+  await act(async () => { pending.reject(new Error('unreachable')) })
+  expect(document.querySelector('iframe')).toBeFalsy()
+  const second = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => second.promise)
+  await act(async () => document.querySelector<HTMLButtonElement>('.wm-live-row button')!.click())
+  expect(document.querySelector('.wm-program')).toBe(container)
+  expect(document.querySelector('iframe')).toBeFalsy()
+  await act(async () => second.resolve(published()))
+  expect(document.querySelector('iframe')?.getAttribute('data-mode')).toBe('published')
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
+it.each(['network', 'permission', 'visibility', 'retry'])(
+  'never mounts a completed draft during %s recovery after the authorized page was removed', async reason => {
+    const { emit, read, render, win, frame } = await settle()
+    expect(await emit('turn/end', complete)).toBe(frame)
+    expect(frame?.getAttribute('data-mode')).toBe('published')
+    if (reason === 'retry') read.mockRejectedValueOnce(new Error('check failed'))
+    else read.mockResolvedValueOnce({ unavailable: true })
+    await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+    expect(document.querySelector('iframe')).toBeFalsy()
+    const next = Promise.withResolvers<LiveResponse>()
+    read.mockImplementationOnce(() => next.promise)
+    const creates = vi.spyOn(document, 'createElement')
+    if (reason === 'retry') {
+      await act(async () => document.querySelector<HTMLButtonElement>('.wm-live-row button')!.click())
+    } else if (reason === 'network') {
+      await act(async () => { win.dispatchEvent(new win.Event('offline')) })
+      await act(async () => { win.dispatchEvent(new win.Event('online')) })
+    } else if (reason === 'visibility') {
+      for (const hidden of [true, false]) {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: hidden })
+        await act(async () => { document.dispatchEvent(new win.Event('visibilitychange')) })
+      }
+    } else {
+      await render(false)
+      await render(true)
+    }
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(document.querySelector('iframe')).toBeFalsy()
+    await act(async () => next.resolve({ unavailable: true }))
+    expect(document.querySelector('.wm-program')).toBeFalsy()
+    expect(creates.mock.calls.some(([tag]) => tag === 'iframe')).toBe(false)
+  },
+)
+
+it('ignores an old successful read after losing access and waits for the new answer grant', async () => {
+  const { emit, read, render, frame } = await settle()
+  const stale = Promise.withResolvers<LiveResponse>()
+  const fresh = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => stale.promise).mockImplementationOnce(() => fresh.promise)
+  expect(await emit('turn/end', complete)).toBe(frame)
+  await render(false)
+  expect(read.mock.calls[0]![3].aborted).toBe(true)
+  expect(await render(true)).toBeFalsy()
+  await act(async () => stale.resolve(published()))
+  expect(document.querySelector('iframe')).toBeFalsy()
+  await act(async () => fresh.resolve(published()))
+  const activated = document.querySelector('iframe')
+  expect(activated).not.toBe(frame)
+  expect(activated?.getAttribute('data-mode')).toBe('published')
+})
+
+it('requires an authorized read when the seat completed without ever mounting a live preview', async () => {
+  const { emit, read } = await mount()
+  const pending = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => pending.promise)
+  expect(await emit('assistant/message', complete, false)).toBeFalsy()
+  expect(await emit('turn/end', complete)).toBeFalsy()
+  await act(async () => pending.resolve(published()))
+  expect(document.querySelector('iframe')?.getAttribute('data-mode')).toBe('published')
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+it.each([true, false])('rechecks only once on focus after the registration grace elapsed (published=%s)', async found => {
+  const { read, emit, win } = await settle()
+  const missing = { unavailable: true, unpublished: true }
+  const second = Promise.withResolvers<LiveResponse>()
+  const focus = () => act(async () => { win.dispatchEvent(new win.Event('focus')) })
+  read.mockResolvedValueOnce(missing).mockImplementationOnce(() => second.promise)
+  expect(await emit('turn/end', complete)).toBeFalsy()
+  expect(document.querySelector('.wm-program')).toBeFalsy()
+  expect(read.mock.calls[0]![2]).toEqual({ op: 'read', awaitPublication: true })
+  const creates = vi.spyOn(document, 'createElement')
+  await focus()
+  await focus()
+  expect(read.mock.calls.map(call => call[2])).toEqual([{ op: 'read', awaitPublication: true }, { op: 'read' }])
+  expect(creates.mock.calls.some(([tag]) => tag === 'iframe')).toBe(false)
+  await act(async () => second.resolve(found ? published() : missing))
+  if (found) {
+    expect(document.querySelector('iframe')?.getAttribute('data-mode')).toBe('published')
+  } else {
+    await focus()
+    expect(document.querySelector('.wm-program')).toBeFalsy()
+    expect(creates.mock.calls.some(([tag]) => tag === 'iframe')).toBe(false)
+    expect(read).toHaveBeenCalledTimes(2)
+  }
+})
+
+it('keeps the same frame through a slow delivery but limits later authority checks to eight seconds', async () => {
+  vi.useFakeTimers()
+  const { emit, read, win, frame } = await settle()
+  const pending = Promise.withResolvers<LiveResponse>()
+  const check = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => pending.promise).mockImplementationOnce(() => check.promise)
+  expect(await emit('turn/end', complete)).toBe(frame)
+  await act(async () => { await vi.advanceTimersByTimeAsync(8_800) })
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read.mock.calls[0]![3].aborted).toBe(false)
+  expect(document.querySelector('iframe')).toBe(frame)
+  expect(frame?.getAttribute('data-mode')).toBe('preview')
+  await act(async () => pending.resolve(published()))
+  expect(document.querySelector('iframe')).toBe(frame)
+  expect(frame?.getAttribute('data-mode')).toBe('published')
+  await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+  expect(read.mock.calls[1]![2]).toEqual({ op: 'check' })
+  await act(async () => { await vi.advanceTimersByTimeAsync(7_999) })
+  expect(document.querySelector('iframe')).toBe(frame)
+  await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+  expect(read.mock.calls[1]![3].aborted).toBe(true)
+  await act(async () => check.resolve({ expires: Date.now() + 60_000 }))
+  expect(document.querySelector('iframe')).toBeFalsy()
+  expect(document.querySelector('.wm-live-row button')?.textContent).toBe('重试')
+})
+
+it('clears a stalled handoff and ignores its late result after the complete request budget', async () => {
+  vi.useFakeTimers()
+  const { emit, read, frame } = await settle()
+  const pending = Promise.withResolvers<LiveResponse>()
+  read.mockImplementationOnce(() => pending.promise)
+  expect(await emit('turn/end', complete)).toBe(frame)
+  await act(async () => { await vi.advanceTimersByTimeAsync(PAGE_REGISTRATION_MS + PAGE_DELIVERY_MS + 8000) })
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(read.mock.calls[0]![3].aborted).toBe(true)
+  expect(document.querySelector('iframe')).toBeFalsy()
+  await act(async () => pending.resolve(published()))
+  expect(document.querySelector('iframe')).toBeFalsy()
+  expect(document.querySelector('.wm-live-row button')?.textContent).toBe('重试')
+})
+
+it('retires the one-off foreground check if the delivery window has already elapsed', async () => {
+  vi.useFakeTimers()
+  const { emit, read, win } = await settle()
+  read.mockResolvedValueOnce({ unavailable: true, unpublished: true })
+  expect(await emit('turn/end', complete)).toBeFalsy()
+  await act(async () => { await vi.advanceTimersByTimeAsync(PAGE_DELIVERY_MS) })
+  await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(document.querySelector('.wm-program')).toBeFalsy()
 })
