@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
@@ -670,6 +670,16 @@ export function NumberField({
   step?: number
   disabled?: boolean
 }) {
+  // Only incomplete edits stay local. Valid changes are immediately available to Save.
+  const [draft, setDraft] = useState<string | null>(null)
+  useEffect(() => setDraft(null), [value])
+
+  const finishEdit = () => {
+    const parsed = Number(draft)
+    if (draft && Number.isFinite(parsed) && parsed < min) onChange(min)
+    setDraft(null)
+  }
+
   return (
     <span className="fb-field-suffix">
       <input
@@ -678,12 +688,21 @@ export function NumberField({
         min={min}
         max={max}
         step={step}
-        value={value}
+        value={draft ?? String(value)}
         disabled={disabled}
         onChange={(e) => {
-          const parsed = Number(e.target.value)
-          const clampedMin = Math.max(min, Number.isFinite(parsed) ? parsed : min)
-          onChange(max !== undefined ? Math.min(max, clampedMin) : clampedMin)
+          const raw = e.target.value
+          const parsed = Number(raw)
+          if (!raw || !Number.isFinite(parsed) || parsed < min) {
+            setDraft(raw)
+            return
+          }
+          setDraft(null)
+          onChange(max === undefined ? parsed : Math.min(max, parsed))
+        }}
+        onBlur={finishEdit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') finishEdit()
         }}
       />
       {suffix}

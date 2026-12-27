@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_TEAM_MAX_HOPS,
-  TEAM_MAX_HOPS_OPTIONS,
+  MAX_COLLAB_HOPS,
+  MIN_COLLAB_HOPS,
   applyCollabTeamTemplateToDraft,
   applyTeamPrefixToDraftMembers,
   buildCreateCollabTeamPayload,
   buildInitialTeamDraftMembers,
+  clampCollabMaxHops,
   switchMemberDraftSource,
 } from '../src/components/collab-team-model.js'
 import type { BotRecord, CollabTeamTemplate } from '../src/types.js'
@@ -50,11 +52,15 @@ const SAMPLE_TEMPLATE: CollabTeamTemplate = {
 }
 
 describe('collab team templates UI model', () => {
-  it('offers all 30 limits, including the old non-preset values', () => {
+  it('keeps the default independent from the maximum and normalizes numeric input', () => {
+    expect(MIN_COLLAB_HOPS).toBe(1)
+    expect(MAX_COLLAB_HOPS).toBe(200)
     expect(DEFAULT_TEAM_MAX_HOPS).toBe(30)
-    expect(TEAM_MAX_HOPS_OPTIONS).toEqual(Array.from({ length: 30 }, (_, i) => ({
-      value: String(i + 1), label: `${i + 1} 轮`,
-    })))
+    expect(clampCollabMaxHops(0)).toBe(1)
+    expect(clampCollabMaxHops(31.9)).toBe(31)
+    expect(clampCollabMaxHops(201)).toBe(200)
+    expect(clampCollabMaxHops(NaN)).toBe(30)
+    expect(clampCollabMaxHops(Infinity, 4)).toBe(4)
   })
 
   it('applies template to group collab draft by matching candidate names and setting coordinator', () => {
@@ -105,6 +111,7 @@ describe('collab team templates UI model', () => {
     }
     const payload = buildCreateCollabTeamPayload(input)
     expect(buildCreateCollabTeamPayload({ ...input, maxHops: 17 }).maxHops).toBe(17)
+    expect(buildCreateCollabTeamPayload({ ...input, maxHops: 200 }).maxHops).toBe(200)
 
     expect(payload.templateId).toBe('dev-trio')
     expect(payload.teamName).toBe('Pay')

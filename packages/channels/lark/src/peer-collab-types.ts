@@ -2,8 +2,8 @@ import { z } from 'zod'
 
 export const DEFAULT_COLLAB_MAX_HOPS = 4
 export const MIN_COLLAB_MAX_HOPS = 1
-export const MAX_COLLAB_MAX_HOPS = 30
-export const DEFAULT_TEAM_MAX_HOPS = MAX_COLLAB_MAX_HOPS
+export const MAX_COLLAB_MAX_HOPS = 200
+export const DEFAULT_TEAM_MAX_HOPS = 30
 export const CollabMaxHopsSchema = z.number().int().min(MIN_COLLAB_MAX_HOPS).max(MAX_COLLAB_MAX_HOPS)
 export const DEFAULT_COLLAB_MULTI_MENTION_WAIT_SEC = 8
 export const MIN_COLLAB_MULTI_MENTION_WAIT_SEC = 3
