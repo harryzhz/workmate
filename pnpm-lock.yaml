@@ -130,6 +130,9 @@ importers:
 
   packages/runtimes/codex:
     dependencies:
+      '@workmate/live':
+        specifier: workspace:*
+        version: link:../../live
       '@workmate/runtime-shared-stdio':
         specifier: workspace:*
         version: link:../shared-stdio

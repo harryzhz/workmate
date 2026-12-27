@@ -19,6 +19,7 @@ import {
   type ThreadEffortOverride,
 } from './protocol-helpers.js'
 import { CodexStdioTransport, resolveSafeCwd } from './stdio-transport.js'
+import { summarizeTurnError } from './turn-error.js'
 import type {
   CodexAccountQuotaProbeOptions,
   CodexAccountQuotaProbeResult,
@@ -989,10 +990,8 @@ export class CodexRuntimeClient {
       const usage = turn.usage
       const interrupted = ['interrupted', 'aborted', 'cancelled', 'canceled'].includes(rawStatus)
       const failed = Boolean(payload.error) || ['failed', 'error'].includes(rawStatus)
-      const errorMessage = payload.error
-        ? typeof payload.error === 'string'
-          ? payload.error
-          : JSON.stringify(payload.error)
+      const errorMessage = failed
+        ? summarizeTurnError(payload.error, interrupted ? '运行已中断' : undefined)
         : undefined
       turn.settle({
         text: turn.text,
@@ -1018,7 +1017,7 @@ export class CodexRuntimeClient {
         text: turn.text,
         status: 'failed',
         ...(turn.usage ? { usage: turn.usage } : {}),
-        errorMessage: typeof rawErr === 'string' ? rawErr : JSON.stringify(rawErr ?? 'codex turn failed'),
+        errorMessage: summarizeTurnError(rawErr),
       })
     }
   }

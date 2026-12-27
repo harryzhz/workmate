@@ -46,6 +46,126 @@ class MockTransport implements JsonRpcTransport {
   }
 }
 
+describe('Codex terminal notifications', () => {
+  async function finish(method: string, error: unknown, status = 'failed') {
+    const events: CodexTurnEvent[] = []
+    const total = { inputTokens: 4, outputTokens: 2, totalTokens: 6 }
+    const transport = new MockTransport((msg, t) => {
+      if (msg.id === undefined) return
+      const result = msg.method === 'thread/start' ? { thread: { id: 'thread' } } : {}
+      t.emit({ id: msg.id, result })
+      if (msg.method !== 'turn/start') return
+      t.emit({ method: 'item/agentMessage/delta', params: { delta: 'partial' } })
+      t.emit({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { total } } })
+      const params = method === 'turn/completed' ? { turn: { status, error }, tokenUsage: { total } } : { error }
+      t.emit({ method, params })
+      t.emit({ method: 'turn/completed', params: { turn: { status: 'completed' }, tokenUsage: { last: total } } })
+      t.emit({ method: 'turn/error', params: { error: 'late failure' } })
+    })
+    const client = new CodexRuntimeClient({ cwd: process.cwd(), transportFactory: () => transport })
+    try {
+      await client.startOrResume()
+      const result = await client.runTurn({ text: 'test' }, { onEvent: event => events.push(event) })
+      expect(transport.sent.filter(m => m.method === 'turn/start')).toHaveLength(1)
+      expect(result).toMatchObject({ text: 'partial', usage: total })
+      expect(events.filter(e => e.type === 'usage')).toEqual([{ type: 'usage', usage: total }])
+      return result
+    } finally {
+      await client.close()
+    }
+  }
+
+  it.each(['turn/completed', 'turn/failed', 'turn/error'])('summarizes %s without exposing diagnostics', async method => {
+    const body = { error: { code: 'InvalidParameter', message: 'Invalid input format', data: 'PRIVATE_DATA' } }
+    const result = await finish(method, {
+      message: 'unexpected status 400 Bad Request: ' + JSON.stringify(body) + ', url: https://example.com/PRIVATE_URL',
+      additionalDetails: 'PRIVATE_DETAILS',
+      stack: 'PRIVATE_STACK',
+    })
+    expect(result).toMatchObject({ status: 'failed', errorMessage: 'HTTP 400 · InvalidParameter · Invalid input format' })
+    expect(await finish(method, 'upstream timed out')).toMatchObject({ status: 'failed', errorMessage: 'upstream timed out' })
+    expect(await finish(method, undefined)).toMatchObject({ status: 'failed', errorMessage: '运行时执行失败' })
+  })
+
+  it('keeps trustworthy status and category fields across JSON layers', async () => {
+    const error = {
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+      message: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Too many requests', request: 'PRIVATE' } }),
+    }
+    expect(await finish('turn/completed', error, 'completed')).toMatchObject({
+      status: 'failed', errorMessage: 'HTTP 429 · rate_limit_error · Too many requests',
+    })
+    const nested = { status_code: '503', error: { message: 'Service unavailable', headers: 'PRIVATE' } }
+    expect((await finish('turn/error', JSON.stringify(nested))).errorMessage).toBe('HTTP 503 · Service unavailable')
+  })
+
+  it.each([
+    null, {}, false, { status: 'success' }, { message: ['PRIVATE'] }, { message: { data: 'PRIVATE' } },
+    { message: '  ' }, '{"message":"PRIVATE"', '[{"message":"PRIVATE"}]',
+    { message: '{"message":"PRIVATE' + 'x'.repeat(10_000) + '"}' },
+    Array.from({ length: 12 }).reduce<unknown>(error => ({ error }), 'PRIVATE'),
+  ])('fails safely on absent or malformed data %#', async error => {
+    expect(await finish('turn/failed', error)).toMatchObject({ status: 'failed', errorMessage: '运行时执行失败' })
+  })
+
+  it.each([
+    'Invalid input\n    at PRIVATE (source:1:2)',
+    'Invalid input\rPRIVATE', 'Invalid input\u2028PRIVATE',
+    'Invalid input, request body: {"message":"PRIVATE"}',
+    'Invalid input; stack: PRIVATE', 'Invalid input request_id=PRIVATE',
+    'Invalid input Authorization: Bearer PRIVATE', 'Invalid input api_key="PRIVATE DATA"',
+    'Invalid input Cookie: session=PRIVATE', 'Invalid input access_token=PRIVATE',
+    'Invalid input https://example.com/PRIVATE?key=PRIVATE',
+    'Invalid input /Users/demo/PRIVATE', 'Invalid input PRIVATE@example.com',
+    'Invalid input sk-PRIVATE', 'Invalid input sk-PRIVATEabcdefghijk', 'Invalid input at PRIVATE (source.js:1:2)',
+    'Invalid input; trace: PRIVATE', 'Invalid input; client_secret: PRIVATE',
+    'Invalid input accessToken: PRIVATE', 'Invalid input refresh_token: PRIVATE', 'Invalid input X-Api-Key: PRIVATE',
+    'Invalid input password: PRIVATE', 'Invalid input, request: PRIVATE',
+    'Invalid input\\n    at PRIVATE (source.js:1:2)',
+  ])('keeps the reason and drops unsafe text %#', async message => {
+    const result = await finish('turn/error', { code: 'token=PRIVATE', message, additionalDetails: 'PRIVATE' })
+    expect(result.errorMessage).toContain('Invalid input')
+    expect(result.errorMessage).not.toMatch(/PRIVATE|[\r\n\u2028]|example\.com|Users|abcdefghijk/)
+  })
+
+  it('distinguishes an embedded upstream error from a request dump', async () => {
+    const json = JSON.stringify({ message: 'Invalid input', code: 'BadInput' })
+    const wrapped = await finish('turn/error', 'upstream error: ' + json)
+    expect(wrapped.errorMessage).toBe('BadInput · Invalid input')
+    const request = await finish('turn/error', 'HTTP 400 request body: ' + json)
+    expect(request.errorMessage).toBe('HTTP 400')
+    const plain = await finish('turn/failed', { error: false, message: 'ECONNRESET' })
+    expect(plain.errorMessage).toBe('ECONNRESET')
+  })
+
+  it('preserves safe request reasons and ignores private metadata even in the category field', async () => {
+    const error = { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid request: field X is required' }
+    const result = await finish('turn/error', error)
+    expect(result.errorMessage).toBe('HTTP 400 · INVALID_ARGUMENT · Invalid request: field X is required')
+    const metadata = { code: 'sk-test', type: 'request_id', message: 'HTTP 401\nPRIVATE' }
+    expect((await finish('turn/failed', metadata)).errorMessage).toBe('HTTP 401')
+  })
+
+  it('bounds long messages, keeps the HTTP status and never splits a surrogate pair', async () => {
+    const error = { status: 400, message: 'Invalid input ' + '🌙'.repeat(10_000) }
+    const { errorMessage } = await finish('turn/error', error)
+    expect(errorMessage).toMatch(/^HTTP 400 · Invalid input .+…$/)
+    expect(errorMessage!.length).toBeLessThanOrEqual(240)
+    expect(errorMessage).not.toMatch(/[\uD800-\uDFFF]/u)
+  })
+
+  it('preserves successful completion and gives interruption priority over sanitized errors', async () => {
+    const success = await finish('turn/completed', undefined, 'completed')
+    expect(success.status).toBe('completed')
+    expect(success).not.toHaveProperty('errorMessage')
+    const error = { message: 'Stopped', additionalDetails: 'PRIVATE' }
+    expect(await finish('turn/completed', error, 'cancelled')).toMatchObject({
+      status: 'interrupted', errorMessage: 'Stopped',
+    })
+    expect(await finish('turn/aborted', error)).not.toHaveProperty('errorMessage')
+  })
+})
+
 describe('CodexRuntimeClient', () => {
   it('streams reasoning, tool execution, usage, and text in a normal turn', async () => {
     const transport = new MockTransport((msg, t) => {
