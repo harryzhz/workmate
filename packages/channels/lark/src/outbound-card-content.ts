@@ -1,3 +1,4 @@
+import { publicReply, publicReplyBlocks } from '@workmate/live'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
@@ -234,7 +235,7 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
     collectElementFragments(card.elements, chunks)
   }
 
-  const joined = stripCapabilityLinks(chunks.join('\n\n'))
+  const joined = stripCapabilityLinks(publicReplyBlocks(chunks).join('\n\n'))
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 
@@ -386,6 +387,6 @@ export function backfillInteractiveHistoryMessages<
       return msg
     }
     const resolved = cached.get(msg.messageId)
-    return resolved ? { ...msg, text: stripCapabilityLinks(resolved) } : msg
+    return resolved ? { ...msg, text: stripCapabilityLinks(publicReply(resolved)) } : msg
   })
 }

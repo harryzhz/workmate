@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LiveResponse, LiveSnapshot } from '@workmate/live'
+import type { LiveResponse } from '@workmate/live'
 import { Program } from './Program.js'
 
 async function post(body: object, signal: AbortSignal): Promise<LiveResponse> {
@@ -52,7 +52,7 @@ function CopyAnswer({ id, share }: {
 export function Sidebar({ id, ticket }: { id: string; ticket?: string }) {
   const [watch, setWatch] = useState<Watch>()
   const [opening, setOpening] = useState(!!ticket)
-  const [selected, select] = useState<{ view: string; initial: LiveSnapshot }>()
+  const [selected, select] = useState<{ view: string; initial: LiveResponse }>()
   const view = selected?.view
   const switching = useRef<AbortController | undefined>(undefined)
   const [next, offer] = useState<string>()
@@ -109,7 +109,7 @@ export function Sidebar({ id, ticket }: { id: string; ticket?: string }) {
       setWatch({ key: ready.watch, expires: watch.expires })
       editing.current = false
       offer(undefined)
-      select({ view: candidate, initial: ready.snapshot })
+      select({ view: candidate, initial: ready })
     } catch {
       // A failed switch leaves the active result and all drafts mounted.
       if (!controller.signal.aborted) offer(candidate)
@@ -118,12 +118,11 @@ export function Sidebar({ id, ticket }: { id: string; ticket?: string }) {
     }
   }, [watch, view, end])
   const request = useCallback(async (body: object, signal: AbortSignal) => {
-    if ('op' in body && body.op === 'reset') editing.current = true
     const target = watch ? { watch: watch.key, view } : { id }
     const result = await post({ ...body, ...target }, signal)
     if (signal.aborted || !watch) return result
     if (result.ended) end()
-    else if ('op' in body && body.op === 'read') {
+    else if ('op' in body && (body.op === 'read' || body.op === 'check')) {
       const focused = document.activeElement?.closest('.wm-program')
       if (result.next && !pinned.current && !editing.current && !focused && !document.hidden) switchTo(result.next)
       else offer(result.next)

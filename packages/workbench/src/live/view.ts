@@ -14,7 +14,8 @@ const layout = new Map<string, RegExp>([
   ['textAlign', /^(left|right|start|center|end)$/],
   ['fontWeight', /^(normal|bold|[1-9]00)$/],
 ])
-const invalid = (): never => { throw Error('Invalid Live view') }
+class InvalidSnapshot extends Error {}
+const invalid = (): never => { throw new InvalidSnapshot('Invalid legacy page snapshot') }
 
 const paint = /^(?:none|currentColor|transparent|#[\da-f]{3,4}|#[\da-f]{6}|#[\da-f]{8})$/i
 const alpha = /^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?|\.\d{1,6})$/
@@ -90,42 +91,50 @@ function control(tag: string, p: Record<string, unknown>, children: LiveNode[], 
       typeof label !== 'string' || !label.trim() || label.length > 60 ||
       children.some(n => typeof n !== 'string')) return invalid()
   seen.add(id)
-  const base = { id, label, disabled: p.disabled === true }
+  const base = { id, label, disabled: true }
   if (tag === 'button') return { ...base, kind: 'button',
-    ...(p.variant === 'primary' ? { primary: true } : {}),
+    ...(p.primary === true ? { primary: true } : {}),
     ...(typeof p.selected === 'boolean' ? { selected: p.selected } : {}) }
-  if (p.type !== 'range' && p.type !== 'number') return invalid()
-  const c = { ...base, ...(p.unit ? { unit: caption(p.unit, 16) } : {}), kind: p.type, min: Number(p.min), max: Number(p.max),
-    step: Number(p.step), value: Number(p.value) } as const
+  if (p.kind !== 'range' && p.kind !== 'number') return invalid()
+  const { min, max, step, value } = p
+  if (typeof min !== 'number' || typeof max !== 'number' || typeof step !== 'number' || typeof value !== 'number') return invalid()
+  const c = { ...base, ...(p.unit ? { unit: caption(p.unit, 16) } : {}), kind: p.kind, min, max, step, value } as const
   if (![c.min, c.max, c.step, c.value].every(v => Number.isFinite(v) && Math.abs(v) <= 1e12) ||
       c.step <= 0 || c.max <= c.min || !validInput(c, c.value)) return invalid()
   return c
 }
 
-// Project only platform-owned fields, even if guest code has replaced JSON.stringify.
-export function validateView(raw: unknown, initial: boolean): LiveNode {
+// Read only the already-rendered legacy tree. Never restore the program or apply its state.
+export function legacySnapshot(raw: unknown): LiveNode | undefined {
   const seen = new Set<string>()
   let remaining = 256
   let textBudget = 6000
   function visit(value: unknown, depth: number, svg: boolean): LiveNode {
     if (--remaining < 0 || depth > 12) return invalid()
-    if (typeof value === 'string' || typeof value === 'number') {
-      textBudget -= String(value).length
-      return textBudget >= 0 ? String(value) : invalid()
+    if (typeof value === 'string') {
+      textBudget -= value.length
+      return textBudget >= 0 ? value : invalid()
     }
     if (!value || typeof value !== 'object') return invalid()
-    const { tag, children, props } = value as Record<string, unknown>
+    const { tag, children, attrs, style, control: saved } = value as Record<string, unknown>
     if (typeof tag !== 'string' || !(svg ? graphics : elements).has(tag) ||
-        !Array.isArray(children) || !props || typeof props !== 'object') return invalid()
-    const p = props as Record<string, unknown>
+        !Array.isArray(children) || !attrs || typeof attrs !== 'object') return invalid()
     const graphic = svg || tag === 'svg'
     const items = children.map(c => visit(c, depth + 1, graphic))
-    const attrs = presentation(tag, p, items, graphic)
-    const style = p.style && typeof p.style === 'object' ? attributes(p.style as Record<string, unknown>, false) : {}
-    return { tag, children: items, attrs, style, ...(['button', 'input'].includes(tag)
-      ? { control: control(tag, p, items, seen) } : {}) }
+    const node: Exclude<LiveNode, string> = {
+      tag, children: items, attrs: presentation(tag, attrs as Record<string, unknown>, items, graphic),
+      style: style && typeof style === 'object' ? attributes(style as Record<string, unknown>, false) : {},
+    }
+    if (tag === 'button' || tag === 'input') {
+      if (!saved || typeof saved !== 'object') return invalid()
+      node.control = control(tag, saved as Record<string, unknown>, items, seen)
+    }
+    return node
   }
-  const tree = visit(raw, 0, false)
-  if (initial && !seen.size) return invalid()
-  return tree
+  try {
+    return visit(raw, 0, false)
+  } catch (error) {
+    if (!(error instanceof InvalidSnapshot)) throw error
+    return undefined
+  }
 }

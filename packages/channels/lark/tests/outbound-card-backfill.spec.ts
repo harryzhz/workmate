@@ -420,6 +420,17 @@ describe('Feishu history and PATCH receipts', () => {
     expect((await transport.listMessages({ chatId: 'oc_team' }))[0]?.text).toBe('')
   })
 
+  it('removes fragmented page sources at card extraction and on reads from an older cache', async () => {
+    const elements = ['公开结论', '```workmate-pa', 'ge', '<div>privateSource</div>']
+      .map(content => ({ tag: 'markdown', content }))
+    expect(extractInteractiveCardMarkdown(JSON.stringify({ body: { elements } }))).toBe('公开结论')
+    const entry = item('old-page')
+    const { store, transport } = fixture([entry])
+    vi.spyOn(store, 'getMany').mockReturnValue(new Map([['old-page', '公开结论\n```workmate-page\n<script>privateSource()']]))
+    expect((await transport.getMessageDetail('old-page'))?.text).toBe('公开结论')
+    expect((await transport.listMessages({ chatId: entry.chat_id }))[0]?.text).toBe('公开结论')
+  })
+
   it('keeps public links but strips page, follow and session grants from post history, raw replies, cache and logs', async () => {
     const page = 'https://example.org/workmate-live#grantMarker~followMarker'
     const viewer = 'https://example.org/api/workmate/open?session=grantMarker&ticket=grantMarker'

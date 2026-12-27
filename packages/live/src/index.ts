@@ -2,11 +2,13 @@ import { verifiedSamples } from './samples.js'
 export * from './program.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 import { PROGRAM_FENCE } from './program.js'
+export const PAGE_FENCE = 'workmate-page'
 export const LIVE_FENCE = 'workmate-live'
 export const HISTORY_FENCE = 'workmate-history'
 export const LIMIT = { backlog: 1_000_000_000, rate: 10_000_000, groups: 10_000, minutes: 1440 }
 export const MAX_LIVE_ANSWER = 32_768
-// A program may accompany a multi-post explanation. Its own sandbox limit stays at 16 KiB.
+export const MAX_PAGE_BYTES = 49_152
+// The complete answer includes the public explanation and the fenced source.
 export const MAX_PROGRAM_ANSWER = 131_072
 const MAX_BLOCK = 8192
 const MAX_POINTS = 48
@@ -85,7 +87,27 @@ function decode(code: string): unknown {
   }
 }
 
-const reservedNames = [PROGRAM_FENCE, LIVE_FENCE, HISTORY_FENCE]
+export const RESERVED_FENCES: readonly string[] = [LIVE_FENCE, HISTORY_FENCE, PROGRAM_FENCE, PAGE_FENCE]
+
+function fenceName(info: string) {
+  return info.trim().split(/[ \t]/, 1)[0]!.toLowerCase()
+}
+
+function partialName(name: string) {
+  return name.length > 0 && RESERVED_FENCES.some(fence => fence.startsWith(name))
+}
+
+// An incremental viewer has no future deltas to disambiguate a trailing marker.
+// Keep only a bounded opener prefix and let the settled projection handle examples.
+export function pendingFence(text: string) {
+  for (const match of text.matchAll(/^ {0,3}(`+|~+)([^\r\n]*)/gm)) {
+    const token = fenceName(match[2]!)
+    if (match[1]!.length >= 3 && RESERVED_FENCES.includes(token)) return { at: match.index!, complete: true }
+    if (match.index! + match[0].length === text.length && (!token || partialName(token))) {
+      return { at: match.index!, complete: false }
+    }
+  }
+}
 
 // Only the newlines inserted between logical text blocks may split a reserved
 // opener. Read across those positions for redaction, never for execution.
@@ -108,11 +130,12 @@ function splitOpener(raw: string, at: number, breaks: ReadonlySet<number>) {
   let name = ''
   while (pos < raw.length && !/\s/.test(raw[pos]!)) {
     name += raw[pos]!.toLowerCase()
-    if (!reservedNames.some(fence => fence.startsWith(name))) return { size, end: pos }
+    if (!partialName(name)) return { size, end: pos }
     advance()
-    if (reservedNames.includes(name) && breaks.has(pos - 1) && !(name === LIVE_FENCE && raw[pos] === '-')) break
+    if (RESERVED_FENCES.includes(name) && breaks.has(pos - 1) && !(name === LIVE_FENCE && raw[pos] === '-')) break
   }
-  return { name: reservedNames.includes(name) ? name : undefined, size, end: pos }
+  const partial = pos === raw.length && partialName(name)
+  return { name: RESERVED_FENCES.includes(name) ? name : partial ? PAGE_FENCE : undefined, size, end: pos }
 }
 
 // Track enclosing Markdown fences too. A literal example inside a longer code fence is ordinary text.
@@ -122,6 +145,9 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
   const visible: string[] = []
   let program = ''
   let programs = 0
+  let pages = 0
+  let page = ''
+  let pageEnd = 0
   let base = ''
   let samples = ''
   let fragmented = false
@@ -132,10 +158,27 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
     const [line, marker = '', rest = ''] = match
     const offset = match.index!
     const end = offset + line.length
+    const token = fenceName(rest)
+    const mayContinue = !RESERVED_FENCES.includes(token) || (token === LIVE_FENCE && raw[end + 1] === '-')
+    const scan = mayContinue && offset >= checkedUntil && breaks?.has(end)
+      ? splitOpener(raw, offset + line.indexOf(marker), breaks) : undefined
+    // Skip repeated lookahead over a run of one-character marker blocks.
+    if (scan) checkedUntil = scan.end
+    const split = scan?.name ? scan : undefined
     if (outer) {
-      if (offset < outer.start || marker[0] !== outer.char || marker.length < outer.size || rest.trim()) continue
+      if (offset < outer.start) continue
+      if (outer.reserved && (split || (marker.length >= 3 && RESERVED_FENCES.includes(token)))) {
+        // Ambiguous nesting has no safe closing boundary. Hide the remaining source.
+        fragmented = true
+        break
+      }
+      if (marker[0] !== outer.char || marker.length < outer.size || rest.trim()) continue
       if (outer.reserved) {
         keepFrom = end
+        if (outer.header === '```' + PAGE_FENCE && marker.length === 3) {
+          page = raw.slice(outer.start, offset).replace(/^(?:\r\n?|\n)|(?:\r\n?|\n)$/g, '')
+          pageEnd = end
+        }
         if (outer.header === '```' + PROGRAM_FENCE) program = raw.slice(outer.start, offset).trim()
         if (end - outer.start <= MAX_BLOCK) {
           if (outer.header === '```' + LIVE_FENCE) base = raw.slice(outer.start, offset)
@@ -145,33 +188,48 @@ function splitAnswer(raw: string, breaks?: ReadonlySet<number>) {
       outer = undefined
       continue
     }
-    const token = rest.trim().split(/[ \t]/, 1)[0]!.toLowerCase()
-    const mayContinue = !reservedNames.includes(token) || (token === LIVE_FENCE && raw[end + 1] === '-')
-    const scan = mayContinue && offset >= checkedUntil && breaks?.has(end)
-      ? splitOpener(raw, offset + line.indexOf(marker), breaks) : undefined
-    // Skip repeated lookahead over a run of one-character marker blocks.
-    if (scan) checkedUntil = scan.end
-    const split = scan?.name ? scan : undefined
     if (!split && marker.length < 3) continue
-    const name = split?.name ?? token
-    const reserved = reservedNames.includes(name)
-    if (split) fragmented = true
+    const partial = end === raw.length && !RESERVED_FENCES.includes(token) &&
+      partialName(token) && rest.trim().toLowerCase() === token
+    const name = split?.name ?? (partial ? PAGE_FENCE : token)
+    const reserved = RESERVED_FENCES.includes(name)
+    if (split || partial) fragmented = true
     outer = { char: marker[0]!, size: split?.size ?? marker.length, reserved,
       header: split ? '' : line.trim(), start: split?.end ?? end }
     if (!reserved) continue
     visible.push(raw.slice(keepFrom, offset))
     keepFrom = raw.length // A truncated private block must never spill into a fallback post.
-    if (name === LIVE_FENCE) plans++
+    if (name === PAGE_FENCE) pages++
+    else if (name === LIVE_FENCE) plans++
     else if (name === PROGRAM_FENCE) programs++
     else histories++
   }
   visible.push(raw.slice(keepFrom))
-  return { program, programs, base, samples, plans, histories, fragmented, text: visible.join('') }
+  return { program, programs, page, pages, pageEnd, base, samples, plans, histories, fragmented, text: visible.join('') }
 }
 
+function fitsBytes(text: string, limit: number) {
+  return text.length <= limit && new TextEncoder().encode(text).byteLength <= limit
+}
+
+// Only a single complete, final page following public prose is a proposal.
+// The server separately validates this untrusted source before publication.
+function validPage(raw: string, answer: ReturnType<typeof splitAnswer>) {
+  const { pages, programs, plans, histories, text, fragmented, page, pageEnd } = answer
+  if (fragmented || pages !== 1 || programs || plans || histories || !text.trim() ||
+      !page.trimStart().startsWith('<') || raw.slice(pageEnd).trim()) return
+  if (fitsBytes(raw, MAX_PROGRAM_ANSWER) && fitsBytes(page, MAX_PAGE_BYTES)) return page
+}
+
+export function readPage(raw: string) {
+  if (raw.length > MAX_PROGRAM_ANSWER || !raw.includes(PAGE_FENCE)) return undefined
+  return validPage(raw, splitAnswer(raw))
+}
+
+// Historical JSX is only a marker for an already-published server snapshot.
 function validProgram(answer: ReturnType<typeof splitAnswer>) {
   const { program, programs, plans, histories, text, fragmented } = answer
-  if (fragmented || programs !== 1 || plans || histories || !text.trim() || !program || program.length > 16384) return
+  if (fragmented || answer.pages || programs !== 1 || plans || histories || !text.trim() || !program || program.length > 16384) return
   // Metadata split just after the language name is not a v1 program.
   if (!/^v\s*=/i.test(program)) return program
 }
@@ -181,9 +239,7 @@ export function readProgram(raw: string): string | undefined {
   return validProgram(splitAnswer(raw))
 }
 
-const hasReservedName = (text: string) => /workmate-(?:live|history)/i.test(text)
-
-const indentedExample = /^(?: {4}| {0,3}\t)[ \t]*(?:`{3,}|~{3,})[ \t]*workmate-(?:live|history)\b/im
+const indentedExample = /^(?: {4}| {0,3}\t)[ \t]*(?:`{3,}|~{3,})[ \t]*workmate-(?:live|history|page)\b/im
 
 // Trimming the indentation of the first visible line can promote a code example to a
 // private top-level fence the next time a collected reply is normalized for delivery.
@@ -209,8 +265,8 @@ export function projectReplyBlocks(texts: string[]): { texts: string[]; pageDete
   // Do not let downstream per-block trimming promote an indented example.
   return {
     texts: visible !== joined || indentedExample.test(joined) ? [visible] : texts,
-    pageDetected: answer.programs > 0,
-    program: joined.length <= MAX_PROGRAM_ANSWER ? validProgram(answer) : undefined,
+    pageDetected: hasPrivateBlock(answer),
+    program: validPage(joined, answer),
   }
 }
 
@@ -218,22 +274,26 @@ export function publicReplyBlocks(texts: string[]): string[] {
   return projectReplyBlocks(texts).texts
 }
 
-function publicText(raw: string, { plans, histories, programs, text }: ReturnType<typeof splitAnswer>) {
-  if (!plans && !histories && !programs) return raw
-  const summary = trimReplyEdges(text)
-  if (!summary && programs) return '未收到完整回答。'
+function hasPrivateBlock({ pages, programs, plans, histories }: ReturnType<typeof splitAnswer>) {
+  return pages + programs + plans + histories > 0
+}
+
+function publicText(raw: string, answer: ReturnType<typeof splitAnswer>) {
+  if (!hasPrivateBlock(answer)) return raw
+  const summary = trimReplyEdges(answer.text)
+  if (!summary && (answer.pages || answer.programs)) return '未收到完整回答。'
   if (!summary) return '推演数据不完整，请补充积压、流入和处理速率后重试。'
   return summary
 }
 
 export function publicReply(raw: string): string {
-  return hasReservedName(raw) ? publicText(raw, splitAnswer(raw)) : raw
+  return /[`~]/.test(raw) ? publicText(raw, splitAnswer(raw)) : raw
 }
 
 export function readLiveAnswer(raw: string, question = ''): LiveAnswer | undefined {
   if (raw.length > MAX_LIVE_ANSWER || !raw.includes(LIVE_FENCE)) return undefined
-  const { base, samples, plans, histories, text } = splitAnswer(raw)
-  if (plans !== 1 || !text.trim()) return undefined
+  const { base, samples, plans, histories, text, programs, pages, fragmented } = splitAnswer(raw)
+  if (fragmented || programs || pages || plans !== 1 || !text.trim()) return undefined
   const plan = decode(base)
   if (!validPlan(plan)) return undefined
   const points = histories === 1 ? decode(samples) : undefined

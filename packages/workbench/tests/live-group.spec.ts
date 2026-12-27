@@ -79,7 +79,8 @@ describe('group Live overrides', () => {
       expect(Boolean(scope)).toBe(active)
       if (active) {
         expect(prompt).toContain('界面设计')
-        expect(prompt).toContain(scope)
+        expect(prompt).not.toContain(scope)
+        expect(prompt).toContain('workmate-page')
         expect(liveReminder(bot, 'session', 'mention', '/page', msg, store)).not.toContain('界面设计')
       } else expect(prompt).toBeUndefined()
       expect(directLive(bot, { ...msg, chatType: 'p2p' }, decision, store)).toBe(enabled ? 'explicit' : undefined)
@@ -117,7 +118,7 @@ describe('group Live overrides', () => {
     expect(await read()).toEqual(denied)
   })
 
-  it('revokes existing reads, actions and in-flight evaluations when disabled or rebound', async () => {
+  it('revokes reads, heartbeats and outstanding publications when disabled or rebound', async () => {
     const { bot, group, msg, service, api, binding, managed } = fixture()
     group('on')
     group('on', 'other-room')
@@ -126,26 +127,35 @@ describe('group Live overrides', () => {
     binding.larkAppId = 'unrelated'
     expect((await api('GET', '/sessions/session/live')).payload).toEqual({ ok: true, scope: null })
     binding.larkAppId = bot.larkAppId
-    const src = 'function view(s){s.n??=1;return <section><p>值 {s.n}</p><button id="up" onClick={()=>s.n++}>增加</button></section>}'
+    const src = '<button>增加</button><script>const button = document.querySelector("button"); button.addEventListener("click", () => { button.textContent = "完成" })</script>'
     const answer = (await service.prepare(msg, 'session', 9, src, 'reply'))!
-    answer.delivered([{ messageId: 'reply', chatId: msg.chatId, larkAppId: msg.larkAppId }])
-    const base = { id: answer.entry.id, action: 'up', op: 'act' }
-    const first = await service.sidebar(base)
-    expect(first.cursor).toBeTruthy()
-    const pending = service.sidebar({ ...base, cursor: first.cursor })
+    const receipt = { messageId: 'reply', chatId: msg.chatId, larkAppId: msg.larkAppId }
+    expect(answer.delivered([receipt])).toBe(true)
+    const id = answer.entry.id
+    const check = () => service.sidebar({ id, op: 'check' })
+    const path = '/sessions/session/live/9'
+    const read = await service.sidebar({ id, op: 'read' })
+    expect(read.page?.html).toBe(src)
+    expect(await check()).toEqual({ expires: read.page!.expires })
+    expect((await api('POST', path, { op: 'check' })).payload).toEqual({ expires: read.page!.expires })
+    for (const op of ['read', 'check']) {
+      expect((await api('POST', path, { op }, 'lark-viewer')).status).toBe(403)
+    }
+    const pending = (await service.prepare(msg, 'session', 10, src, 'reply'))!
     group('off')
-    expect((await pending).unavailable).toBe(true)
-    expect((await service.sidebar({ ...base, op: 'read' })).snapshot).toBeUndefined()
-    expect((await service.sidebar(base)).unavailable).toBe(true)
-    expect((await api('POST', '/sessions/session/live/9', { op: 'read' })).payload).toMatchObject({ unavailable: true })
+    expect(pending.delivered([{ ...receipt, messageId: 'late' }])).toBe(false)
+    expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+    expect((await check()).unavailable).toBe(true)
+    expect((await api('POST', path, { op: 'read' })).payload).toMatchObject({ unavailable: true })
+    expect((await api('POST', path, { op: 'check' })).payload).toMatchObject({ unavailable: true })
     expect(await service.prepare(msg, 'session', 10, src, 'reply')).toBeUndefined()
     group('on')
-    expect((await service.sidebar({ id: base.id, op: 'read' })).snapshot).toBeDefined()
+    expect((await service.sidebar({ id, op: 'read' })).page?.html).toBe(src)
     binding.chatId = 'other-room'
     expect((await api('GET', '/sessions/session/live')).payload).toMatchObject({ scope: null })
     managed.chatId = binding.chatId
     expect((await api('GET', '/sessions/session/live')).payload).not.toEqual(scope)
-    expect((await service.owner('session', 9, { op: 'read' })).snapshot).toBeUndefined()
-    expect((await service.sidebar(base)).unavailable).toBe(true)
+    expect((await service.owner('session', 9, { op: 'read' })).unavailable).toBe(true)
+    expect((await check()).unavailable).toBe(true)
   })
 })

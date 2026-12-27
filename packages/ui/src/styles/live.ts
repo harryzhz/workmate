@@ -93,9 +93,15 @@ export const LIVE_CSS = `
 .wm-page-options button:not(.fb-seg-tab) { text-align: start; border-color: transparent; font-weight: 450; }
 .wm-page-options input[readonly] { font-size: 12px; }
 .wm-program-view { grid-area: 1 / 1; overflow: auto; padding: 4px; margin-block: -4px; }
+.wm-live.wm-program.wm-sandbox { grid-template-columns: minmax(0, 1fr); max-width: none; padding: 0; gap: 8px; }
+.wm-sandbox > .wm-page-tools { grid-area: 1 / 1; justify-self: end; }
+.wm-sandbox > .wm-program-view { grid-area: 2 / 1; padding: 0; margin: 0; overflow: visible; }
+.wm-sandbox .wm-page-options small { padding: 4px 10px; }
+.wm-sandbox iframe[inert] { pointer-events: none; }
+.wm-sandbox iframe { display: block; border: 0; width: 100%; height: 300px; }
 .wm-program-view:has(> :is(section,div) > h3:first-child) { grid-column: 1 / -1; }
 .wm-program-view > :is(section,div) > h3:first-child { padding-inline-end: 40px; }
-.wm-program-view :is(section,div):not(.wm-live-actions) { display: grid; gap: 16px; align-content: start; }
+.wm-program-view :is(section,div):not(.wm-live-actions,.wm-live-row) { display: grid; gap: 16px; align-content: start; }
 .wm-program-view h3 { color: var(--live-ink); font-size: clamp(21px, 4cqi, 28px); line-height: 1.25; letter-spacing: -.025em; }
 .wm-program-view p { margin: 0; line-height: 1.6; color: var(--live-muted); }
 .wm-program-view :is(h3,p) + p { margin-top: -8px; }

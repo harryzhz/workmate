@@ -1,8 +1,6 @@
-// Sent only inside an active Live contract. The model composes these primitives;
-// presentation, input handling and disclosures are owned by the host.
 export const LIVE_DESIGN = [
-  '界面设计：让画面本身即说明。按本题选择能操作的视觉主体，把必要控件放在反馈旁，初值能直接展示问题。背景、依据和推导留在回复正文。页面不重复正文，不堆解释段落、折叠说明、装饰性标题或成排指标。',
-  '需要显示数据时，按含义选用 metric（label、value、unit）、bar（label、value 为百分数）或 swatch（label、value 为六位十六进制色值）。',
-  '连续调节用 input type="range"，精确输入用 number。标明 label 和 unit，设置合理 min/max/step，标签不重复已有的值和单位。选项可用 button 的 selected={布尔值} 表示状态。边界禁用无效动作。',
-  '图形设置紧凑的 viewBox 和简短 label，给出必要的刻度、单位和状态标签。文字使用 currentColor，图形在亮暗背景都应清晰。不要仅靠颜色区分状态。关键变化同步显示为可核对的具体数值或短文本。等分网格可用 gridTemplateColumns:"repeat(5, 1fr)"（1 至 8 列）和十六进制 backgroundColor。优先原生组件，避免依赖自定义样式。',
+  '界面设计要让画面本身说明问题。首屏放本题最有用的可操作画面，初值直接展现结论。控件紧邻反馈，给出必要的单位、刻度和状态。不要重复正文、堆解释段落、折叠说明、装饰性大标题或成排指标卡。',
+  '按题材选表现形式。物理、几何、天文、算法可用 Canvas 2D 或 SVG 动态重绘，配少量滑块或切换。趋势和对比可用 SVG 折线、柱图或散点，点选或悬停联动关键读数。关系、架构和流程可用贝塞尔流向图、分层拓扑或图与列表切换，高亮所选路径。试算与权衡让参数和结果同屏即时变化。',
+  '用宿主 CSS 变量 var(--wm-bg)、--wm-surface、--wm-ink、--wm-muted、--wm-border、--wm-accent、--wm-ok、--wm-warn、--wm-danger、--wm-font、--wm-mono。窄侧栏从 320px 到 900px 和宽屏均自适应，避免横向溢出。保证亮暗对比，不只靠颜色传意。',
+  'Canvas 用 getComputedStyle(document.documentElement) 取色，监听窗口 resize 与 wm:themechange 原位重绘，保留当前选择。动画用 requestAnimationFrame，尊重减弱动态效果偏好。所有操作都应支持触屏和键盘。',
 ].join('\n')

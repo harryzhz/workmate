@@ -315,7 +315,7 @@ describe('Live proposal boundary', () => {
 
   it('isolates every reserved opener split across logical blocks without promoting it to a program', () => {
     for (const marker of ['```', '~~~']) {
-      for (const name of ['workmate-live-jsx', 'workmate-live', 'workmate-history']) {
+      for (const name of ['workmate-page', 'workmate-live-jsx', 'workmate-live', 'workmate-history']) {
         const header = marker + name
         for (let i = 1; i < header.length; i++) {
           const parts = [text + '\r\n' + header.slice(0, i), header.slice(i) + ' v=2\r\n私有内容', marker, '补充']

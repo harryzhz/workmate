@@ -132,7 +132,7 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     const events = [
       { type: 'turn/start', seq: 1, data: { turn: 1 } },
       { type: 'assistant/message', seq: 2, data: { turn: 1, message: {
-        content: [{ type: 'text', text: '正文\n```workmate-live-jsx\nfunction view(){}\n```' }],
+        content: [{ type: 'text', text: '正文\n```workmate-page\n<button>示例</button>\n```' }],
       } } },
       { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
     ] as unknown as SessionEvent[]

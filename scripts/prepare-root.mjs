@@ -36,6 +36,7 @@ const workspaceAliasPlugin = {
       ['@workmate/brand', brandHostEntry],
       ['@workmate/brand/client', brandClientEntry],
       ['@workmate/channel-lark', channelLarkEntry],
+      ['@workmate/live/sandbox', resolve(repoRoot, 'packages/live/src/sandbox.ts')],
       ['@workmate/live', resolve(repoRoot, 'packages/live/src/index.ts')],
       ['@workmate/workbench/db-cli', dbCliEntry],
       ['@workmate/runtime-shared-stdio', sharedStdioEntry],
@@ -59,12 +60,6 @@ export async function buildWorkmateRootBundle() {
 
   mkdirSync(distDir, { recursive: true })
 
-  // The guest compiler and VM never load into the host process or the browser.
-  await build({
-    entryPoints: [resolve(repoRoot, 'packages/workbench/src/live/worker.ts')],
-    outfile: resolve(distDir, 'live-worker.cjs'),
-    bundle: true, format: 'cjs', platform: 'node', target: ['node22'],
-  })
   await build({
     entryPoints: [resolve(repoRoot, 'packages/ui/src/live/page.tsx')],
     outfile: resolve(distDir, 'live-page.js'),

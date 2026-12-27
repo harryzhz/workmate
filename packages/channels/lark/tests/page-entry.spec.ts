@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { buildReplyCard, buildReplyPost, liveReplyParts } from '../src/index.js'
+import { buildReplyCard, buildReplyPost, liveReplyParts, liveReplyText, normalizeReplyText } from '../src/index.js'
 
 const page = { origin: 'https://example.org', id: 'A'.repeat(32) }
 const bot = { replyFooterEnabled: true, replyFooterTopicTitle: true, replyFooterModel: true,
@@ -36,4 +36,14 @@ it.each([true, false])('strips capabilities from every label before rendering (c
   const body = liveReplyParts('完整正文', { topicTitle: secret, modelLabel: secret,
     bot: { ...bot, signature: secret } }, useCard, page)
   expect(JSON.stringify(body)).not.toMatch(/private|ticket=|接管会话/)
+})
+
+it.each([true, false])('removes page source before Card or Post delivery and label rendering (card %s)', useCard => {
+  for (const end of ['', '\n```']) {
+    const raw = '公开结论\n```workmate-page\n<script>privateSource()</script>' + end
+    expect(normalizeReplyText(raw)).toBe('公开结论')
+    const parts = liveReplyParts(liveReplyText(raw), { topicTitle: raw, modelLabel: raw, bot: { ...bot, signature: raw } }, useCard)
+    expect(JSON.stringify(parts)).toContain('公开结论')
+    expect(JSON.stringify(parts)).not.toMatch(/workmate-page|privateSource/)
+  }
 })

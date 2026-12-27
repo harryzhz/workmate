@@ -46,7 +46,7 @@ it('renders only the drawing and exports the current result from the Web menu', 
   }
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.querySelector('main')!)
-  const request = vi.fn(async () => ({ snapshot }))
+  const request = vi.fn(async () => ({ snapshot, expires: Date.now() + 60_000 }))
   try {
     await act(async () => root.render(createElement(Program, { request })))
     const path = document.querySelector('svg path')!
@@ -74,7 +74,7 @@ it('renders only the drawing and exports the current result from the Web menu', 
   }
 })
 
-it.each([true, false])('queues actions, resets privately and clears revoked results (sidebar=%s)', async sidebar => {
+it.each([true, false])('renders historical controls read-only and clears them on denied checks (sidebar=%s)', async sidebar => {
   const { win } = setupWindow()
   const render = (n: number): LiveSnapshot => ({
     summary: '数量演示',
@@ -86,16 +86,10 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
   })
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.querySelector('main')!)
-  const hold = Promise.withResolvers<void>()
-  let revoked = false
-  const request = vi.fn(async (input: object, _signal: AbortSignal) => {
-    const { op, cursor } = input as { op: string; cursor?: string }
-    if (revoked) return { unavailable: true, error: '交互已失效' }
-    if (op === 'act' && !cursor) await hold.promise
-    const n = (op === 'reset' ? 0 : Number(cursor ?? 0)) + (op === 'act' ? 2 : 0)
-    return { snapshot: render(n), cursor: n ? String(n) : undefined }
-  })
-  const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
+  const request = vi.fn(async (input: object, _signal: AbortSignal) =>
+    'op' in input && input.op === 'read'
+      ? { snapshot: render(2), expires: Date.now() + 60_000 }
+      : { unavailable: true, error: '交互已失效' })
   try {
     if (sidebar) vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       const { id, ...body } = JSON.parse(String(init.body))
@@ -106,20 +100,15 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
       ? createElement(Sidebar, { id: 'answer' })
       : createElement(Program, { request })))
     expect(document.body.textContent).not.toMatch(/原卡|提交|同步|确认|登录码|编辑码/)
-    expect(document.querySelector('.wm-primary')?.getAttribute('aria-pressed')).toBe('false')
-    await act(async () => { button('加 2').click(); button('加 2').click() })
-    expect(request).toHaveBeenCalledTimes(2)
-    await act(async () => hold.resolve())
-    expect(request).toHaveBeenLastCalledWith({ op: 'act', cursor: '2', action: 'add', value: undefined }, expect.anything())
-    expect(document.querySelector('.wm-metric')?.textContent).toBe('数量4件')
-    expect(document.querySelector('.wm-primary')?.getAttribute('aria-pressed')).toBe('true')
+    const add = document.querySelector<HTMLButtonElement>('.wm-primary')!
+    expect(add.disabled).toBe(true)
+    await act(async () => add.click())
+    expect(document.querySelector('.wm-metric')?.textContent).toBe('数量2件')
     await openTools()
-    await act(async () => button('重置页面').click())
-    expect(pageTools().getAttribute('aria-expanded')).toBe('false')
-    await openTools()
-    expect(document.querySelector('.wm-metric')?.textContent).toBe('数量0件')
-    revoked = true
+    expect(document.body.textContent).not.toContain('重置页面')
+    expect(request).toHaveBeenCalledTimes(1)
     await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+    expect(request).toHaveBeenLastCalledWith({ op: 'check' }, expect.anything())
     expect(document.querySelector('.wm-program-view')).toBeFalsy()
     expect(document.body.textContent).toContain('交互已失效')
     expect(document.querySelector('button')).toBeFalsy()
@@ -138,35 +127,35 @@ it.each(['recalled', 'offline', 'edited', 'denied', 'read-offline', 'read-edited
     const hold = Promise.withResolvers<object>()
     let next: string | undefined = 'second'
     const snapshot = (view = 'first', value = 1) => ({
-      tree: { tag: 'button', attrs: {}, style: {}, children: [],
-        control: { id: 'add', kind: 'button', label: view + ' ' + value, disabled: false } },
+      tree: { tag: 'p', attrs: {}, style: {}, children: [view + ' ' + value] },
       summary: '',
     })
     const delayed = vi.fn(async () => hold.promise)
     const readPending = reason.startsWith('read-')
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-      const { op, view, cursor, candidate } = JSON.parse(String(init.body))
+      const { op, view, candidate } = JSON.parse(String(init.body))
+      const expires = Date.now() + 60_000
       if (op === 'follow') return Response.json({ watch: 'watch', expires: Date.now() + 60000 })
       if (op === 'preview') return Response.json(candidate === 'third' && !readPending
         ? await delayed() : { snapshot: snapshot(candidate) })
       if (op === 'read' && candidate) return Response.json(candidate === 'third' && readPending
-        ? await delayed() : { snapshot: snapshot(candidate), watch: 'watch-' + candidate })
+        ? await delayed() : { snapshot: snapshot(candidate), watch: 'watch-' + candidate, expires })
       if (op === 'leave') return Response.json({})
-      const n = Number(cursor ?? 1) + (op === 'act' ? 1 : 0)
-      return Response.json({ snapshot: snapshot(view, n), cursor: String(n), next: view === next ? undefined : next })
+      return Response.json({ ...(op === 'read' ? { snapshot: snapshot(view) } : {}),
+        expires, next: view === next ? undefined : next })
     })
-    const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
+    const button = (label: string) => Array.from(document.querySelectorAll<HTMLElement>('button,p')).find(n => n.textContent === label)!
     const refresh = () => act(async () => { win.dispatchEvent(new win.Event('focus')) })
     try {
       await act(async () => root.render(createElement(Sidebar, { id: 'first', ticket: 'fixture' })))
       await act(async () => button('second 1').click())
       next = 'third'
       await refresh()
-      const active = button('second 2')
+      const active = button('second 1')
       expect(active).toBeDefined()
       await act(async () => button('查看新题').click())
       expect(delayed).toHaveBeenCalledOnce()
-      expect(button('second 2')).toBe(active)
+      expect(button('second 1')).toBe(active)
       if (reason.endsWith('edited')) await act(async () => active.click())
       next = undefined
       await act(async () => {
@@ -184,7 +173,7 @@ it.each(['recalled', 'offline', 'edited', 'denied', 'read-offline', 'read-edited
       }
       next = 'fourth'
       await refresh()
-      expect(button(reason.endsWith('edited') ? 'second 3' : 'second 2')).toBe(active)
+      expect(button('second 1')).toBe(active)
       expect(document.body.textContent).not.toMatch(/跟随|转发|初始说明/)
       await openTools()
       expect(button('暂停跟随')).toBeDefined()
@@ -207,7 +196,7 @@ it('retries a failed load in place, shares only the current answer, then clears 
   vi.stubGlobal('location', { origin: 'https://example.org' })
   const fetch = vi.fn()
     .mockRejectedValueOnce(new Error('offline'))
-    .mockResolvedValueOnce(Response.json({ snapshot: { tree: '我的试算', summary: '上文' } }))
+    .mockResolvedValueOnce(Response.json({ snapshot: { tree: '我的试算', summary: '上文' }, expires: Date.now() + 60000 }))
     .mockResolvedValueOnce(new Response('', { status: 403 }))
   vi.stubGlobal('fetch', fetch)
   try {
@@ -230,10 +219,10 @@ it('retries a failed load in place, shares only the current answer, then clears 
     expect(document.querySelector('button')).toBeFalsy()
     expect(document.body.textContent).not.toMatch(/重试|我的试算|上文|重置|复制/)
     expect(fetch).toHaveBeenCalledTimes(3)
-    for (const [url, init] of fetch.mock.calls) {
+    for (const [index, [url, init]] of fetch.mock.calls.entries()) {
       expect(url).toBe('/workmate-live')
       expect(init.credentials).toBe('omit')
-      expect(JSON.parse(init.body)).toEqual({ op: 'read', id })
+      expect(JSON.parse(init.body)).toEqual({ op: index === 2 ? 'check' : 'read', id })
     }
   } finally {
     await act(async () => root.unmount())
@@ -263,8 +252,8 @@ it('copies only the selected answer from a legacy watch and clears it on revoked
       return Response.json(revoked ? denied : { share: selected })
     }
     if (revoked) return Response.json(denied)
-    if (body.candidate) return Response.json({ snapshot: { tree: '新题' }, watch: 'second' })
-    return Response.json({ snapshot: { tree: '原题' }, next: 'candidate' })
+    if (body.candidate) return Response.json({ snapshot: { tree: '新题' }, watch: 'second', expires: Date.now() + 60000 })
+    return Response.json({ snapshot: { tree: '原题' }, next: 'candidate', expires: Date.now() + 60000 })
   })
   const copy = () => act(async () => {
     const button = Array.from(document.querySelectorAll('button')).find(node => node.textContent === '复制本题链接')

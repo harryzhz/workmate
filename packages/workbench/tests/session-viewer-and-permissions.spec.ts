@@ -587,6 +587,72 @@ describe('Read-only guest session viewer & RBAC policy', () => {
     expect(revokedRes.status).toBe(403)
   })
 
+  it('projects private page source out of viewer history, active reconnects and streamed events', async () => {
+    const secret = '<script>privateSource()</script>'
+    const text = (text: string) => ({ type: 'text', text })
+    const content = [text('公开结论\n```workmate-pa'), text('ge\n' + secret + '\n```')]
+    const stream = [
+      { type: 'text-chunks', index: 0, time0: 1, dt: [1, 1], texts: ['公开结论\n`', '``workmate-pa', 'ge\n' + secret] },
+      { type: 'chunk', time: 4, chunk: { type: 'block-end', index: 0, block: text(secret) } },
+    ]
+    const entry = { type: 'event', event: { type: 'assistant/message', seq: 5, data: { message: { content }, stream } } }
+    const failed = { type: 'event', event: { type: 'assistant/attempt', seq: 4, data: { stream } } }
+    const records = [failed, entry]
+    const chunk = (attemptId: string, index: number, value: string) => ({
+      type: 'assistant-stream', frame: { type: 'chunk', attemptId, index, chunk: { type: 'text-delta', index: 0, text: value } },
+    })
+    const h = createViewerHarness({
+      liveOrigin: 'https://example.org',
+      sharedFetch: async request => Response.json({ type: 'server-response', result: {
+        ok: true, value: request.url.endsWith('wait') ? { output: { records } } : { records, cursor: 5 },
+      } }),
+      streamOpen: async () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'snapshot', records, assistantStream: { activeAttempt: { attemptId: 'current', stream } } }
+          yield chunk('current', 4, secret)
+          yield { type: 'assistant-stream', frame: { type: 'end', attemptId: 'current' } }
+          yield { type: 'assistant-stream', frame: { type: 'start', attemptId: 'next' } }
+          yield chunk('next', 0, '新一轮公开进度')
+          yield chunk('next', 1, '\n`')
+          yield chunk('next', 2, '``js\nconst publicExample = 1\n```\n')
+          yield chunk('next', 3, '\n`')
+          yield chunk('next', 4, '``workmate-page\n')
+          yield chunk('next', 5, secret)
+          yield entry
+        },
+      }),
+    })
+    h.store.upsertBot({
+      id: 'bot-1', name: 'Team Bot', larkAppId: 'cli_test', larkAppSecret: 'sec_test', defaultWorkingDir: h.dir,
+    })
+    const sessionId = 'sess-group-1'
+    h.store.upsertManagedSession({
+      sessionId, botId: 'bot-1', chatId: 'oc_team', trigger: 'mention',
+      createdAtMs: Date.now(), lastActivityMs: Date.now(),
+    })
+    const post = (url: string, request: object) => invokeHttp(h.httpHandler, {
+      method: 'POST', url, body: JSON.stringify(request),
+      headers: { host: 'example.org', origin: 'https://example.org', 'x-lark-view-session': sessionId,
+        'x-lark-view-ticket': h.manager.sessionViewer.signTicket(sessionId) },
+    })
+    for (const method of ['session/events', 'session/page', 'session/wait']) {
+      const result = await post(LARK_VIEW_RPC_PATH, { path: '/api/' + method, envelope: { method } })
+      expect(result.status).toBe(200)
+      expect(result.text).toContain('公开结论')
+      expect(result.text).not.toMatch(/workmate-pa|privateSource/)
+    }
+    const result = await post(LARK_VIEW_STREAM_PATH, { endpoint: 'session/follow', payload: { sessionId } })
+    expect(result.status).toBe(200)
+    expect(result.text).not.toMatch(/workmate-pa|privateSource/)
+    expect(result.text).toContain('新一轮公开进度')
+    expect(result.text).toContain('```js')
+    expect(result.text).toContain('publicExample')
+    const frames = result.text.trim().split('\n').map(line => JSON.parse(line))
+    expect(frames.at(-2).value.event.data.message.content[0].text).toBe('公开结论')
+    expect(frames.map(frame => frame.value?.frame?.index).filter(Number.isInteger)).toEqual([4, 0, 1, 2, 3, 4, 5])
+    expect(JSON.stringify(records)).toContain(secret)
+  })
+
   it('preserves multipart/form-data binary responses on viewer RPC and emits error frames on denied streams', async () => {
     const h = createViewerHarness({
       liveOrigin: 'http://198.51.100.10:3880',
@@ -678,6 +744,9 @@ describe('Read-only guest session viewer & RBAC policy', () => {
           async *[Symbol.asyncIterator]() {
             yield { endpoint, step: 1 }
             yield { endpoint, step: 2 }
+            yield { type: 'event', event: { type: 'assistant/message', data: {
+              message: { content: [{ type: 'text', text: '保留正文\n```workmate-page\nprivateSource' }] },
+            } } }
           },
         }
       },
@@ -806,6 +875,9 @@ describe('Read-only guest session viewer & RBAC policy', () => {
     expect(writtenFrames.filter((f) => f.streamId === 's1')).toEqual([
       { type: 'value', streamId: 's1', value: { endpoint: 'session/follow', step: 1 } },
       { type: 'value', streamId: 's1', value: { endpoint: 'session/follow', step: 2 } },
+      { type: 'value', streamId: 's1', value: { type: 'event', event: { type: 'assistant/message', data: {
+        message: { content: [{ type: 'text', text: '保留正文' }] },
+      } } } },
       { type: 'end', streamId: 's1' },
     ])
     expect(writtenFrames.find((f) => f.streamId === 's2')).toMatchObject({

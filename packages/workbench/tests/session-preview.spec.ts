@@ -140,8 +140,8 @@ function makeSampleEvents(): SessionEvent[] {
 }
 
 describe('session preview projection and HTTP routes', () => {
-  it('does not restore a fragmented private program in the session preview', () => {
-    const content = ['公开结论', '```workmate-live-j', 'sx v=2\n私有内容\n```'].map(text => ({ type: 'text', text }))
+  it.each([['live-j', 'sx'], ['pa', 'ge']])('does not restore a fragmented private program in the session preview (%s)', (first, last) => {
+    const content = ['公开结论', '```workmate-' + first, last + ' v=2\n私有内容\n```'].map(text => ({ type: 'text', text }))
     const event = { type: 'assistant/message', seq: 1, time: 1000,
       data: { turn: 1, message: { content } } } as unknown as SessionEvent
     const preview = projectSessionEventsToPreview([event], { sessionId: 'demo', live: false })

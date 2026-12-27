@@ -1,39 +1,23 @@
 import { createElement, useEffect, useRef, useState, type ReactNode } from 'react'
-import { describeLive, inputLabel, validInput, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
+import { describeLive, inputLabel, type Control, type LiveNode, type LiveResponse, type LiveSnapshot } from '@workmate/live'
+import { usePageAccess, type PageRequest } from './page-access.js'
+import { SandboxPage } from './SandboxPage.js'
 
-type Request = (body: object, signal: AbortSignal) => Promise<LiveResponse>
-type Act = (id: string, value?: number) => void
-
-function Field({ c, act, disabled, busy }: {
-  c: Exclude<Control, { kind: 'button' }>; act: Act; disabled: boolean; busy: boolean
-}) {
-  const [draft, setDraft] = useState<string>()
+function Field({ c }: { c: Exclude<Control, { kind: 'button' }> }) {
   const range = c.kind === 'range'
-  const value = draft ?? String(c.value)
+  const value = String(c.value)
   const unit = c.unit ?? ''
   const label = inputLabel(c)
   const ticks = (c.max - c.min) / c.step
   const progress = (Number(value) - c.min) * 100 / (c.max - c.min)
-  useEffect(() => { if (!busy) setDraft(undefined) }, [busy, c.value])
-  const submit = () => {
-    if (disabled || range) return
-    const n = Number(value)
-    if (!value || n === c.value || !validInput(c, n)) return setDraft(undefined)
-    act(c.id, n)
-  }
   return <label className={range ? 'wm-range' : 'wm-number'}>
     <span className="wm-live-row"><span>{label}</span>
       {range && <output>{value}{unit}</output>}
     </span>
-    <input type={c.kind} disabled={disabled} aria-label={label}
+    <input type={c.kind} disabled readOnly aria-label={label}
       min={c.min} max={c.max} step={c.step} aria-valuetext={value + unit}
       style={{ '--progress': progress + '%' } as React.CSSProperties}
-      value={value} onChange={e => {
-        const next = e.currentTarget.value
-        setDraft(next)
-        if (range && validInput(c, Number(next))) act(c.id, Number(next))
-      }}
-      onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }} onBlur={submit} />
+      value={value} />
     {range ? <span className="wm-range-scale" aria-hidden="true">
       <span>{c.min}{unit}</span>
       {Number.isInteger(ticks) && ticks > 1 && ticks <= 12 &&
@@ -43,16 +27,14 @@ function Field({ c, act, disabled, busy }: {
   </label>
 }
 
-function render(n: LiveNode, act: Act, busy: boolean, key: string): ReactNode {
+function render(n: LiveNode, key: string): ReactNode {
   if (typeof n === 'string') return n
   const c = n.control
   if (c) {
-    const disabled = c.disabled
     return c.kind === 'button'
-      ? <button type="button" key={c.id} disabled={disabled}
-          aria-pressed={c.selected} className={c.primary ? 'wm-primary' : undefined}
-          onClick={() => act(c.id)}>{c.label}</button>
-      : <Field key={c.id} c={c} act={act} disabled={disabled} busy={busy} />
+      ? <button type="button" key={c.id} disabled
+          aria-pressed={c.selected} className={c.primary ? 'wm-primary' : undefined}>{c.label}</button>
+      : <Field key={c.id} c={c} />
   }
   const { label, ...attrs } = n.attrs
   if (n.tag === 'metric') return <div key={key} className="wm-metric">
@@ -66,7 +48,7 @@ function render(n: LiveNode, act: Act, busy: boolean, key: string): ReactNode {
     <span className="wm-live-row">{label}<output>{attrs.value}%</output></span>
     <progress aria-label={String(label || '进度')} max={100} value={attrs.value} />
   </div>
-  const items = n.children.map((item, i) => render(item, act, busy, key + '.' + i))
+  const items = n.children.map((item, i) => render(item, key + '.' + i))
   if (n.tag === 'details') return <details key={key}><summary>{label}</summary>{items}</details>
   const tag = n.tag === 'row' ? 'div' : n.tag
   const children = tag === 'table' ? <tbody>{items}</tbody> : items
@@ -90,106 +72,7 @@ function downloadResult(view: LiveSnapshot) {
   URL.revokeObjectURL(url)
 }
 
-type Operation = { op: 'read' } | { op: 'reset' } | { op: 'act'; action: string; value?: number }
-
-// Run actions in order. During a drag only the latest unsent value matters.
-// A reset or a new answer detaches the entire queue, including late responses.
-function useProgram(request: Request, initial?: LiveSnapshot) {
-  const [view, update] = useState<LiveSnapshot | undefined>(initial)
-  const [notice, notify] = useState<{ message: string; retry?: boolean }>()
-  const [busy, wait] = useState(false)
-  const container = useRef<HTMLElement>(null)
-  const send = useRef<(op: Operation) => void>(() => {})
-  useEffect(() => {
-    let cursor: string | undefined
-    let current: AbortController | undefined
-    let reading = false
-    const pending: Operation[] = []
-    async function run(op: Operation) {
-      reading = op.op === 'read'
-      if (!reading) wait(true)
-      const controller = new AbortController()
-      current = controller
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
-      try {
-        while (true) {
-          const result = await request({ ...op, cursor }, signal)
-          if (controller.signal.aborted) return
-          signal.throwIfAborted()
-          if (result.unavailable || result.ended) {
-            pending.length = 0
-            cursor = undefined
-            update(undefined)
-            notify({ message: result.error || '交互页已失效。' })
-            return
-          }
-          if (result.retryAfterMs) {
-            await new Promise<void>(resolve => setTimeout(resolve, Math.min(1000, result.retryAfterMs!)))
-            signal.throwIfAborted()
-            continue
-          }
-          if (reading && !result.snapshot) throw Error('无法加载交互页')
-          if (result.snapshot) {
-            cursor = result.cursor
-            update(result.snapshot)
-          }
-          if (result.error) pending.length = 0
-          notify(result.error ? { message: result.error } : undefined)
-          return
-        }
-      } catch {
-        if (controller.signal.aborted) return
-        pending.length = 0
-        update(undefined)
-        notify({ message: '交互页加载失败', retry: true })
-      } finally {
-        if (current === controller) {
-          current = undefined
-          const next = pending.shift()
-          if (next) void run(next)
-          else wait(false)
-        }
-      }
-    }
-
-    send.current = op => {
-      if (current) {
-        if (op.op === 'read') return
-        if (reading || op.op === 'reset') {
-          pending.length = 0
-          current.abort()
-        } else {
-          const last = pending.at(-1)
-          if (op.value !== undefined && last?.op === 'act' && last.action === op.action) pending.pop()
-          if (pending.length >= 32) return notify({ message: '操作过快，请稍后重试。' })
-          pending.push(op)
-          return
-        }
-      }
-      void run(op)
-    }
-    const refresh = () => {
-      const rect = container.current?.getBoundingClientRect()
-      if (!document.hidden && rect && rect.bottom >= 0 && rect.top < window.innerHeight) send.current({ op: 'read' })
-    }
-    // An accepted sidebar switch already supplied its first authorized read.
-    if (!initial) refresh()
-    const timer = setInterval(refresh, 4000)
-    document.addEventListener('visibilitychange', refresh)
-    window.addEventListener('focus', refresh)
-    return () => {
-      pending.length = 0
-      current?.abort()
-      current = undefined
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', refresh)
-      window.removeEventListener('focus', refresh)
-    }
-  }, [request, initial])
-  return { view, notice, busy, container, send }
-}
-
-function PageTools({ reset, children }: { reset: () => void; children: ReactNode }) {
+function PageTools({ reset, children }: { reset?: () => void; children: ReactNode }) {
   const [open, toggle] = useState(false)
   const tools = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -218,31 +101,43 @@ function PageTools({ reset, children }: { reset: () => void; children: ReactNode
     <button type="button" ref={trigger} aria-label="交互页操作" aria-expanded={open}
       onClick={() => toggle(!open)}>•••</button>
     {open && <div className="wm-page-options" role="group" aria-label="交互页操作">
-      <button type="button" onClick={() => { close(); reset() }}>重置页面</button>
+      {reset && <button type="button" onClick={() => { close(); reset() }}>重置页面</button>}
       {children}
     </div>}
   </div>
 }
 
+function ExportResult({ snapshot }: { snapshot?: LiveSnapshot }) {
+  const [hint, show] = useState(false)
+  return <>
+    <button type="button" onClick={() => snapshot ? downloadResult(snapshot) : show(true)}>导出当前结果</button>
+    {hint && <small role="status">请使用系统截图保存当前结果。</small>}
+  </>
+}
+
 export function Program({ request, sidebarActions, initial, children }: {
-  request: Request; sidebarActions?: ReactNode; initial?: LiveSnapshot; children?: ReactNode
+  request: PageRequest; sidebarActions?: ReactNode; initial?: LiveResponse; children?: ReactNode
 }) {
-  const { view, notice, busy, container, send } = useProgram(request, initial)
-  const act: Act = (action, value) => send.current({ op: 'act', action, value })
-  return <section className="wm-live wm-program" ref={container} aria-label="WorkMate 交互页">
-    {view && <>
-      <PageTools reset={() => send.current({ op: 'reset' })}>
-        {sidebarActions ?? <button type="button" disabled={busy} onClick={() => downloadResult(view)}>导出当前结果</button>}
+  const { state, container, retry } = usePageAccess(request, initial)
+  const [generation, reset] = useState(0)
+  const page = state && 'page' in state ? state.page : undefined
+  const snapshot = state && 'snapshot' in state ? state.snapshot : undefined
+  return <section className={'wm-live wm-program' + (page ? ' wm-sandbox' : '')}
+    ref={container} aria-label="WorkMate 交互页">
+    {(page || snapshot) && <>
+      <PageTools reset={page ? () => reset(n => n + 1) : undefined}>
+        {sidebarActions ?? <ExportResult snapshot={snapshot} />}
       </PageTools>
-      <div className="wm-program-view" aria-busy={busy}>
-        {render(view.tree, act, busy, 'root')}
+      <div className="wm-program-view">
+        {page && <SandboxPage key={generation} html={page.html} />}
+        {snapshot && render(snapshot.tree, 'root')}
       </div>
       {children}
     </>}
-    {!view && !notice && <small>正在加载交互页…</small>}
-    {notice && <div role="status" className="wm-live-row">
-      <small>{notice.message}</small>
-      {notice.retry && <button type="button" onClick={() => send.current({ op: 'read' })}>重试</button>}
+    {!state && <small>正在加载交互页…</small>}
+    {state && 'message' in state && <div role="status" className="wm-live-row">
+      <small>{state.message}</small>
+      {state.retry && <button type="button" onClick={retry}>重试</button>}
     </div>}
   </section>
 }

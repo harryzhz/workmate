@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isTopLevelDocumentNavigation, matchesAnyAllowedAuthority, sendHtml, sendPlainText } from '../http-navigation-guard.js'
@@ -24,10 +25,13 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
       return res.end(req.method === 'HEAD' ? undefined : script)
     }
     if (!isTopLevelDocumentNavigation(req)) return deny()
+    // srcdoc inherits script-src. Authorize the generated bootstrap without
+    // enabling inline scripts on the shell or allowing external frames.
+    const nonce = randomBytes(18).toString('base64')
     return sendHtml(res, req.method, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate 交互页</title></head>
-      <body><main></main><script src="/workmate-live?client"></script></body></html>`, 200, {
-      contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+      <body><main></main><script nonce="${nonce}" src="/workmate-live?client"></script></body></html>`, 200, {
+      contentSecurityPolicy: `default-src 'none'; script-src 'self' 'nonce-${nonce}'; frame-src 'none'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
     })
   }
   if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||

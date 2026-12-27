@@ -2,7 +2,7 @@ import { useCallback, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
-  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, escapeXmlAttr, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer, type LiveAnswer,
+  RESERVED_FENCES, escapeXmlAttr, readPage, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer, type LiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
 import { selectionIdentity } from '../live/selection.js'
@@ -166,7 +166,9 @@ function LiveProgram({ face, seq }: { face: Face; seq: number }) {
 
 function LiveTail(props: Face & { turn: Turn; seq: number }) {
   const node = completedNode(props.turn, props.seq)
-  if (node && props.useAccess && props.access && readProgram(blockText(node.blocks) ?? '')) {
+  const raw = node && blockText(node.blocks)
+  // Local content is only a lookup hint. Render the authorized server snapshot, never the raw fence.
+  if (node && raw && props.useAccess && props.access && (readPage(raw) || readProgram(raw))) {
     return <LiveProgram face={props} seq={node.seq} key={props.sessionId + ':' + node.seq} />
   }
   return renderProposal(props, completedProposal(props.turn, props.seq))
@@ -257,7 +259,7 @@ interface Host {
 
 export function installLiveAnswers(ctx: Host, readOnly: boolean) {
   const fence = 'conversation.chat.markdown.fence'
-  for (const key of [LIVE_FENCE, HISTORY_FENCE, PROGRAM_FENCE]) {
+  for (const key of RESERVED_FENCES) {
     ctx.slots.inject(fence, () => ctx.slots.register({ name: fence, key, id: 'workmate.' + key }, () => null))
   }
   ctx.inject?.(['uiConversation'], ({ uiConversation }) => {

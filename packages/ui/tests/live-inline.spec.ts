@@ -19,7 +19,7 @@ it('mounts each completed program inline automatically, keeps previous results a
   const root = createRoot(document.querySelector('main')!)
   const access = vi.spyOn(bridgeApi, 'liveScope').mockResolvedValue({ scope: 'allowed' })
   const api = vi.spyOn(bridgeApi, 'liveAnswer').mockImplementation(async (_session, seq) =>
-    ({ snapshot: { tree: '演示 ' + seq, summary: '' } }))
+    ({ snapshot: { tree: '演示 ' + seq, summary: '' }, expires: Date.now() + 60_000 }))
   let Tail!: ComponentType<any>
   let face: object
   installLiveAnswers({ slots: {
@@ -32,7 +32,9 @@ it('mounts each completed program inline automatically, keeps previous results a
     },
   } }, false)
   function answer(seq: number, allowed = true) {
-    const text = ['正文'.repeat(20000), '```workmate-live-jsx', 'function view(){return <button/>}', '```'].join('\n')
+    const source = seq === 1 ? ['```workmate-live-jsx', 'function view(){return <button/>}'] :
+      ['```workmate-page', '<button>仅存在本地源码中</button>']
+    const text = ['正文'.repeat(20000), ...source, '```'].join('\n')
     const node = { kind: 'assistant', turn: seq, step: 1, seq, messageId: 'a' + seq, blocks: [{ kind: 'text', text }] }
     const closing = { turn: seq, step: 1, status: 'settled', finalNode: node }
     const turn = { turn: seq, status: 'closed', end: { data: { reason: { kind: 'completed' } } },
@@ -45,6 +47,8 @@ it('mounts each completed program inline automatically, keeps previous results a
     await act(async () => root.render([answer(1), answer(2), answer(3, false)]))
     expect(document.querySelectorAll('.wm-program-view')).toHaveLength(2)
     expect(document.body.textContent).toContain('演示 2')
+    expect(document.body.textContent).not.toContain('仅存在本地源码中')
+    expect(JSON.stringify(api.mock.calls)).not.toContain('仅存在本地源码中')
     expect(api.mock.calls.map(call => call[1])).toEqual([1, 2])
     access.mockResolvedValue({ scope: null })
     await act(async () => { win.dispatchEvent(new win.Event('focus')) })
