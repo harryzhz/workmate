@@ -564,12 +564,7 @@ export class LarkBotTransport {
         try {
           const parsed = normalizeRecalledEvent(data, this.getEventScope())
           if (!parsed) return
-          try {
-            recallCard(this.outboundMessageStore, parsed.messageId, this.bot.id, parsed.chatId)
-          } catch (err) {
-            // Cache errors must not prevent revocation of published pages or cancellation of the turn.
-            this.log('error', `撤回卡片缓存失效失败: ${describeLarkApiError(err).message}`)
-          }
+          this.invalidateCard(parsed.messageId, parsed.chatId)
           if (!this.callbacks.onMessageRecalled) return
           void Promise.resolve()
             .then(() => this.callbacks.onMessageRecalled?.(parsed))
@@ -1358,10 +1353,16 @@ export class LarkBotTransport {
     }
   }
 
+  private invalidateCard(id: string, chat: string, source?: 'confirmed-delete') {
+    // A cache failure cannot invalidate a verified DELETE or prevent external recall dispatch.
+    try { recallCard(this.outboundMessageStore, id, this.bot.id, chat, source) }
+    catch { this.log('error', '撤回卡片的缓存标记写入失败') }
+  }
+
   async pageCardReceipt(query: PageCardCheck) {
     const result = await pageCardReceipt(this.client, this.bot, this.botOpenId, query, this.outboundMessageStore)
     if (result && query.action === 'retire') {
-      recallCard(this.outboundMessageStore, result.messageId!, this.bot.id, result.chatId!)
+      this.invalidateCard(result.messageId!, result.chatId!, 'confirmed-delete')
     } else if (result && 'card' in query) {
       this.recordOutboundCardContent(result.messageId, JSON.stringify(query.card), result.chatId)
     }

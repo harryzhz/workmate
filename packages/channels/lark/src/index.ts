@@ -180,6 +180,7 @@ export {
   OUTBOUND_CARD_TEXT_MAX_CHARS,
   extractInteractiveCardMarkdown,
   isFeishuCardPlaceholderText,
+  matchesCardRecall,
   type CardRecallScope,
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,

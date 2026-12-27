@@ -27,7 +27,8 @@ export function matchesCardRecall(scope: CardRecallScope | undefined, botId?: st
 
 export interface OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void
-  recall(messageId: string, botId: string, chatId: string): void
+  /** Only a verified platform DELETE can be cached independently of its delivery result. */
+  recall(messageId: string, botId: string, chatId: string, source?: 'confirmed-delete'): void
   isRecalled(messageId: string, scope?: CardRecallScope): boolean
   recalledIds(messageIds: readonly string[]): ReadonlySet<string>
   getMany(

@@ -29,7 +29,8 @@ function deferredAck() {
 
 function fixture() {
   const store = new InMemoryOutboundMessageContentStore()
-  const transport = new LarkBotTransport(bot, { onMessage: () => {} }, { outboundMessageStore: store })
+  const logger = vi.fn()
+  const transport = new LarkBotTransport(bot, { onMessage: () => {}, logger }, { outboundMessageStore: store })
   const get = vi.fn().mockResolvedValue({ code: 0, data: { items: [platform(preview)] } })
   const remove = vi.fn().mockResolvedValue({ code: 0 })
   const patch = vi.fn().mockResolvedValue({ code: 0 })
@@ -37,7 +38,7 @@ function fixture() {
   Object.assign(transport, { client: { im: { message: { get, delete: remove, patch, list } } } })
   const budget = { signal: new AbortController().signal, deadlineMs: Date.now() + 3000 }
   const verify = () => transport.pageCardReceipt({ action: 'verify', receipt, ...budget })
-  return { store, transport, get, remove, patch, list, budget, verify }
+  return { store, transport, get, remove, patch, list, budget, verify, logger }
 }
 
 it('restricts the preview card to a single non-forwardable button and never exposes its grant through public history', () => {
@@ -122,6 +123,25 @@ it('opens the self-recall window only after GET and accepts an early echo only w
   expect(order).toEqual(['get', 'ready', 'delete'])
   expect(remove).toHaveBeenCalledOnce()
   expect(remove).toHaveBeenCalledWith({ path: { message_id: receipt.messageId } })
+})
+
+it('keeps a verified DELETE and cancels a matching pending PATCH when the local cache throws', async () => {
+  const { store, transport, remove, budget, logger, patch } = fixture()
+  const ack = deferredAck()
+  patch.mockImplementationOnce(() => ack.promise)
+  const update = transport.patchMessageCard(receipt.messageId, preview, { pageReceipt: receipt, throwOnError: true })
+  const cancelled = expect(update).rejects.toThrow('撤回')
+  vi.spyOn(store, 'recall').mockImplementationOnce(() => {
+    throw Object.assign(Error('sensitive cache failure'), { code: 230006 })
+  })
+  const result = await transport.pageCardReceipt({ action: 'retire', receipt, ...budget })
+  expect(result).toMatchObject({ messageId: receipt.messageId, chatId: receipt.chatId, larkAppId: bot.larkAppId })
+  expect(remove).toHaveBeenCalledOnce()
+  expect(logger).toHaveBeenCalledWith('error', expect.stringContaining('缓存'))
+  expect(JSON.stringify(logger.mock.calls)).not.toMatch(/sensitive|early|room/)
+  ack.resolve({ code: 0 })
+  await cancelled
+  expect(store.getMany([receipt.messageId]).size).toBe(0)
 })
 
 it.each(['withdraw during read', 'throw', 'abort', 'recall'])('does not submit DELETE after %s', async reason => {

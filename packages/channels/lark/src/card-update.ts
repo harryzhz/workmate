@@ -16,10 +16,12 @@ interface PendingCard { update: AbortController; scope?: CardRecallScope }
 const updates = new WeakMap<OutboundMessageContentStore, Map<string, PendingCard>>()
 const MAX_PENDING = 500
 
-export function recallCard(store: OutboundMessageContentStore, id: string, bot: string, chat: string) {
+export function recallCard(store: OutboundMessageContentStore, id: string, bot: string, chat: string,
+  source?: 'confirmed-delete') {
   const writer = updates.get(store)?.get(id)
   if (writer && matchesCardRecall(writer.scope, bot, chat)) writer.update.abort(new Error('卡片已撤回'))
-  store.recall(id, bot, chat)
+  if (source) store.recall(id, bot, chat, source)
+  else store.recall(id, bot, chat)
 }
 
 function checkReceipt(result: unknown, id: string, page?: PreviewCardReceipt): void {

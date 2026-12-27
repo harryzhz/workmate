@@ -1,4 +1,5 @@
 import type { GroupReplyMode, InboundLarkMessage } from '@workmate/channel-lark'
+import { previewReceiptKey } from '../storage/preview-receipts.js'
 import { pageReplyAnchor } from '../live/audience.js'
 import type { PreviewRetirements } from '../live/preview-retirement.js'
 import { restoredPreviewReceipt } from '../live/preview-card.js'
@@ -31,7 +32,7 @@ export function pageSourceIds({ turnId, msg, replyMode, page }: RoutingPage, del
   const target = pageReplyAnchor(msg, replyMode)
   if (target !== msg.messageId) ids.push(target)
   const card = restoredPreviewReceipt(msg, page?.early)
-  if (card && !(turnId && deleting?.pending(turnId, msg, card))) ids.push(card.messageId)
+  if (card && !(turnId && deleting?.pending(turnId, previewReceiptKey(msg, replyMode, card)))) ids.push(card.messageId)
   return ids
 }
 

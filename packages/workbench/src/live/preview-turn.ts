@@ -7,7 +7,7 @@ import { confirmedParts } from './audience.js'
 import { deliverLive, LiveDeliveryError, PreviewCardError, retireForFallback,
   sendPreviewCard, withPageReceipt, type PreviewCardReceipt } from './delivery.js'
 import { restoredPreviewReceipt } from './preview-card.js'
-import { samePreviewReceipt } from './preview-retirement.js'
+import { previewReceiptKey } from '../storage/preview-receipts.js'
 import { pageTurn, samePageRecipient } from './turn.js'
 import type { PagePreview } from './previews.js'
 
@@ -46,8 +46,8 @@ function previewReceipt(input: TurnExecutionHooksInput, mode: NonNullable<Return
   }
   async function remove(receipt: PreviewCardReceipt) {
     try {
-      await retireForFallback({ transport, msg, turnId: turn.id, service: host.liveAnswers,
-        signal: host.shutdownSignal, onRetired: clearConfirmedCard(turn), warn }, receipt)
+      await retireForFallback({ transport, msg, turnId: turn.id, replyMode: turn.replyMode, service: host.liveAnswers,
+        signal: host.shutdownSignal, onRetired: clearConfirmedCard(turn, msg, turn.replyMode), warn }, receipt)
     } catch (error) {
       if (error instanceof LiveDeliveryError && error.retired) return recall()
       warn()
@@ -162,12 +162,16 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
 
 export type PreviewTurn = NonNullable<ReturnType<typeof createPreviewTurn>>
 
-type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'pageDelivery' | 'pageRecalled'> & { id?: string }
+type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'pageDelivery' | 'pageRecalled'> &
+  Partial<Pick<ActiveTurnRecord, 'id' | 'inboundMsg' | 'replyMode'>>
 
-function clearConfirmedCard(turn: FinishingTurn) {
-  return (receipt: PreviewCardReceipt) => {
+function clearConfirmedCard(turn: FinishingTurn, msg: Delivery['msg'], mode: Delivery['replyMode']) {
+  return (key: string) => {
     const page = turn.pageDelivery
-    if (page && samePreviewReceipt(page.early, receipt)) turn.pageDelivery = { ...page, early: 'claimed' }
+    if (!page?.early || page.early === 'claimed') return
+    if (previewReceiptKey(turn.inboundMsg ?? msg, turn.replyMode ?? mode, page.early) === key) {
+      turn.pageDelivery = { ...page, early: 'claimed' }
+    }
   }
 }
 
@@ -176,9 +180,9 @@ export async function discardPreview(turn: ActiveTurnRecord, warn: (text: string
   const saved = restoredPreviewReceipt(turn.inboundMsg, turn.pageDelivery?.early)
   if (!saved || !turn.inboundMsg) return
   try {
-    await retireForFallback({ transport: turn.transport, msg: turn.inboundMsg, turnId: turn.id,
+    await retireForFallback({ transport: turn.transport, msg: turn.inboundMsg, turnId: turn.id, replyMode: turn.replyMode,
       service, signal: turn.cancelController?.signal ?? new AbortController().signal,
-      onRetired: clearConfirmedCard(turn), warn }, saved)
+      onRetired: clearConfirmedCard(turn, turn.inboundMsg, turn.replyMode), warn }, saved)
   } catch (error) {
     if (error instanceof LiveDeliveryError && error.retired) turn.pageRecalled = true
     warn('历史预览卡撤销未确认，未恢复草稿授权')
@@ -191,7 +195,7 @@ export async function finishPage(input: Delivery, turn: FinishingTurn) {
   const preview = turn.preview
   const cancelled = input.cancelled
   input = { ...input, turnId: turn.id ?? input.turnId,
-    cancelled: () => !!turn.pageRecalled || cancelled(), onRetired: clearConfirmedCard(turn) }
+    cancelled: () => !!turn.pageRecalled || cancelled(), onRetired: clearConfirmedCard(turn, input.msg, input.replyMode) }
   const receipt = preview ? await preview.take() : restoredPreviewReceipt(input.msg, turn.pageDelivery?.early)
   const original = turn.pageDelivery?.early
   if (turn.pageRecalled || (original && original !== 'claimed' &&

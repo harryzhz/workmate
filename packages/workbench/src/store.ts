@@ -215,6 +215,8 @@ export class LarkBridgeStore {
       // A hot replacement can detach the manager without closing the database.
       this.recallWrites.pending_turns.flush()
       this.recallWrites.source.flush()
+      this.recallWrites.previews.flush()
+      this.outboundCardRepo.flushRecalls()
     }
     this.previewAccess = { recheck: () => observer.recheck(), detach }
     signal.addEventListener('abort', detach, { once: true })
@@ -224,6 +226,7 @@ export class LarkBridgeStore {
     this.previewAccess?.detach()
     this.localPeerOpenIdCache.clear()
     for (const queue of Object.values(this.recallWrites)) queue.close()
+    this.outboundCardRepo.close()
     this.configRepo.dispose()
     this.db.close({ checkpoint: true })
   }
@@ -852,7 +855,14 @@ export class LarkBridgeStore {
   listPendingTurns(): LarkPendingTurn[] {
     this.recallWrites.pending_turns.flush()
     this.recallWrites.source.flush()
-    return this.runtimeRepo.listPendingTurns().filter(turn => !this.recallWrites.pending_turns.has(turn.id))
+    this.recallWrites.previews.flush()
+    const pending: LarkPendingTurn[] = []
+    for (const turn of this.runtimeRepo.listPendingTurns()) {
+      if (this.recallWrites.pending_turns.has(turn.id)) continue
+      const current = this.recallWrites.previews.reconcile(turn)
+      if (current) pending.push(current)
+    }
+    return pending
   }
 
   countPendingTurns(): number {
@@ -860,10 +870,15 @@ export class LarkBridgeStore {
   }
 
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
-    return this.runtimeRepo.upsertPendingTurn(turn)
+    const current = this.recallWrites.previews.reconcile(turn)
+    if (!current) return turn
+    const saved = this.runtimeRepo.upsertPendingTurn(current)
+    this.recallWrites.previews.forget(turn.id)
+    return saved
   }
 
   hasPendingTurn(id: string): boolean {
+    if (this.recallWrites.previews.withdrawn(id)) return false
     if (!this.recallWrites.pending_turns.has(id)) return this.runtimeRepo.hasPendingTurn(id)
     this.recallWrites.pending_turns.flush()
     return false
@@ -871,6 +886,7 @@ export class LarkBridgeStore {
 
   retirePageTurn(id: string): void {
     // Never queue a pre-registration event or an already claimed delivery.
+    if (this.recallWrites.previews.withdrawn(id)) return this.recallWrites.previews.flush()
     if (this.runtimeRepo.hasPendingTurn(id)) this.recallWrites.pending_turns.apply([id])
   }
 
@@ -880,16 +896,23 @@ export class LarkBridgeStore {
   }
 
   pendingPageSourceRecalled(id: string): boolean {
-    if (this.recallWrites.pending_turns.has(id) || this.recallWrites.source.has(id)) return true
+    if (this.recallWrites.previews.withdrawn(id) || this.recallWrites.pending_turns.has(id) ||
+        this.recallWrites.source.has(id)) return true
     return this.runtimeRepo.pendingPageSourceRecalled(id)
   }
 
   deletePendingTurn(id: string): boolean {
+    if (this.recallWrites.previews.withdrawn(id)) {
+      this.recallWrites.previews.flush()
+      return false
+    }
     if (this.recallWrites.pending_turns.has(id)) {
       this.recallWrites.pending_turns.flush()
       return false
     }
-    return this.runtimeRepo.deletePendingTurn(id)
+    const deleted = this.runtimeRepo.deletePendingTurn(id)
+    this.recallWrites.previews.forget(id)
+    return deleted
   }
 
   resolvePrimaryRouteKey(routeKey: string): string {

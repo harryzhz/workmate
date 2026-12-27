@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events'
+import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { LarkBotTransport, type RecalledLarkMessageEvent } from '@workmate/channel-lark'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { subscribeAssistantStream } from '../src/assistant-text-stream.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
+import { finishPage } from '../src/live/preview-turn.js'
 import { deferred, pendingPageFixture } from './live-pending-fixture.js'
 
 const page = '\n```workmate-page\n<p>独立终稿</p>\n```'
@@ -102,7 +104,23 @@ async function retry(mode: 'chat' | 'reply', natural: boolean) {
       expect(JSON.stringify(h.transport.sendReply.mock.calls)).not.toMatch(/打开交互页|独立终稿|workmate-page|#preview\./)
     })
   }
-  return { ...sdk, shutdown: h.shutdown, cleanup, snapshot, reopen, store: h.store, recall: h.recall, turn }
+  async function finish() {
+    expect(registry.claimActiveTurn(turn)).toBe(true)
+    const sendReply = vi.fn(async () => ({ ...h.early, messageId: 'final' }))
+    await finishPage({
+      msg, session: 'session', service: host.liveAnswers, transport: { ...h.transport, sendReply }, replyMode: mode,
+      signal: cancelController.signal, cancelled: () => registry.isTurnRecalled(bot.id, latestItem),
+      useCard: true, footer: { bot }, text: h.answer.text, empty: false, record: vi.fn(), warn: vi.fn(),
+    }, turn)
+    expect(sendReply).toHaveBeenCalledOnce()
+    const sent = JSON.stringify(sendReply.mock.calls)
+    expect(sent).toContain(h.answer.text)
+    expect(sent).not.toMatch(/打开交互页|#preview\./)
+    expect(h.transport.patchMessageCard).not.toHaveBeenCalled()
+    expect(subscribe()).toBeUndefined()
+  }
+  return { ...sdk, shutdown: h.shutdown, cleanup, snapshot, reopen, finish, store: h.store, recall: h.recall, turn,
+    cardRequests: h.transport.pageCardReceipt }
 }
 
 const modes = [{ mode: 'reply', natural: false }, { mode: 'chat', natural: true }] as const
@@ -194,4 +212,173 @@ it('does not overwrite another receipt stored before a late DELETE result', asyn
   await h.cleanup
   expect(h.store.listPendingTurns()[0]?.inboundMsg?.pageDelivery).toEqual(next)
   expect(h.turn.pageDelivery).toEqual(next)
+})
+
+type Retrying = Awaited<ReturnType<typeof retry>>
+const faults = ['pending', 'outbound', 'read-only', 'locked'] as const
+
+// Block only the local writes during a successful SDK response. The next
+// operation can use the real database without waiting for a retry timer.
+function blockWrites({ store: { db } }: Retrying, fault: typeof faults[number]) {
+  if (fault === 'locked') {
+    const writer = new DatabaseSync(db.dbPath)
+    writer.exec('BEGIN IMMEDIATE')
+    return () => writer.close()
+  }
+  if (fault === 'read-only') {
+    db.exec('PRAGMA query_only=ON')
+    return () => db.exec('PRAGMA query_only=OFF')
+  }
+  const event = fault === 'pending'
+    ? "UPDATE OF inbound_msg_json ON pending_turns WHEN json_extract(NEW.inbound_msg_json, '$.pageDelivery.early')='claimed'"
+    : "INSERT ON outbound_card_contents WHEN NEW.message_id='early' AND NEW.text=''"
+  // RAISE(FAIL) preserves the counter insert while blocking the actual mutation.
+  db.exec(`CREATE TEMP TABLE write_attempts(n);
+    CREATE TEMP TRIGGER prevent_write BEFORE ${event} BEGIN
+      INSERT INTO write_attempts VALUES (1);
+      SELECT RAISE(FAIL, 'local write failed');
+    END`)
+  return () => db.exec('DROP TRIGGER prevent_write; DROP TABLE write_attempts')
+}
+
+async function confirmDuringFault(h: Retrying, fault: typeof faults[number]) {
+  const busy = () => h.store.db.prepare('PRAGMA busy_timeout').get()?.timeout
+  const configured = busy()
+  const release = blockWrites(h, fault)
+  const start = performance.now()
+  try {
+    h.result.resolve({ code: 0, data: { message_id: 'early' } })
+    await h.cleanup
+  } finally {
+    release()
+  }
+  if (fault === 'locked') {
+    // The connection normally waits five seconds, longer than the DELETE budget.
+    expect(performance.now() - start).toBeLessThan(3000)
+    expect(busy()).toBe(configured)
+  }
+  h.store.db.exec('CREATE TABLE writable_again(n)')
+}
+
+async function deleting(hot = false) {
+  const h = await retry(hot ? 'chat' : 'reply', hot)
+  h.read.resolve()
+  await setImmediate()
+  expect(h.remove).toHaveBeenCalledOnce()
+  const warnings = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+  onTestFinished(() => { warnings.mockRestore() })
+  return { ...h, warnings }
+}
+
+const paths = ['active', 'snapshot-before', 'snapshot-after'] as const
+it.each(faults.flatMap(fault => paths.flatMap(path => ['early', 'late'].map(echo => ({ fault, path, echo })))))(
+  'delivers once after confirmed DELETE despite $fault failure ($path, $echo echo)', async ({ fault, path, echo }) => {
+    const h = await deleting(path === 'snapshot-before')
+    if (echo === 'early') await h.withdraw()
+    if (path === 'snapshot-before') await h.snapshot()
+    await confirmDuringFault(h, fault)
+    if (echo === 'late') await h.withdraw()
+    if (path === 'snapshot-after') await h.snapshot()
+    if (path === 'active') await h.finish()
+    await h.reopen(path !== 'active')
+    expect(h.cardRequests).not.toHaveBeenCalled()
+    expect(h.remove).toHaveBeenCalledOnce()
+  },
+)
+
+it.each(['administrator', 'question'])('keeps an independent %s recall during deferred settlement', async source => {
+  const h = await deleting()
+  await h.snapshot()
+  if (source === 'administrator') await h.withdraw('early', 'group_admin')
+  await confirmDuringFault(h, 'pending')
+  if (source === 'question') await h.withdraw('question')
+  await h.reopen()
+  expect(h.cardRequests).not.toHaveBeenCalled()
+})
+
+it.each(['claimed', 'version', 'recipient'])('does not rewrite a %s change on deferred settlement', async change => {
+  const h = await deleting()
+  await h.snapshot()
+  const [stored] = h.store.listPendingTurns()
+  const msg = stored!.inboundMsg!
+  const card = msg.pageDelivery!.early
+  if (!card || card === 'claimed') throw Error('missing original receipt')
+  await confirmDuringFault(h, 'pending')
+  const replacement = change === 'recipient' ? { ...msg, senderOpenId: 'another-author' }
+    : { ...msg, pageDelivery: { ...msg.pageDelivery!, early: { ...card, previewHash: 'another-version' } } }
+  if (change === 'claimed') expect(h.store.deletePendingTurn(h.turn.id)).toBe(true)
+  else h.store.upsertPendingTurn({ ...stored!, inboundMsg: replacement })
+  h.shutdown.abort()
+  h.store.close()
+  const db = new DatabaseSync(h.store.db.dbPath, { readOnly: true })
+  try {
+    const row = db.prepare('SELECT inbound_msg_json FROM pending_turns WHERE id=?').get(h.turn.id)
+    if (change === 'claimed') expect(row).toBeUndefined()
+    else expect(JSON.parse(String(row?.inbound_msg_json))).toEqual(replacement)
+  } finally {
+    db.close()
+  }
+})
+
+it('bounds background writes, reports the fault without payloads and flushes on shutdown', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const h = await deleting()
+  await h.withdraw()
+  await h.snapshot()
+  const release = blockWrites(h, 'pending')
+  try {
+    h.result.resolve({ code: 0 })
+    await h.cleanup
+    const attempts = () => h.store.db.prepare('SELECT COUNT(*) AS n FROM write_attempts').get()?.n
+    expect(attempts()).toBe(1)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(attempts()).toBe(4)
+    expect(h.store.listPendingTurns()[0]?.inboundMsg?.pageDelivery?.early).toBe('claimed')
+    expect(h.warnings).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('重试'))
+    expect(JSON.stringify(h.warnings.mock.calls)).not.toMatch(/early|question|room|author|local write failed/)
+  } finally {
+    release()
+  }
+  await h.reopen(true)
+  expect(h.remove).toHaveBeenCalledOnce()
+})
+
+it('receives the author echo under a writer lock without losing the matching DELETE result', async () => {
+  const h = await deleting()
+  const release = blockWrites(h, 'locked')
+  try {
+    await h.withdraw()
+    h.result.resolve({ code: 0 })
+    await h.cleanup
+  } finally {
+    release()
+  }
+  await h.finish()
+  await h.reopen()
+  expect(h.remove).toHaveBeenCalledOnce()
+})
+
+it('does not delete a new receipt when a refused DELETE and its matching recall could not be saved', async () => {
+  const h = await deleting()
+  await h.snapshot()
+  const [before] = h.store.listPendingTurns()
+  const msg = before!.inboundMsg!
+  const early = msg.pageDelivery!.early
+  if (!early || early === 'claimed') throw Error('missing original receipt')
+  await h.withdraw()
+  h.store.db.exec("CREATE TEMP TRIGGER keep_row BEFORE DELETE ON pending_turns BEGIN SELECT RAISE(FAIL, 'busy'); END")
+  try {
+    h.result.resolve({ code: 230006 })
+    await h.cleanup
+    expect(h.store.listPendingTurns()).toHaveLength(0)
+    expect(h.store.hasPendingTurn(h.turn.id)).toBe(false)
+  } finally {
+    h.store.db.exec('DROP TRIGGER keep_row')
+  }
+  const next = { ...msg.pageDelivery!, early: { ...early, messageId: 'next', previewHash: 'next-version' } }
+  h.store.upsertPendingTurn({ ...before!, inboundMsg: { ...msg, pageDelivery: next } })
+  h.shutdown.abort()
+  expect(h.store.listPendingTurns()[0]?.inboundMsg?.pageDelivery).toEqual(next)
+  expect(h.remove).toHaveBeenCalledOnce()
 })
