@@ -3,7 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
-import { publicReplyBlocks, readProgram } from '@workmate/live'
+import { projectReplyBlocks, publicReplyBlocks } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnSilenceTracker,
@@ -323,7 +323,8 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
   return ''
 }
 
-export interface LiveProposal { program: string; seq: number }
+// A rejected or incomplete page still requires a reply without session access.
+export type LiveProposal = { program: string; seq: number } | { program?: never; seq?: number }
 
 /**
  * Separates tool-accompanied commentary from standalone non-tool replies and a
@@ -343,7 +344,7 @@ export class TurnFinalReplyTracker {
   private proposal?: LiveProposal
 
   liveProposal() {
-    return this.retryTexts.length ? undefined : this.proposal
+    return this.retryTexts.length && this.proposal ? { seq: this.proposal.seq } : this.proposal
   }
 
   private pendingFinalText = ''
@@ -496,7 +497,8 @@ export class TurnFinalReplyTracker {
       .map((b) => b.text)
 
     // Some runtimes split the conclusion and private fences across text blocks.
-    const nonEmptyTexts = publicReplyBlocks(texts).map(trimInvisibleText)
+    const projected = projectReplyBlocks(texts)
+    const nonEmptyTexts = projected.texts.map(trimInvisibleText)
 
     // Ignore purely invisible/reasoning trailing assistant messages so they neither erase
     // a previously committed visible response nor leak zero-width filler text.
@@ -573,8 +575,9 @@ export class TurnFinalReplyTracker {
       return
     }
     const seq = eventSeqOf(event)
-    const program = readProgram(texts.join('\n'))
-    if (program && seq !== undefined) this.proposal = { program, seq }
+    if (projected.pageDetected) {
+      this.proposal = projected.program && seq !== undefined ? { program: projected.program, seq } : { seq }
+    }
     this.setPendingFinal(standaloneText, this.onStandaloneReply ? 'none' : 'substantive', false)
   }
 
@@ -1259,15 +1262,20 @@ export class TurnStreamCollector {
         }
         this.phase = 'settled'
         this.cleanup()
-        this.options.onComplete({
-          replyText: finalReply,
-          live: reason.kind === 'completed' ? this.tracker.liveProposal() : undefined,
-          turn: completedTurn,
-          silencedByTool: this.silenceTracker.silencedByTool,
-          ...(this.silenceTracker.silenceReason
-            ? { silenceReason: this.silenceTracker.silenceReason }
-            : {}),
-        })
+        try {
+          this.options.onComplete({
+            replyText: finalReply,
+            live: reason.kind === 'completed' ? this.tracker.liveProposal() : undefined,
+            turn: completedTurn,
+            silencedByTool: this.silenceTracker.silencedByTool,
+            ...(this.silenceTracker.silenceReason
+              ? { silenceReason: this.silenceTracker.silenceReason }
+              : {}),
+          })
+        } catch (error) {
+          // The collector is already detached, so fail() would ignore a persistence failure.
+          this.options.onError(error instanceof Error ? error : new Error(String(error)))
+        }
       })
     }
   }

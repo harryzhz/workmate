@@ -1,3 +1,5 @@
+import { stripCapabilityLinks } from './capability-links.js'
+
 export interface LarkSdkErrorRecord {
   readonly code: string
   readonly count: number
@@ -121,7 +123,7 @@ const REDACT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 ]
 
 function sanitizeText(input: string): string {
-  let out = input
+  let out = stripCapabilityLinks(input)
   for (const [pattern, replacement] of REDACT_PATTERNS) {
     out = out.replace(pattern, replacement)
   }

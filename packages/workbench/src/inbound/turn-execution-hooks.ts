@@ -1,3 +1,4 @@
+import { pageTurn } from '../live/turn.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from '../cot-stream-controller.js'
@@ -120,7 +121,14 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
   return {
     signal: host.shutdownSignal,
     onLive: (proposal) => {
-      if (batchItems.length === 1 && !isSuppressed() && !host.isDisposed()) latestItem.activeTurn.live = proposal
+      if (batchItems.length !== 1 || isSuppressed() || host.isDisposed()) return
+      const turn = latestItem.activeTurn
+      turn.live = proposal
+      if (!turn.pageDelivery && latestItem.msg.senderType === 'user' && !latestItem.msg.localBusSynthetic &&
+          ['mention', 'p2p', 'active-thread'].includes(decision.trigger)) {
+        turn.pageDelivery = pageTurn('auto', decision)
+        registry.persistActiveTurn(turn)
+      }
     },
     cancelSignal,
     ...(cotController

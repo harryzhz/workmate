@@ -19,6 +19,7 @@ import {
   hasConfiguredTierRouting,
   parseTriageVerdict,
   sanitizeHistoryImageKeys,
+  stripCapabilityLinks,
   type AgentRoutingDecision,
   type EffectiveRouterConfig,
   type InboundLarkMessage,
@@ -40,17 +41,41 @@ const MAX_MESSAGES_PER_SCOPE = 50
 const MAX_EPHEMERAL_TURNS = 12
 export const MAX_TRIAGE_STORED_TEXT_CHARS = 600
 
-function truncateTriageStoredText(raw: string): string {
+function truncateTriageStoredText(input: string): string {
+  const raw = stripCapabilityLinks(input)
   if (raw.length <= MAX_TRIAGE_STORED_TEXT_CHARS) return raw
   return `${raw.slice(0, MAX_TRIAGE_STORED_TEXT_CHARS - 1)}…`
 }
 
+interface ReplyMessageIds {
+  readonly messageId?: string
+  readonly partMessageIds?: readonly string[]
+}
+
+type StoredHistoryEntry = TriageHistoryEntry & ReplyMessageIds
+
+function matchesReply(entry: ReplyMessageIds, id: string): boolean {
+  return entry.messageId === id || !!entry.partMessageIds?.includes(id)
+}
+
+function storedReplyIds(entry: ReplyMessageIds): ReplyMessageIds {
+  const { messageId, partMessageIds } = entry
+  if (partMessageIds !== undefined && (!Array.isArray(partMessageIds) ||
+      partMessageIds.length > MAX_MESSAGES_PER_SCOPE || !partMessageIds.every(id => typeof id === 'string' && id.trim()))) {
+    throw new Error('Invalid stored reply message IDs')
+  }
+  return {
+    ...(typeof messageId === 'string' && messageId.trim() ? { messageId: messageId.trim() } : {}),
+    ...(partMessageIds?.length ? { partMessageIds: partMessageIds.map(id => id.trim()) } : {}),
+  }
+}
+
 interface ScopedHistoryBucket {
-  readonly entries: TriageHistoryEntry[]
+  readonly entries: StoredHistoryEntry[]
   updatedAtMs: number
 }
 
-interface WorkerReplyRecord {
+interface WorkerReplyRecord extends ReplyMessageIds {
   readonly text: string
   readonly updatedAtMs: number
 }
@@ -411,6 +436,7 @@ export class TriageContextStore {
     const existingIds = new Set<string>()
     for (const item of bucket.entries) {
       if (item.messageId) existingIds.add(item.messageId)
+      for (const id of item.partMessageIds ?? []) existingIds.add(id)
     }
 
     let changed = false
@@ -437,21 +463,23 @@ export class TriageContextStore {
     routeKey: string,
     replyText: string,
     now = Date.now(),
-    options: { readonly chatScopeKey?: string; readonly messageId?: string } = {},
+    options: ReplyMessageIds & { readonly chatScopeKey?: string } = {},
   ): void {
     const rawTrimmed = replyText.trim()
-    if (!rawTrimmed) return
+    // Never retain a partial set of recall anchors for a reply larger than the entire history window.
+    if (!rawTrimmed || (options.partMessageIds?.length ?? 0) > MAX_MESSAGES_PER_SCOPE) return
+    const ids = storedReplyIds(options)
     const trimmed = truncateTriageStoredText(rawTrimmed)
     const targetRouteKey = this.normalizeRouteKey(routeKey)
-    const summary: WorkerReplyRecord = { text: trimmed, updatedAtMs: now }
+    const summary: WorkerReplyRecord = { text: trimmed, updatedAtMs: now, ...ids }
     this.workerSummaryByRoute.set(targetRouteKey, summary)
     this.persistScope(targetRouteKey, 'worker_reply', summary, now)
 
-    const entry: TriageHistoryEntry = {
+    const entry: StoredHistoryEntry = {
       role: 'worker',
       text: trimmed,
       timestampMs: now,
-      ...(options.messageId ? { messageId: options.messageId } : {}),
+      ...ids,
     }
     this.appendHistory(targetRouteKey, entry, now)
     if (options.chatScopeKey && options.chatScopeKey !== targetRouteKey) {
@@ -482,7 +510,7 @@ export class TriageContextStore {
       const bucket = this.recentByScope.get(scopeKey)
       if (!bucket) return []
       const fresh = bucket.entries.filter(
-        (e) => now - e.timestampMs <= ttlMs && (!excludeId || e.messageId !== excludeId),
+        (e) => now - e.timestampMs <= ttlMs && (!excludeId || !matchesReply(e, excludeId)),
       )
       return fresh.slice(-maxCount)
     }
@@ -512,8 +540,14 @@ export class TriageContextStore {
     const targetId = messageId.trim()
     if (!targetId) return false
     let removed = false
+    for (const [route, summary] of this.workerSummaryByRoute) {
+      if (!matchesReply(summary, targetId)) continue
+      this.workerSummaryByRoute.delete(route)
+      this.deletePersistedScope(route, 'worker_reply')
+      removed = true
+    }
     for (const [scopeKey, bucket] of [...this.recentByScope.entries()]) {
-      const nextEntries = bucket.entries.filter((e) => e.messageId !== targetId)
+      const nextEntries = bucket.entries.filter((e) => !matchesReply(e, targetId))
       if (nextEntries.length === bucket.entries.length) continue
       removed = true
       if (nextEntries.length === 0) {
@@ -523,7 +557,8 @@ export class TriageContextStore {
         this.deletePersistedScope(scopeKey, 'history')
       } else {
         bucket.entries.splice(0, bucket.entries.length, ...nextEntries)
-        this.scheduleHistoryPersist(scopeKey)
+        this.dirtyHistoryScopes.delete(scopeKey)
+        this.persistScope(scopeKey, 'history', bucket, bucket.updatedAtMs)
       }
     }
     return removed
@@ -588,14 +623,14 @@ export class TriageContextStore {
           if (!Array.isArray(parsed.entries)) continue
           const entries = parsed.entries
             .filter(
-              (e): e is TriageHistoryEntry =>
+              (e): e is StoredHistoryEntry =>
                 Boolean(e) &&
                 typeof e === 'object' &&
                 (e.role === 'user' || e.role === 'router' || e.role === 'worker') &&
                 typeof e.text === 'string' &&
                 typeof e.timestampMs === 'number',
             )
-            .map((e): TriageHistoryEntry => {
+            .map((e): StoredHistoryEntry => {
               const imageKeys = sanitizeHistoryImageKeys(e.imageKeys)
               const senderOpenId =
                 typeof e.senderOpenId === 'string' && e.senderOpenId.trim()
@@ -609,9 +644,7 @@ export class TriageContextStore {
                   : {}),
                 text: truncateTriageStoredText(e.text),
                 timestampMs: e.timestampMs,
-                ...(typeof e.messageId === 'string' && e.messageId.trim()
-                  ? { messageId: e.messageId.trim() }
-                  : {}),
+                ...storedReplyIds(e),
                 ...(imageKeys ? { imageKeys } : {}),
               }
             })
@@ -627,6 +660,7 @@ export class TriageContextStore {
           if (typeof parsed.text !== 'string' || !parsed.text.trim()) continue
           this.workerSummaryByRoute.set(row.scopeKey, {
             text: truncateTriageStoredText(parsed.text),
+            ...storedReplyIds(parsed),
             updatedAtMs:
               typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : row.updatedAtMs,
           })
@@ -641,7 +675,11 @@ export class TriageContextStore {
             primaryRouteKey: parsed.primaryRouteKey,
             aliasRouteKeys: aliases,
             trigger: parsed.trigger,
-            turns: parsed.turns.slice(-MAX_EPHEMERAL_TURNS),
+            turns: parsed.turns.slice(-MAX_EPHEMERAL_TURNS).map(turn => ({
+              ...turn,
+              userText: truncateTriageStoredText(turn.userText),
+              routerReply: truncateTriageStoredText(turn.routerReply),
+            })),
             updatedAtMs:
               typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : row.updatedAtMs,
           }
@@ -705,15 +743,15 @@ export class TriageContextStore {
     }
   }
 
-  private appendHistory(scopeKey: string, entry: TriageHistoryEntry, now: number): void {
+  private appendHistory(scopeKey: string, entry: StoredHistoryEntry, now: number): void {
     const cleanImageKeys = sanitizeHistoryImageKeys(entry.imageKeys)
-    const normalizedEntry: TriageHistoryEntry = {
+    const normalizedEntry: StoredHistoryEntry = {
       role: entry.role,
       ...(entry.senderOpenId?.trim() ? { senderOpenId: entry.senderOpenId.trim() } : {}),
       ...(entry.senderName?.trim() ? { senderName: entry.senderName.trim() } : {}),
       text: truncateTriageStoredText(entry.text),
       timestampMs: entry.timestampMs,
-      ...(entry.messageId?.trim() ? { messageId: entry.messageId.trim() } : {}),
+      ...storedReplyIds(entry),
       ...(cleanImageKeys ? { imageKeys: cleanImageKeys } : {}),
     }
     let bucket = this.recentByScope.get(scopeKey)

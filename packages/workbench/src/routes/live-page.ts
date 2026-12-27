@@ -25,7 +25,7 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
     }
     if (!isTopLevelDocumentNavigation(req)) return deny()
     return sendHtml(res, req.method, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate Live</title></head>
+      <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate 交互页</title></head>
       <body><main></main><script src="/workmate-live?client"></script></body></html>`, 200, {
       contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     })

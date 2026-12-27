@@ -1,3 +1,4 @@
+import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
 export const OUTBOUND_CARD_TEXT_MAX_CHARS = 16_000
@@ -13,7 +14,10 @@ export interface OutboundMessageContentRecord {
 
 export interface OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void
-  getMany(messageIds: readonly string[]): ReadonlyMap<string, string>
+  recall(messageId: string, botId: string, chatId: string): void
+  isRecalled(messageId: string): boolean
+  recalledIds(messageIds: readonly string[]): ReadonlySet<string>
+  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string>
 }
 
 const PLACEHOLDER_LINE_PATTERNS: readonly RegExp[] = [
@@ -230,8 +234,7 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
     collectElementFragments(card.elements, chunks)
   }
 
-  const joined = chunks
-    .join('\n\n')
+  const joined = stripCapabilityLinks(chunks.join('\n\n'))
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 
@@ -245,7 +248,7 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
  * (used when callers do not inject a persistent SQLite-backed repository).
  */
 export class InMemoryOutboundMessageContentStore implements OutboundMessageContentStore {
-  private readonly entries = new Map<string, string>()
+  private readonly entries = new Map<string, OutboundMessageContentRecord>()
   private readonly maxEntries: number
 
   constructor(maxEntries = DEFAULT_IN_MEMORY_OUTBOUND_CARD_CACHE_SIZE) {
@@ -254,14 +257,35 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
 
   record(entry: OutboundMessageContentRecord): void {
     const messageId = entry.messageId?.trim()
-    const rawText = entry.text?.trim()
+    const rawText = stripCapabilityLinks(entry.text.trim())
     if (!messageId || !rawText) return
+    const previous = this.entries.get(messageId)
+    if (previous && (!previous.text || previous.botId !== entry.botId ||
+        (previous.chatId && entry.chatId && previous.chatId !== entry.chatId))) return
     const text =
       rawText.length <= OUTBOUND_CARD_TEXT_MAX_CHARS
         ? rawText
         : `${rawText.slice(0, OUTBOUND_CARD_TEXT_MAX_CHARS - 1)}…`
-    this.entries.delete(messageId)
-    this.entries.set(messageId, text)
+    this.put({ ...entry, messageId, text, chatId: entry.chatId ?? previous?.chatId })
+  }
+
+  recall(messageId: string, botId: string, chatId: string): void {
+    const previous = this.entries.get(messageId)
+    if (previous?.chatId && previous.chatId !== chatId) return
+    this.put({ messageId, botId, chatId, text: '', updatedAtMs: Date.now() })
+  }
+
+  isRecalled(messageId: string): boolean {
+    return this.entries.get(messageId)?.text === ''
+  }
+
+  recalledIds(messageIds: readonly string[]): ReadonlySet<string> {
+    return new Set(messageIds.filter(id => this.isRecalled(id)))
+  }
+
+  private put(entry: OutboundMessageContentRecord) {
+    this.entries.delete(entry.messageId)
+    this.entries.set(entry.messageId, entry)
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value
       if (oldest === undefined) break
@@ -269,17 +293,17 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
     }
   }
 
-  getMany(messageIds: readonly string[]): ReadonlyMap<string, string> {
+  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     for (const rawId of messageIds) {
       const id = rawId?.trim()
       if (!id || result.has(id)) continue
       const cached = this.entries.get(id)
-      if (cached !== undefined) {
+      if (cached?.text && (chatId === undefined || cached.chatId === chatId)) {
         // Refresh LRU position on hit
         this.entries.delete(id)
         this.entries.set(id, cached)
-        result.set(id, cached)
+        result.set(id, cached.text)
       }
     }
     return result
@@ -320,15 +344,26 @@ export function recordOutboundCardMessage(
   }
 }
 
+// A history page can lag behind the recall event. Exclude tombstones before
+// formatting, then recheck after asynchronous profile lookups.
+export function visibleHistoryItems(items: readonly Record<string, unknown>[], store: OutboundMessageContentStore) {
+  const visible = items.filter(item => !Boolean(item.deleted) && typeof item.message_id === 'string' && item.message_id)
+  const recalled = store.recalledIds(visible.map(item => item.message_id as string))
+  return visible.filter(item => !recalled.has(item.message_id as string))
+}
+
 export function backfillInteractiveHistoryMessages<
-  T extends { readonly messageId: string; readonly msgType: string; readonly text: string },
+  T extends { readonly messageId: string; readonly chatId?: string; readonly msgType: string; readonly text: string },
 >(
   messages: readonly T[],
   store: OutboundMessageContentStore,
+  chatId: string | undefined,
   onWarn?: (message: string) => void,
 ): T[] {
+  if (!chatId) return [...messages]
   const missingIds: string[] = []
   for (const msg of messages) {
+    if (msg.chatId && msg.chatId !== chatId) continue
     if (msg.msgType === 'interactive' && msg.messageId && isFeishuCardPlaceholderText(msg.text)) {
       missingIds.push(msg.messageId)
     }
@@ -336,7 +371,7 @@ export function backfillInteractiveHistoryMessages<
   if (missingIds.length === 0) return [...messages]
   let cached: ReadonlyMap<string, string>
   try {
-    cached = store.getMany(missingIds)
+    cached = store.getMany(missingIds, chatId)
   } catch (err) {
     // Non-critical cache lookup: degrade gracefully to Feishu's original text.
     onWarn?.(
@@ -346,10 +381,11 @@ export function backfillInteractiveHistoryMessages<
   }
   if (cached.size === 0) return [...messages]
   return messages.map((msg) => {
+    if (msg.chatId && msg.chatId !== chatId) return msg
     if (msg.msgType !== 'interactive' || !msg.messageId || !isFeishuCardPlaceholderText(msg.text)) {
       return msg
     }
     const resolved = cached.get(msg.messageId)
-    return resolved ? { ...msg, text: resolved } : msg
+    return resolved ? { ...msg, text: stripCapabilityLinks(resolved) } : msg
   })
 }

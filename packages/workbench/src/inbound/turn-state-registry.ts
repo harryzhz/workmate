@@ -151,6 +151,7 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  pageDelivery?: import('../live/turn.js').PageTurn
   live?: import('../turn-stream-collector.js').LiveProposal
   readonly id: string
   readonly traceId: string
@@ -264,6 +265,7 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly pageDelivery?: import('../live/turn.js').PageTurn
   readonly questionReply?: import('../ask-user-resume.js').QuestionResume
   readonly pendingTurnId: string
   readonly existingReactionId?: string
@@ -1200,7 +1202,8 @@ export class TurnStateRegistry {
       ...(record.traceId ? { traceId: record.traceId } : {}),
       startedAtMs: record.startedAtMs,
       status: record.status,
-      ...(record.inboundMsg ? { inboundMsg: record.inboundMsg } : {}),
+      ...(record.inboundMsg ? { inboundMsg: record.pageDelivery
+        ? { ...record.inboundMsg, pageDelivery: record.pageDelivery } : record.inboundMsg } : {}),
       ...(record.senderName ? { senderName: record.senderName } : {}),
       intermediateSentCount: record.intermediateSentCount,
       recoveryAttempts: record.recoveryAttempts,

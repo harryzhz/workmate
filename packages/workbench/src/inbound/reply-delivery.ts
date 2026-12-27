@@ -1,3 +1,5 @@
+import { samePageRecipient } from '../live/turn.js'
+import { formatReplyModelLabel } from './reply-model-label.js'
 import { directLive } from '../live.js'
 import { deliverLive, LiveDeliveryError } from '../live/delivery.js'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -9,6 +11,8 @@ import {
   extractRouteScope,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
+  liveReplyText,
+  pageFooter,
   normalizeReplyText,
   reconcileAskUserNotice,
   resolveEffectiveCardBot,
@@ -603,7 +607,7 @@ export class TurnReplyDelivery {
       const cardBot = resolveEffectiveCardBot(bot, latestItem.msg.chatType === 'group' ? input.groupConfig : undefined)
       if (cardBot.replyFooterEnabled && cardBot.replyFooterModel) {
         // A card receipt or cancellation can arrive while the footer is loading.
-        preparedModelLabel = await this.formatReplyModelLabel(effectiveDecision)
+        preparedModelLabel = await formatReplyModelLabel(this.host, effectiveDecision)
         pending = readQuestion()
       }
     }
@@ -931,7 +935,7 @@ export class TurnReplyDelivery {
       if (delivered.cancelled) {
         this.clearBatchPendingHandoffs(batchItems)
         if (delivered.revisedText && delivered.sent?.messageId?.trim()) {
-          this.recordStoppedReply(deliveryItem, acquired.sessionId, delivered.routeKey, delivered.revisedText)
+          this.recordStoppedReply(deliveryItem, acquired.sessionId, delivered.routeKey, delivered.revisedText, delivered.sent)
           return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, delivered.routeKey, true) }
         }
         this.host.store.recordEvent({
@@ -988,18 +992,20 @@ export class TurnReplyDelivery {
     }
   }
 
-  private markReply(item: QueuedWorkerTurnItem, routeKey: string, text: string): void {
+  private markReply(item: QueuedWorkerTurnItem, routeKey: string, text: string, sent?: SendLarkReplyResult): void {
     if (text && item.msg.chatType === 'group') {
       this.host.triage?.context.recordWorkerReply(routeKey, text, Date.now(), {
+        ...(sent?.messageId ? { messageId: sent.messageId } : {}),
+        ...(sent?.partMessageIds ? { partMessageIds: sent.partMessageIds } : {}),
         chatScopeKey: `chat:${item.activeTurn.botId}:${item.msg.chatId}`,
       })
     }
     this.host.store.markBindingReplied(routeKey)
   }
 
-  private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string): void {
+  private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string, sent?: SendLarkReplyResult): void {
     const { activeTurn: turn, msg, traceId } = item
-    this.markReply(item, routeKey, text)
+    this.markReply(item, routeKey, text, sent)
     if (turn.topicExecution) turn.topicExecution.outcome = 'stopped'
     this.host.store.recordEvent({
       botId: turn.botId, chatId: msg.chatId, routeKey, sessionId, traceId,
@@ -1063,7 +1069,7 @@ export class TurnReplyDelivery {
       }
     }
 
-    this.markReply(latestItem, deliveredRouteKey, normalizedReply)
+    this.markReply(latestItem, deliveredRouteKey, normalizedReply, sentReply)
     this.host.store.recordMetric({
       botId: bot.id,
       chatId: latestItem.msg.chatId,
@@ -1505,56 +1511,6 @@ export class TurnReplyDelivery {
     return defaultSettlement
   }
 
-  private async formatReplyModelLabel(decision: AgentDecision): Promise<string> {
-    const { agentPreset, model: explicitModel, runtimeProfileId, reasoningEffort } = decision
-    const runtimeList = await this.host.runtimes.list().catch(() => [])
-    const runtimeOpt = runtimeList.find((r) => r.id === agentPreset)
-    const baseRuntimeLabel = runtimeOpt?.name ?? agentPreset
-    const profileOpt = runtimeProfileId
-      ? runtimeOpt?.profiles?.find((p) => p.id === runtimeProfileId)
-      : undefined
-    const runtimeLabel = runtimeProfileId
-      ? `${baseRuntimeLabel} (${profileOpt?.name ?? runtimeProfileId})`
-      : baseRuntimeLabel
-    const launch = await this.host.runtimes
-      .resolveAgentLaunch({
-        agentPreset,
-        ...(runtimeProfileId ? { runtimeProfileId } : {}),
-        ...(explicitModel ? { explicitModel } : {}),
-      })
-      .catch(() => undefined)
-    const modelId =
-      launch?.model ||
-      explicitModel ||
-      (await this.host.runtimes
-        .resolveDefaultModel(agentPreset, runtimeOpt?.defaultModel, runtimeProfileId)
-        .catch(() => runtimeOpt?.defaultModel))
-    if (!modelId) return runtimeLabel
-    const provider =
-      launch?.provider ?? runtimeOpt?.providerId ?? this.host.runtimes.providerFor(agentPreset)
-    let modelLabel = modelId
-    if (runtimeProfileId) {
-      const profileModels = await this.host.runtimes
-        .modelsForRuntime(agentPreset, runtimeProfileId)
-        .catch(() => undefined)
-      const hit = profileModels?.find((m) => m.id === modelId)
-      if (hit?.name) modelLabel = hit.name
-    }
-    if (
-      modelLabel === modelId &&
-      provider &&
-      typeof this.host.ctx.llm?.resolveModelInfo === 'function'
-    ) {
-      const resolved = await this.host.ctx.llm
-        .resolveModelInfo(provider, modelId)
-        .catch(() => undefined)
-      if (resolved?.name) modelLabel = resolved.name
-    }
-    const effortText = reasoningEffort?.trim()
-    const fullModel = effortText ? `${modelLabel} (${effortText})` : modelLabel
-    return [runtimeLabel, fullModel].filter(Boolean).join(' · ')
-  }
-
   private async deliverIntermediateReply(
     bot: LarkBotConfig,
     transport: LarkBotTransport,
@@ -1691,16 +1647,24 @@ export class TurnReplyDelivery {
         : undefined
     const modelLabel =
       cardBot.replyFooterEnabled && cardBot.replyFooterModel
-        ? collabMeta?.preparedModelLabel ?? await this.formatReplyModelLabel(decision)
+        ? collabMeta?.preparedModelLabel ?? await formatReplyModelLabel(this.host, decision)
         : ''
     const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
-    const request = collabMeta?.pendingQuestion ? undefined : directLive(bot, msg, decision, this.host.store)
-    const live = item && item.msg === msg && request && (item.activeTurn.live || request !== 'auto')
-    const sessionUrl = live ? undefined : this.host.sessionWebUrl(sessionId)
-    const footer = { bot: cardBot, ...(topicTitle ? { topicTitle } : {}), modelLabel, sessionUrl }
-    const transmission = live ? await deliverLive({
+    const request = directLive(bot, msg, decision, this.host.store)
+    const page = item?.activeTurn.pageDelivery
+    const mixed = !item && collabMeta?.batchItems?.some(member => member.activeTurn.pageDelivery)
+    const protectedReply = !!page || !!item?.activeTurn.live || (!!request && request !== 'auto')
+    if (mixed || (page && item &&
+        !samePageRecipient(item.activeTurn, this.host.store.getBot(bot.id), msg, decision.replyMode))) {
+      throw new LiveDeliveryError('交互页原受众已变化，停止投递', true)
+    }
+    const labels = { bot: cardBot, topicTitle, modelLabel }
+    const sendPage = item && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
+    const footer = protectedReply ? pageFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
+    const transmission = sendPage ? await deliverLive({
       service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
-      transport, sessionMode: decision.sessionMode, replyMode: decision.replyMode, text, empty: request === 'empty',
+      transport, replyMode: decision.replyMode, text, empty: (page?.mode ?? request) === 'empty',
+      useCard: decision.useCard, footer: labels,
       signal: AbortSignal.any([item.cancelController.signal, this.host.shutdownSignal]),
       cancelled: () => this.registry.isTurnRecalled(bot.id, item),
       record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
@@ -1712,7 +1676,7 @@ export class TurnReplyDelivery {
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
-      text,
+      text: protectedReply ? liveReplyText(text) : text,
       render: markdown => decision.useCard
         ? { card: buildReplyCard({ markdown, ...footer }) }
         : { text: markdown, post: buildReplyPost({ markdown, ...footer }) },

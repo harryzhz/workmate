@@ -1,3 +1,6 @@
+import { deliverLive } from '../live/delivery.js'
+import { samePageRecipient } from '../live/turn.js'
+import { formatReplyModelLabel } from './reply-model-label.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   buildReplyCard,
@@ -80,6 +83,7 @@ interface RunLiveTurnReattachInput {
 }
 
 interface DeliverRecoveredCompletedTurnInput {
+  readonly pageDetected?: boolean
   readonly targets?: RecoveredReplyTargets
   readonly bot: LarkBotConfig | undefined
   readonly transport: LarkBotTransport
@@ -201,6 +205,8 @@ function buildReattachBatchItems(
       startedAtMs: member.startedAtMs,
       transport,
       inboundMsg: mMsg,
+      pageDelivery: member.inboundMsg?.pageDelivery,
+      silenceForbidden: !!member.inboundMsg?.pageDelivery && member.inboundMsg.pageDelivery.mode !== 'auto',
       ...(member.senderName ? { senderName: member.senderName } : {}),
       cancelController: mCancelController,
       ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
@@ -760,7 +766,8 @@ function resolveRecoveredTurnPlan(input: {
   const priorMidTurnCount =
     (turn.intermediateSentCount ?? 0) +
     peerTurns.reduce((sum, peer) => sum + (peer.intermediateSentCount ?? 0), 0)
-  const allowSilentTurn = canSilenceTurnBatch([turn, ...peerTurns])
+  const pageMode = turn.inboundMsg?.pageDelivery?.mode
+  const allowSilentTurn = (!pageMode || pageMode === 'auto') && canSilenceTurnBatch([turn, ...peerTurns])
   const effectiveSilencedByTool = silencedByTool && allowSilentTurn
   const effectiveCleanMissedReplies = effectiveSilencedByTool ? [] : cleanMissedReplies
   const interceptedSilentSentinel =
@@ -871,6 +878,7 @@ export function createRecoveredReplyTargets(
   lead: LarkPendingTurn,
   entries: readonly { member: LarkPendingTurn; signal?: AbortSignal }[],
   isDisposed: () => boolean,
+  pageDetected = false,
 ): RecoveredReplyTargets {
   // Keep the same backoff and retry budget while any eligible destination remains.
   const batch = new AbortController()
@@ -879,7 +887,10 @@ export function createRecoveredReplyTargets(
     remaining.delete(turn.messageId)
     if (!remaining.size) batch.abort()
   }
+  const pinned = entries.filter(({ member }) => member.inboundMsg?.pageDelivery)
+  const page = lead.inboundMsg?.pageDelivery || pageDetected ? lead : pinned[0]?.member
   for (const { member, signal } of entries) {
+    if (pinned.length > 1 || (page && member.id !== page.id)) continue
     if (signal?.aborted || !sameRecoveredReplyScope(lead, member)) continue
     remaining.set(member.messageId, member)
     signal?.addEventListener('abort', () => exclude(member), { once: true, signal: batch.signal })
@@ -953,6 +964,37 @@ async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, i
         summary: '目标消息已撤回（230006），已取消补发投递',
       })
     }
+  }
+}
+
+// A completed turn can be recovered from public text alone. Never mint a new
+// capability from that text or redirect the answer to a surviving batch peer.
+async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInput,
+  hydrator: InboundPayloadHydrator): Promise<RecoveredTurnDeliveryResult | undefined> {
+  const { host, plan, targets, topicTitle, transport, bot } = input
+  const msg = turn.inboundMsg
+  if (!msg || !bot || !plan.cardBot || !turn.sessionId || !samePageRecipient(turn, bot, msg, turn.replyMode)) return
+  const original = msg.pageDelivery
+  const text = [...plan.effectiveCleanMissedReplies, plan.normalized].filter(Boolean).join('\n\n') ||
+    '没有收到完整回答，请用 /page 重试。'
+  const cancelled = () => targets.survivors().at(-1)?.id !== turn.id ||
+    !samePageRecipient(turn, host.store.getBot(turn.botId), msg, turn.replyMode) ||
+    !!host.store.outboundCardRepo?.isRecalled(turn.messageId)
+  if (cancelled()) return
+  const modelLabel = plan.cardBot.replyFooterEnabled && plan.cardBot.replyFooterModel && original
+    ? await formatReplyModelLabel(host, original) : undefined
+  try {
+    const result = await deliverLive({
+      msg, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
+      useCard: plan.useCard, footer: { bot: plan.cardBot, topicTitle, modelLabel }, text,
+      empty: original?.mode === 'empty', recoveredText: true, cancelled,
+      signal: AbortSignal.any([targets.signal, host.shutdownSignal]),
+      record: id => hydrator.recordSentLarkMessage(turn.sessionId, undefined, id),
+      warn: message => host.ctx.logger.warn(message),
+    })
+    return { text: result.text, sentMissedIntermediates: 0, finalSent: true, sentReply: result.sent, sendError: undefined }
+  } catch (sendError) {
+    return { text, sentMissedIntermediates: 0, finalSent: false, sentReply: undefined, sendError }
   }
 }
 
@@ -1214,6 +1256,7 @@ export async function deliverRecoveredCompletedTurn(
 ): Promise<void> {
   const targets = input.targets ?? createRecoveredReplyTargets(
     input.turn, [...(input.peerTurns ?? []), input.turn].map(member => ({ member })), () => host.isDisposed(),
+    input.pageDetected,
   )
   const { survivors } = targets
   const members = survivors()
@@ -1293,10 +1336,11 @@ async function settleRecoveredTurn(
         })
       : undefined
 
-  const delivered = await deliverRecoveredTurnReplies({
-    host, bot, transport, plan, targets,
-    ...(topicTitle ? { topicTitle } : {}),
-  })
+  const reply = { host, bot, transport, plan, targets, topicTitle }
+  const delivered = turn.inboundMsg?.pageDelivery || input.pageDetected
+    ? await recoverPageReply(turn, reply, hydrator)
+    : await deliverRecoveredTurnReplies(reply)
+  if (!delivered) return 'stopped'
   // A late success from the platform must not revive a stopped or recalled turn.
   const recipient = targets.survivors().at(-1)
   if (!recipient) return 'stopped'

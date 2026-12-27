@@ -7,13 +7,18 @@ async function post(body: object, signal: AbortSignal): Promise<LiveResponse> {
     method: 'POST', credentials: 'omit', signal, redirect: 'error',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   })
-  if (!response.ok) throw Error('Live unavailable')
+  if ([401, 403, 410].includes(response.status)) {
+    return { unavailable: true, ended: 'watch' in body, error: '交互页已失效。' }
+  }
+  if (!response.ok) throw Error('无法加载交互页')
   return response.json()
 }
 
 interface Watch { key: string; expires: number }
 
-function CopyAnswer({ id, watch, view }: { id: string; watch?: Watch; view?: string }) {
+function CopyAnswer({ id, share }: {
+  id: string; share?: (signal: AbortSignal) => Promise<LiveResponse>
+}) {
   const [label, setLabel] = useState('复制本题链接')
   const [url, setUrl] = useState('')
   const current = useRef<AbortController | undefined>(undefined)
@@ -23,7 +28,7 @@ function CopyAnswer({ id, watch, view }: { id: string; watch?: Watch; view?: str
     const controller = current.current = new AbortController()
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
     try {
-      const answer = view ? (await post({ op: 'share', watch: watch?.key, view }, signal)).share : id
+      const answer = share ? (await share(signal)).share : id
       if (!answer || !/^[\w-]{32}$/.test(answer) || signal.aborted) throw Error('Unavailable')
       const link = location.origin + '/workmate-live#' + answer
       try {
@@ -113,43 +118,39 @@ export function Sidebar({ id, ticket }: { id: string; ticket?: string }) {
     }
   }, [watch, view, end])
   const request = useCallback(async (body: object, signal: AbortSignal) => {
+    if ('op' in body && body.op === 'reset') editing.current = true
     const target = watch ? { watch: watch.key, view } : { id }
     const result = await post({ ...body, ...target }, signal)
     if (signal.aborted || !watch) return result
     if (result.ended) end()
     else if ('op' in body && body.op === 'read') {
-      const focused = document.activeElement?.closest('.wm-program-view')
+      const focused = document.activeElement?.closest('.wm-program')
       if (result.next && !pinned.current && !editing.current && !focused && !document.hidden) switchTo(result.next)
       else offer(result.next)
     }
     return result
   }, [id, watch, view, switchTo, end])
 
-  if (opening) return <small>正在打开交互…</small>
-  const controls = watch ? <div className="wm-follow">
-    <div className="wm-live-row">
-      <small>{paused ? '已暂停跟随' : '限时跟随本话题'} · 至 {new Date(watch.expires).toLocaleTimeString('zh-CN',
-        { hour: '2-digit', minute: '2-digit', hour12: false })}</small>
-      <button type="button" onClick={() => { switching.current?.abort(); pinned.current = !paused; pause(!paused) }}>
-        {paused ? '恢复跟随' : '暂停跟随'}
-      </button>
-    </div>
-    <details><summary>跟随范围与分享</summary>
-      <p>原入口可转发。自发送起 30 分钟内，持有人可跟随打开后同一提问人在本话题的新演示。复制本题链接只分享这一题。</p>
-      <CopyAnswer key={view ?? id} id={id} watch={watch} view={view} />
-    </details>
-    {next && <div role="status" className="wm-live-row wm-follow-next">
-      <span>有新演示，当前操作已保留</span>
-      <button type="button" className="wm-primary" onClick={() => switchTo(next)}>查看新题</button>
-    </div>}
-  </div> : ticket ? <small>跟随已结束，仅显示原题。</small> : null
+  if (opening) return <small>正在打开交互页…</small>
+  const actions = <>
+    <CopyAnswer id={id} share={view ? signal => request({ op: 'share' }, signal) : undefined} />
+    {watch && <button type="button" onClick={() => {
+      switching.current?.abort()
+      pinned.current = !paused
+      pause(!paused)
+    }}>{paused ? '恢复跟随' : '暂停跟随'}</button>}
+  </>
   const hold = (event: React.SyntheticEvent) => {
-    if ((event.target as Element).closest('.wm-program-view, .wm-program-header button')) {
+    const target = event.target as Element
+    if (target.closest('.wm-page-tools')) switching.current?.abort()
+    if (target.closest('.wm-program-view')) {
       switching.current?.abort()
       editing.current = true
     }
   }
   return <div onPointerDownCapture={hold} onKeyDownCapture={hold} onInputCapture={hold} onClickCapture={hold}>
-    <Program key={view ?? id} sidebar request={request} toolbar={controls} initial={selected?.initial} />
+    <Program key={watch?.key ?? id} request={request} sidebarActions={actions} initial={selected?.initial}>
+      {watch && next && <button className="wm-page-next" type="button" onClick={() => switchTo(next)}>查看新题</button>}
+    </Program>
   </div>
 }

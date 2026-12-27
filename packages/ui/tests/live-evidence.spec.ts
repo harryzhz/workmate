@@ -95,6 +95,7 @@ it('uses only surviving evidence in playback, handover, clipboard and PNG', asyn
     await click('保存图片')
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(download).toHaveBeenCalledTimes(1)
+    expect(painted[0]).toBe('WorkMate 交互页')
     for (const output of [handover, writeText.mock.calls[0]![0], painted.join('')]) {
       for (const point of points) {
         expect(output.includes(point.at)).toBe(point.at === at)

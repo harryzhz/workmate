@@ -1,0 +1,25 @@
+import type { InboundLarkMessage, LarkBotConfig } from '@workmate/channel-lark'
+import type { AgentDecision } from '../session-coordinator.js'
+import type { LarkPendingTurn } from '../types.js'
+
+export type PageTurn = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'> & {
+  readonly mode: 'explicit' | 'auto' | 'empty'
+}
+
+// Stored with the original inbound envelope. No program, page ID or session ticket is persisted here.
+export function pageTurn(mode: PageTurn['mode'], decision: AgentDecision): PageTurn {
+  const { agentPreset, runtimeProfileId, model, reasoningEffort } = decision
+  return { mode, agentPreset, runtimeProfileId, model, reasoningEffort }
+}
+
+export function samePageRecipient(turn: Pick<LarkPendingTurn, 'botId' | 'chatId' | 'messageId' | 'inboundMsg' | 'replyMode'>,
+  bot: LarkBotConfig | undefined, msg: InboundLarkMessage | undefined, mode: LarkPendingTurn['replyMode']) {
+  const original = turn.inboundMsg
+  return !!original && !!msg && !!bot?.enabled && msg.senderType === 'user' && !!msg.senderOpenId &&
+    bot.id === turn.botId && msg.botId === bot.id && original.botId === bot.id &&
+    msg.larkAppId === bot.larkAppId && original.larkAppId === bot.larkAppId &&
+    msg.chatId === turn.chatId && original.chatId === turn.chatId && msg.chatType === original.chatType &&
+    msg.messageId === turn.messageId && original.messageId === turn.messageId &&
+    msg.senderOpenId === original.senderOpenId && msg.rootId === original.rootId && msg.threadId === original.threadId &&
+    msg.replyAnchorMessageId === original.replyAnchorMessageId && mode === turn.replyMode
+}

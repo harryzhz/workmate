@@ -4,6 +4,7 @@ import {
   FEISHU_CARD_FALLBACK_TEXT,
   detectImageMediaType,
   extensionForImageMediaType,
+  stripCapabilityLinks,
   type LarkBotTransport,
   type SupportedImageMediaType,
 } from '@workmate/channel-lark'
@@ -108,7 +109,7 @@ export class InboundMediaCache {
     options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<PrefetchedQuotedMessage | undefined> {
     const id = messageId.trim()
-    if (!id) return undefined
+    if (!id || transport.isMessageRecalled?.(id)) return undefined
     if (this.quoteCache.has(id)) {
       return this.quoteCache.get(id) ?? undefined
     }
@@ -121,12 +122,12 @@ export class InboundMediaCache {
       options.timeoutMs ?? QUOTE_PREFETCH_TIMEOUT_MS,
       options.signal,
     )
-    if (!detail) {
+    if (!detail || transport.isMessageRecalled?.(id)) {
       this.quoteCache.set(id, null)
       return undefined
     }
 
-    const rawText = detail.text?.trim() ?? ''
+    const rawText = stripCapabilityLinks(detail.text?.trim() ?? '')
     const isCardUpgradePlaceholder =
       detail.msgType === 'interactive' && rawText === FEISHU_CARD_FALLBACK_TEXT
     const text = isCardUpgradePlaceholder ? '' : rawText
@@ -168,6 +169,7 @@ export class InboundMediaCache {
     imageKey: string,
     options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
   ): Promise<ContentBlock | undefined> {
+    if (transport.isMessageRecalled?.(messageId)) return undefined
     const cacheKey = `${messageId}:${imageKey}`
     if (this.imageCache.has(cacheKey)) {
       return this.imageCache.get(cacheKey) ?? undefined
@@ -180,7 +182,7 @@ export class InboundMediaCache {
       options.timeoutMs ?? IMAGE_DOWNLOAD_TIMEOUT_MS,
       options.signal,
     )
-    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES || transport.isMessageRecalled?.(messageId)) {
       this.imageCache.set(cacheKey, null)
       return undefined
     }

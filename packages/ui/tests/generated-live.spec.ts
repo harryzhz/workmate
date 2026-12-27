@@ -24,7 +24,17 @@ function setupWindow() {
   return { win, download, blob }
 }
 
-it('renders drawing semantics, labels the original text, and exports the page result', async () => {
+function pageTools() {
+  return document.querySelector<HTMLButtonElement>('button[aria-label="交互页操作"]')!
+}
+
+async function openTools() {
+  expect(pageTools().getAttribute('aria-expanded')).toBe('false')
+  await act(async () => pageTools().click())
+  expect(pageTools().getAttribute('aria-expanded')).toBe('true')
+}
+
+it('renders only the drawing and exports the current result from the Web menu', async () => {
   const { download, blob } = setupWindow()
   const fill = '#' + '4b82ce'
   const snapshot: LiveSnapshot = {
@@ -38,21 +48,24 @@ it('renders drawing semantics, labels the original text, and exports the page re
   const root = createRoot(document.querySelector('main')!)
   const request = vi.fn(async () => ({ snapshot }))
   try {
-    await act(async () => root.render(createElement(Program, { request, sidebar: true })))
+    await act(async () => root.render(createElement(Program, { request })))
     const path = document.querySelector('svg path')!
     expect(path.getAttribute('stroke')).toBe(fill)
     expect(path.getAttribute('stroke-dasharray')).toBe('6 5')
     expect(path.getAttribute('opacity')).toBe('0.6')
     expect(document.querySelector('svg text')?.getAttribute('text-anchor')).toBe('middle')
-    expect(document.querySelector('summary')?.textContent).toBe('初始说明')
-    expect(document.querySelector('details p')?.textContent).toBe('初始长度 5')
+    expect(document.querySelector('section')?.getAttribute('aria-label')).toBe('WorkMate 交互页')
+    expect(document.querySelector('details')).toBeFalsy()
+    expect(document.body.textContent).not.toMatch(/WorkMate|初始说明|初始长度|导出|重置/)
     expect(document.body.textContent).toContain('当前长度 6')
-    await act(async () => root.render(createElement(Program, { request })))
+    await openTools()
     const button = Array.from(document.querySelectorAll('button')).find(n => n.textContent === '导出当前结果')
     await act(async () => button!.click())
     expect(download).toHaveBeenCalledOnce()
     const result = await (blob.mock.calls[0]![0] as Blob).text()
+    expect(result).toContain('WorkMate 交互页')
     expect(result).toContain('当前长度 6')
+    expect(result).not.toMatch(/初始说明|初始长度/)
     expect(result).not.toMatch(/grant|function view|session|ticket/)
   } finally {
     await act(async () => root.unmount())
@@ -75,7 +88,7 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
   const root = createRoot(document.querySelector('main')!)
   const hold = Promise.withResolvers<void>()
   let revoked = false
-  const request = vi.fn(async (input: object) => {
+  const request = vi.fn(async (input: object, _signal: AbortSignal) => {
     const { op, cursor } = input as { op: string; cursor?: string }
     if (revoked) return { unavailable: true, error: '交互已失效' }
     if (op === 'act' && !cursor) await hold.promise
@@ -84,7 +97,14 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
   })
   const button = (label: string) => Array.from(document.querySelectorAll('button')).find(n => n.textContent === label)!
   try {
-    await act(async () => root.render(createElement(Program, { request, sidebar })))
+    if (sidebar) vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { id, ...body } = JSON.parse(String(init.body))
+      expect(id).toBe('answer')
+      return Response.json(await request(body, init.signal!))
+    })
+    await act(async () => root.render(sidebar
+      ? createElement(Sidebar, { id: 'answer' })
+      : createElement(Program, { request })))
     expect(document.body.textContent).not.toMatch(/原卡|提交|同步|确认|登录码|编辑码/)
     expect(document.querySelector('.wm-primary')?.getAttribute('aria-pressed')).toBe('false')
     await act(async () => { button('加 2').click(); button('加 2').click() })
@@ -93,12 +113,16 @@ it.each([true, false])('queues actions, resets privately and clears revoked resu
     expect(request).toHaveBeenLastCalledWith({ op: 'act', cursor: '2', action: 'add', value: undefined }, expect.anything())
     expect(document.querySelector('.wm-metric')?.textContent).toBe('数量4件')
     expect(document.querySelector('.wm-primary')?.getAttribute('aria-pressed')).toBe('true')
+    await openTools()
     await act(async () => button('重置页面').click())
+    expect(pageTools().getAttribute('aria-expanded')).toBe('false')
+    await openTools()
     expect(document.querySelector('.wm-metric')?.textContent).toBe('数量0件')
     revoked = true
     await act(async () => { win.dispatchEvent(new win.Event('focus')) })
     expect(document.querySelector('.wm-program-view')).toBeFalsy()
     expect(document.body.textContent).toContain('交互已失效')
+    expect(document.querySelector('button')).toBeFalsy()
   } finally {
     await act(async () => root.unmount())
     vi.restoreAllMocks()
@@ -152,13 +176,17 @@ it.each(['recalled', 'offline', 'edited', 'denied', 'read-offline', 'read-edited
         else hold.resolve(reason === 'edited' ? { snapshot: snapshot('third') } : {})
       })
       if (reason === 'denied') {
-        expect(document.body.textContent).toContain('跟随已结束')
+        expect(document.body.textContent).not.toMatch(/跟随|second|third/)
+        await openTools()
+        expect(button('暂停跟随')).toBeUndefined()
         expect(button('first 1')).toBeDefined()
         return
       }
       next = 'fourth'
       await refresh()
       expect(button(reason.endsWith('edited') ? 'second 3' : 'second 2')).toBe(active)
+      expect(document.body.textContent).not.toMatch(/跟随|转发|初始说明/)
+      await openTools()
       expect(button('暂停跟随')).toBeDefined()
       await act(async () => button('查看新题').click())
       expect(button('fourth 1')).toBeDefined()
@@ -168,3 +196,97 @@ it.each(['recalled', 'offline', 'edited', 'denied', 'read-offline', 'read-edited
       vi.unstubAllGlobals()
     }
   })
+
+it('retries a failed load in place, shares only the current answer, then clears all actions on denial', async () => {
+  const { win } = setupWindow()
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  const id = 'a'.repeat(32)
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  vi.stubGlobal('location', { origin: 'https://example.org' })
+  const fetch = vi.fn()
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(Response.json({ snapshot: { tree: '我的试算', summary: '上文' } }))
+    .mockResolvedValueOnce(new Response('', { status: 403 }))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    await act(async () => root.render(createElement(Sidebar, { id })))
+    expect(document.querySelector('button')!.textContent).toBe('重试')
+    await act(async () => document.querySelector('button')!.click())
+    expect(document.body.textContent).toContain('我的试算')
+    expect(document.body.textContent).not.toMatch(/重试|上文|重置|复制|跟随/)
+    await openTools()
+    expect(document.body.textContent).not.toMatch(/导出|跟随/)
+    const escape = new win.Event('keydown', { bubbles: true })
+    Object.defineProperty(escape, 'key', { value: 'Escape' })
+    await act(async () => { document.querySelector('[role=group] button')!.dispatchEvent(escape) })
+    expect(document.body.textContent).not.toMatch(/重置|复制/)
+    await openTools()
+    const copy = Array.from(document.querySelectorAll('button')).find(button => button.textContent === '复制本题链接')
+    await act(async () => copy!.click())
+    expect(writeText).toHaveBeenCalledWith('https://example.org/workmate-live#' + id)
+    await act(async () => { win.dispatchEvent(new win.Event('focus')) })
+    expect(document.querySelector('button')).toBeFalsy()
+    expect(document.body.textContent).not.toMatch(/重试|我的试算|上文|重置|复制/)
+    expect(fetch).toHaveBeenCalledTimes(3)
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe('/workmate-live')
+      expect(init.credentials).toBe('omit')
+      expect(JSON.parse(init.body)).toEqual({ op: 'read', id })
+    }
+  } finally {
+    await act(async () => root.unmount())
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+it('copies only the selected answer from a legacy watch and clears it on revoked share', async () => {
+  setupWindow()
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  vi.stubGlobal('location', { origin: 'https://example.org' })
+  const id = 'a'.repeat(32)
+  const selected = 'b'.repeat(32)
+  const denied = { unavailable: true, ended: true, error: '权限已失效' }
+  let revoked = false
+  const share = vi.fn()
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    if (body.op === 'follow') return Response.json({ watch: 'first', expires: Date.now() + 60000 })
+    if (body.op === 'leave') return Response.json({})
+    if (body.op === 'share') {
+      share(body)
+      return Response.json(revoked ? denied : { share: selected })
+    }
+    if (revoked) return Response.json(denied)
+    if (body.candidate) return Response.json({ snapshot: { tree: '新题' }, watch: 'second' })
+    return Response.json({ snapshot: { tree: '原题' }, next: 'candidate' })
+  })
+  const copy = () => act(async () => {
+    const button = Array.from(document.querySelectorAll('button')).find(node => node.textContent === '复制本题链接')
+    button!.click()
+  })
+  try {
+    await act(async () => root.render(createElement(Sidebar, { id, ticket: 'legacy' })))
+    expect(document.body.textContent).toContain('新题')
+    await openTools()
+    await copy()
+    expect(share).toHaveBeenCalledWith({ op: 'share', watch: 'second', view: 'candidate' })
+    expect(writeText).toHaveBeenCalledWith('https://example.org/workmate-live#' + selected)
+    await act(async () => pageTools().click())
+    await openTools()
+    revoked = true
+    await copy()
+    expect(writeText).toHaveBeenCalledOnce()
+    expect(document.body.textContent).not.toMatch(/新题|原题|跟随|重试|复制/)
+    expect(document.querySelector('button')).toBeFalsy()
+  } finally {
+    await act(async () => root.unmount())
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})

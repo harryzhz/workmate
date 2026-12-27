@@ -1,3 +1,4 @@
+import { pageTurn } from '../live/turn.js'
 import { directLive, routeLive } from '../live.js'
 import { prepareQuestionRetry } from '../question-admission.js'
 import { isQuestionReply } from '../ask-user-resume.js'
@@ -218,7 +219,8 @@ export class InboundTurnExecutor {
       this.recordInitialTurnInboundMetric(bot, transport, msg, decision, resolvedChatName, startedMs)
     }
 
-    const live = routeLive(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig), this.host.store)
+    const live = routeLive(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig),
+      this.host.store, recovery?.pageDelivery)
     decision = live.decision
     const routerConfig = live.router
     const mediaCache = new InboundMediaCache()
@@ -411,8 +413,10 @@ export class InboundTurnExecutor {
       originHuman,
     } = options
     const requested = directLive(bot, msg, decision, this.host.store)
+    const pageDelivery = recovery?.pageDelivery ??
+      (requested && requested !== 'auto' ? pageTurn(requested, decision) : undefined)
     return this.registry.registerActiveTurn({
-      ...(requested && requested !== 'auto' ? { silenceForbidden: true } : {}),
+      ...(pageDelivery ? { pageDelivery, silenceForbidden: pageDelivery.mode !== 'auto' } : {}),
       ...(recovery ? { id: recovery.pendingTurnId } : {}),
       traceId,
       botId: bot.id,

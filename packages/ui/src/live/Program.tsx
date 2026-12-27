@@ -81,10 +81,10 @@ function render(n: LiveNode, act: Act, busy: boolean, key: string): ReactNode {
 }
 
 function downloadResult(view: LiveSnapshot) {
-  const body = ['WorkMate Live', describeLive(view.tree), '', '初始说明', view.summary].join('\n')
+  const body = ['WorkMate 交互页', describeLive(view.tree)].join('\n')
   const url = URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' }))
   const link = document.createElement('a')
-  link.download = 'workmate-live.txt'
+  link.download = 'workmate-pages.txt'
   link.href = url
   link.click()
   URL.revokeObjectURL(url)
@@ -96,7 +96,7 @@ type Operation = { op: 'read' } | { op: 'reset' } | { op: 'act'; action: string;
 // A reset or a new answer detaches the entire queue, including late responses.
 function useProgram(request: Request, initial?: LiveSnapshot) {
   const [view, update] = useState<LiveSnapshot | undefined>(initial)
-  const [notice, notify] = useState('')
+  const [notice, notify] = useState<{ message: string; retry?: boolean }>()
   const [busy, wait] = useState(false)
   const container = useRef<HTMLElement>(null)
   const send = useRef<(op: Operation) => void>(() => {})
@@ -116,24 +116,32 @@ function useProgram(request: Request, initial?: LiveSnapshot) {
           const result = await request({ ...op, cursor }, signal)
           if (controller.signal.aborted) return
           signal.throwIfAborted()
+          if (result.unavailable || result.ended) {
+            pending.length = 0
+            cursor = undefined
+            update(undefined)
+            notify({ message: result.error || '交互页已失效。' })
+            return
+          }
           if (result.retryAfterMs) {
             await new Promise<void>(resolve => setTimeout(resolve, Math.min(1000, result.retryAfterMs!)))
             signal.throwIfAborted()
             continue
           }
-          if (result.snapshot || result.unavailable || reading) {
+          if (reading && !result.snapshot) throw Error('无法加载交互页')
+          if (result.snapshot) {
             cursor = result.cursor
             update(result.snapshot)
           }
-          if (result.error || result.unavailable) pending.length = 0
-          notify(result.error ?? '')
+          if (result.error) pending.length = 0
+          notify(result.error ? { message: result.error } : undefined)
           return
         }
       } catch {
         if (controller.signal.aborted) return
         pending.length = 0
-        if (reading) update(undefined)
-        notify('加载失败，请重试。')
+        update(undefined)
+        notify({ message: '交互页加载失败', retry: true })
       } finally {
         if (current === controller) {
           current = undefined
@@ -153,7 +161,7 @@ function useProgram(request: Request, initial?: LiveSnapshot) {
         } else {
           const last = pending.at(-1)
           if (op.value !== undefined && last?.op === 'act' && last.action === op.action) pending.pop()
-          if (pending.length >= 32) return notify('操作过快，请稍后重试。')
+          if (pending.length >= 32) return notify({ message: '操作过快，请稍后重试。' })
           pending.push(op)
           return
         }
@@ -181,29 +189,60 @@ function useProgram(request: Request, initial?: LiveSnapshot) {
   return { view, notice, busy, container, send }
 }
 
-export function Program({ request, sidebar, toolbar, initial }: {
-  request: Request; sidebar?: boolean; toolbar?: ReactNode; initial?: LiveSnapshot
+function PageTools({ reset, children }: { reset: () => void; children: ReactNode }) {
+  const [open, toggle] = useState(false)
+  const tools = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const close = () => {
+    toggle(false)
+    trigger.current?.focus()
+  }
+  useEffect(() => {
+    if (!open) return
+    const dismiss = (event: Event) => {
+      if (!tools.current?.contains(event.target as Node)) toggle(false)
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('focusin', dismiss)
+    }
+  }, [open])
+  return <div className="wm-page-tools" ref={tools} onKeyDown={event => {
+    if (open && event.key === 'Escape') {
+      event.stopPropagation()
+      close()
+    }
+  }}>
+    <button type="button" ref={trigger} aria-label="交互页操作" aria-expanded={open}
+      onClick={() => toggle(!open)}>•••</button>
+    {open && <div className="wm-page-options" role="group" aria-label="交互页操作">
+      <button type="button" onClick={() => { close(); reset() }}>重置页面</button>
+      {children}
+    </div>}
+  </div>
+}
+
+export function Program({ request, sidebarActions, initial, children }: {
+  request: Request; sidebarActions?: ReactNode; initial?: LiveSnapshot; children?: ReactNode
 }) {
   const { view, notice, busy, container, send } = useProgram(request, initial)
   const act: Act = (action, value) => send.current({ op: 'act', action, value })
-  return <section className="wm-live wm-program" ref={container} aria-label="WorkMate Live">
-    <div className="wm-live-row wm-program-header"><strong>WorkMate Live</strong>
-      {view && <button type="button" onClick={() => send.current({ op: 'reset' })}>重置页面</button>}
-    </div>
-    {toolbar}
-    {view && <div className="wm-program-view" aria-busy={busy}>
-      {render(view.tree, act, busy, 'root')}
-    </div>}
-    {view && sidebar && view.summary && <details className="wm-program-summary">
-      <summary>初始说明</summary><p>{view.summary.replace(/\*\*([^*]+)\*\*/g, '$1')}</p>
-    </details>}
-    {view && !sidebar && <div className="wm-live-actions">
-      <button type="button" disabled={busy} onClick={() => downloadResult(view)}>导出当前结果</button>
-    </div>}
-    {!view && !notice && <small>正在加载交互…</small>}
+  return <section className="wm-live wm-program" ref={container} aria-label="WorkMate 交互页">
+    {view && <>
+      <PageTools reset={() => send.current({ op: 'reset' })}>
+        {sidebarActions ?? <button type="button" disabled={busy} onClick={() => downloadResult(view)}>导出当前结果</button>}
+      </PageTools>
+      <div className="wm-program-view" aria-busy={busy}>
+        {render(view.tree, act, busy, 'root')}
+      </div>
+      {children}
+    </>}
+    {!view && !notice && <small>正在加载交互页…</small>}
     {notice && <div role="status" className="wm-live-row">
-      <small>{notice}</small>
-      <button type="button" onClick={() => send.current({ op: 'read' })}>刷新</button>
+      <small>{notice.message}</small>
+      {notice.retry && <button type="button" onClick={() => send.current({ op: 'read' })}>重试</button>}
     </div>}
   </section>
 }

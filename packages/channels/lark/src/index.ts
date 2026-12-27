@@ -171,6 +171,7 @@ export {
   type TransportDiagnosticsSnapshot,
   type UpdateLarkChatTabInput,
 } from './lark-transport.js'
+export { stripCapabilityLinks } from './capability-links.js'
 export {
   DEFAULT_IN_MEMORY_OUTBOUND_CARD_CACHE_SIZE,
   InMemoryOutboundMessageContentStore,
@@ -693,4 +694,5 @@ export {
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
-export { livePost, liveReplyParts, liveReplyText } from './live-post.js'
+export { pageLinks, type PageEntry } from './page-entry.js'
+export { liveReplyParts, liveReplyText, pageFooter } from './live-post.js'

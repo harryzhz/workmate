@@ -136,22 +136,22 @@ describe('runtime draft submission', () => {
         ...botProps, bots: [record], target, onSave, listenerTemplates: [],
       })))
       await click(button('实验性'))
-      return control('WorkMate Live')?.textContent
+      return control('WorkMate 交互页')?.textContent
     }
     expect(await open('room-a', false)).toBe('跟随数字伙伴（关闭）')
-    await choose('WorkMate Live', 'on')
+    await choose('WorkMate 交互页', 'on')
     await click(button('保存'))
     const first = onSave.mock.calls.at(-1)![0]
     expect(first).toMatchObject({ botId: bot.id, chatId: 'room-a', liveEnabled: 'on' })
     expect(onSave.mock.calls.at(-1)![1]).toBeUndefined()
     expect(await open('room-b', true)).toBe('跟随数字伙伴（开启）')
-    await choose('WorkMate Live', 'off')
+    await choose('WorkMate 交互页', 'off')
     await click(button('保存'))
     const second = onSave.mock.calls.at(-1)![0]
     expect(second).toMatchObject({ chatId: 'room-b', liveEnabled: 'off' })
     expect(await open('room-a', false, first)).toBe('开启')
     expect(await open('room-b', true, second)).toBe('关闭')
-    await choose('WorkMate Live', 'inherit')
+    await choose('WorkMate 交互页', 'inherit')
     await click(button('保存'))
     const reset = onSave.mock.calls.at(-1)![0]
     expect(reset.liveEnabled).toBe('inherit')

@@ -1,3 +1,4 @@
+import { liveRequest } from '@workmate/live'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -659,6 +660,32 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(
       decideLarkRouting(botOn, msg, { groupConfig: offGroup, hasActiveSessionForRoute: () => false }),
     ).toMatchObject({ action: 'agent', sendIntermediateMessages: false })
+  })
+
+  it('retains code indentation for page intent in private chats, mentions, posts and thread replies', () => {
+    const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
+    const mentions = [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }]
+    const route = (msg: Partial<InboundLarkMessage>) =>
+      decideLarkRouting(bot, createMessage(msg), { hasActiveSessionForRoute: () => true })
+    for (const [input, mode] of [
+      ['/page 调整', 'explicit'], ['/page', 'empty'], ['交互页：测试', 'explicit'], ['交互演示：试试', 'explicit'],
+      ['   /page 试试', 'explicit'], ['    /page 代码', 'auto'], ['\t/page 代码', 'auto'], ['\n    交互页：代码', 'auto'],
+      ['> /page 引用', 'auto'], ['/live 调整', 'auto'], ['/live', 'auto'], ['/pages', 'auto'],
+    ]) {
+      const post = parseLarkMessageContent('post', JSON.stringify({ content: [[{ tag: 'text', text: input }]] }))
+      for (const msg of [
+        { chatType: 'p2p', senderOpenId: 'ou_owner', text: input },
+        { mentions, text: '@_user_1' + input },
+        { mentions, text: '<at user_id="ou_bot"></at>' + input },
+        { mentions, msgType: 'post', text: post.text },
+        { threadId: 'omt_thread', rootId: 'om_root', text: input },
+      ]) {
+        const decision = route(msg)
+        expect(decision.action).toBe('agent')
+        if (decision.action === 'agent') expect(liveRequest(decision.userText)).toBe(mode)
+      }
+    }
+    expect(route({ mentions, text: '@_user_1    /status' })).toMatchObject({ action: 'command', command: { name: 'status' } })
   })
 
   it('resolves mentionTriggerMode from bot default and per-group inherit/override policies', () => {

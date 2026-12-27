@@ -1,3 +1,6 @@
+import { resolveEffectiveRouterConfig } from '@workmate/channel-lark'
+import { routeLive } from '../live.js'
+import { samePageRecipient } from '../live/turn.js'
 import { isQuestionReply, questionReplyDecision } from '../ask-user-resume.js'
 import type {
   InboundLarkMessage,
@@ -251,7 +254,8 @@ export class TurnRecoveryCoordinator {
     const surviving: LarkPendingTurn[] = []
     let recalledCount = 0
     for (const m of members) {
-      if (this.registry.isMessageRecalled(m.botId, m.messageId)) {
+      if (this.registry.isMessageRecalled(m.botId, m.messageId) ||
+          this.host.store.outboundCardRepo?.isRecalled(m.messageId)) {
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
           const recalledTransport = this.host.connections.getTransport(m.botId)
@@ -421,12 +425,13 @@ export class TurnRecoveryCoordinator {
     const claimed = survivingMembers.filter(member => this.host.store.deletePendingTurn(member.id))
     if (!claimed.length) return true
     const tracked = claimed.map(member => this.trackRecoveredDelivery(member))
-    const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed())
+    const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed(), inspection.pageDetected)
     try {
       await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
       const lead = claimed.at(-1)!
       await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
         bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets,
+        pageDetected: inspection.pageDetected,
         replyText: inspection.replyText,
         missedIntermediates: inspection.missedIntermediates,
         silencedByTool: inspection.silencedByTool,
@@ -550,6 +555,8 @@ export class TurnRecoveryCoordinator {
         })
       : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName)
     if (decision.action !== 'agent') return false
+    if (survivingMembers.some(m => m.inboundMsg?.pageDelivery) &&
+        (survivingMembers.length !== 1 || !samePageRecipient(item, bot, item.inboundMsg, decision.replyMode))) return false
     const isHotReload = item.interruptKind === 'hot_reload'
     if (isHotReload) {
       this.recordHotReloadDelta({ reattachedCount: 1 })
@@ -590,7 +597,8 @@ export class TurnRecoveryCoordinator {
         sessionId: item.sessionId,
         lead: item,
         members: survivingMembers,
-        decision,
+        decision: routeLive(bot, item.inboundMsg, decision, resolveEffectiveRouterConfig(bot, groupConfig),
+          this.host.store, item.inboundMsg.pageDelivery).decision,
         groupConfig,
         ...(knownChatName ? { resolvedChatName: knownChatName } : {}),
         skipFirstIntermediates: totalSentIntermediates,
@@ -1008,6 +1016,8 @@ export class TurnRecoveryCoordinator {
     })
     const effectiveReplayMsg = mergedBatch.mergedMsg
     const decision = mergedBatch.mergedDecision
+    if (peerItems.some(peer => peer.inboundMsg?.pageDelivery) || (replayMsg.pageDelivery &&
+        (peerItems.length || !samePageRecipient(item, bot, effectiveReplayMsg, decision.replyMode)))) return false
 
     const isGracefulShutdown =
       item.interruptKind === 'graceful_shutdown' || item.interruptKind === 'hot_reload'
@@ -1091,6 +1101,7 @@ export class TurnRecoveryCoordinator {
       traceId,
       {
         pendingTurnId: item.id,
+        pageDelivery: item.inboundMsg?.pageDelivery,
         ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),
         ...(targetSessionId ? { previousSessionId: targetSessionId } : {}),
         ...(targetSessionId ? { forceResumeSessionId: targetSessionId } : {}),

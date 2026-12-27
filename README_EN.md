@@ -133,19 +133,15 @@ workmate migrate --from ~/.dsh
 
 ---
 
-## WorkMate Live (experimental, off by default)
+## WorkMate Pages (experimental, off by default)
 
-Enable **WorkMate Live** in the partner’s experimental settings. Direct chats use the partner default. Under **Group settings → Experimental**, choose **Follow partner** (the default, showing its current value), **On** or **Off** for each partner and group. Group admission and session permissions still apply. Disabling Live suspends links and Web interactions while keeping delivered text visible. Re-enabling restores unexpired answers with unchanged bindings.
+Enable **WorkMate Pages** in the partner’s experimental settings. Direct chats use the partner default. Under **Group settings → Experimental**, choose **Follow partner** (the default), **On** or **Off** for each partner and group. Group admission and session permissions still apply. Disabling Pages suspends links and Web interactions while keeping delivered text visible. Re-enabling restores unexpired answers with unchanged bindings.
 
-Start a direct question with `/live` or `交互演示：`, or ask naturally. Feishu receives the full answer and an **打开 Live 交互** (Open Live interaction) link. Long answers are split into posts with one link at the end. Supported desktop clients open the chat sidebar. Mobile clients open the same answer. The deployment must be reachable from the client. Invalid programs fall back to text.
+Send `/page Help me practice binary search`, start with `交互页：` or `交互演示：`, or ask naturally. Feishu receives the full answer as a card or rich-text post, with the configured footer. Only the last part of a long answer includes **打开交互页** (Open interactive page) and the footer. Supported desktop clients open the chat sidebar. Mobile clients open the same answer. Configure a root URL reachable from the client. If generation fails or the URL is unusable, the text remains available.
 
-WorkMate Web automatically shows each interaction inline for Owners with session control. Earlier answers remain independently usable. Each page starts independently. Sliders, presets and step controls affect only that page. Use **Reset page** to start over or export the current result from WorkMate Web. The model chooses diagrams, metrics, swatches and controls for each answer. Generated programs run in a process-isolated QuickJS sandbox. The browser renders validated data only.
+**New links share only one answer.** Anyone with the link can open and forward that page. It grants no access to the session, drafts or future answers. Draft sharing is off by default. Existing follow links retain their original permissions and expiration. Single-answer links expire within seven days, with up to 1,000 answers per instance. Recalling the question or any part of the reply invalidates the page.
 
-Single-answer links open one demo. Older links, direct messages, loopback deployments and unverified topics keep this behavior. Links expire within seven days, with up to 1,000 answers per instance.
-
-**Limited topic following** requires an eligible group with session links, guest read access and per-topic sessions enabled. For up to 30 minutes from issuance, an open sidebar can follow new demos from the same asker in that topic and session. It skips earlier demos and later message text. Pausing or interacting keeps your work in place until you select the new demo. Closing the page, restarting the service or losing access ends following.
-
-**Forwarding the original entry shares its remaining follow access.** Choose **复制本题链接** (Copy this demo link) under the sharing disclosure to share only the current demo. Page state is temporary and resets on reload or after extended inactivity. Cancelling delivery or recalling the question or reply invalidates the interaction.
+Controls affect only the current page. Reloading or extended inactivity resets its state. Use the corner menu to reset the page or copy the single-answer link in the sidebar. Owners with session control can interact with each page inline in WorkMate Web and export the current result. Generated programs run in a process-isolated QuickJS sandbox. The browser renders validated data only.
 
 The original backlog simulator remains available for replay and handover. Historical group forecasts and private forecasts require the original question to match the current app, partner, session, chat type and chat ID. Only the text answer appears while the question is unavailable or the origin differs. Ask when a backlog will clear and include the starting time, backlog size, throughput per group, arrival rate, deadline and any write limit. Feishu keeps the readable answer and the existing session link policy. In an authorized Owner session, a supported answer adds a local forecast, optional sample playback and an editable handover in the same conversation.
 

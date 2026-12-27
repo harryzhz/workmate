@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { publicReply, publicReplyBlocks, readLiveAnswer } from '../src/index.js'
+import { projectReplyBlocks, publicReply, publicReplyBlocks, readLiveAnswer, readProgram } from '../src/index.js'
 
 const plan = { v: 1, scope: 'ab12ab12ab12ab12', at: '14:24', backlog: 1800000, perGroup: 500,
   inflow: 3000, minutes: 15, groups: 10, cap: null }
@@ -311,6 +311,46 @@ describe('Live proposal boundary', () => {
       expect(publicReplyBlocks([...parts, '   ```workmate-history', 'private'])).toEqual([example])
     }
     expect(publicReplyBlocks([text, '```workmate-live', 'private'])).toEqual([text])
+  })
+
+  it('isolates every reserved opener split across logical blocks without promoting it to a program', () => {
+    for (const marker of ['```', '~~~']) {
+      for (const name of ['workmate-live-jsx', 'workmate-live', 'workmate-history']) {
+        const header = marker + name
+        for (let i = 1; i < header.length; i++) {
+          const parts = [text + '\r\n' + header.slice(0, i), header.slice(i) + ' v=2\r\n私有内容', marker, '补充']
+          const answer = projectReplyBlocks(parts)
+          expect(answer.texts.join('')).toBe(text + '\r\n\n补充')
+          expect(answer.program).toBeUndefined()
+          expect(projectReplyBlocks([text, header.slice(0, i), header.slice(i), 'private']).texts).toEqual([text])
+        }
+        expect(publicReplyBlocks([text, ...header, '私有内容'.repeat(40000)])).toEqual([text])
+      }
+    }
+  })
+
+  it('hides versioned content through every header split and every truncated body prefix', () => {
+    const header = '```workmate-live-jsx v=2'
+    const body = '仅在程序内出现的内容'
+    for (let split = 1; split < header.length; split++) {
+      for (let end = 0; end <= body.length; end++) {
+        const blocks = [text, header.slice(0, split), header.slice(split) + '\r', '\n' + body.slice(0, end)]
+        expect(publicReplyBlocks(blocks)).toEqual([text])
+        expect(projectReplyBlocks([...blocks, '```']).program).toBeUndefined()
+      }
+    }
+    expect(publicReplyBlocks([text, '```', '`workmate-live-jsx\nprivate', '````'])).toEqual([text])
+  })
+
+  it('preserves real line breaks and outer examples, and requires a public answer before execution', () => {
+    const examples = ['````markdown', '```workmate-live-j', 'sx v=2', '示例', '```', '````']
+    expect(publicReplyBlocks(examples)).toEqual(examples)
+    const ordinary = '```workmate-live-j\nsx\n示例\n```'
+    expect(publicReplyBlocks([ordinary])).toEqual([ordinary])
+    const program = '```workmate-live-jsx\nfunction view(){}\n```'
+    expect(readProgram(program)).toBeUndefined()
+    expect(publicReply(program)).toBe('未收到完整回答。')
+    expect(projectReplyBlocks([text, '```workmate-li', 've-jsx', 'private', '```', program]).program).toBeUndefined()
   })
 
   it('keeps examples inside ordinary fences and strips invalid, oversized and interrupted private blocks', () => {

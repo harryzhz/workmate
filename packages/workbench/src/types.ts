@@ -158,7 +158,7 @@ export interface LarkPendingTurn {
   readonly traceId?: string
   readonly startedAtMs: number
   readonly status?: PendingTurnStatus
-  readonly inboundMsg?: InboundLarkMessage
+  readonly inboundMsg?: InboundLarkMessage & { readonly pageDelivery?: import('./live/turn.js').PageTurn }
   readonly senderName?: string
   readonly intermediateSentCount?: number
   readonly recoveryAttempts?: number

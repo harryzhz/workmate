@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { livePost, type InboundLarkMessage, type LarkBotTransport } from '@workmate/channel-lark'
+import { buildLarkPostPayload, pageLinks, type InboundLarkMessage, type LarkBotTransport } from '@workmate/channel-lark'
 import { controlsOf, describeLive, liveRequest, publicReply, readProgram } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { evaluateLive } from '../src/live/sandbox.js'
@@ -22,6 +22,9 @@ const raw = ['从起点开始。', '```workmate-live-jsx', program, '```'].join(
 const msg = { botId: 'bot', chatId: 'chat', chatType: 'group', messageId: 'source', larkAppId: 'app',
   senderType: 'user', senderOpenId: 'author' } as InboundLarkMessage
 const bot = { id: 'bot', larkAppId: 'app', enabled: true, groupAccessMode: 'all_joined', experimental: { live: true } }
+const receiptFor = (messageId: string) => [{ messageId, larkAppId: msg.larkAppId, chatId: msg.chatId }]
+const footer = { bot: { replyFooterEnabled: false, replyFooterSignature: false, replyFooterModel: false,
+  signature: '', dshSessionLinkInCard: true } }
 let db: BridgeDatabase
 afterEach(() => { vi.restoreAllMocks(); db?.close() })
 
@@ -34,17 +37,23 @@ async function setup(source = program) {
   const host = { store: store as never, signal: new AbortController().signal,
     origin: () => 'https://example.org' }
   const service = new LiveService(host)
-  const ready = (await service.prepare(msg, 'session', 5, source, '调整步长试试。'))!
-  expect(ready.delivered('message')).toBe(true)
-  return { service, id: ready.id, getBot, host }
+  const ready = (await service.prepare(msg, 'session', 5, source, 'reply'))!
+  expect(ready.delivered(receiptFor('message'))).toBe(true)
+  return { service, id: ready.entry.id, getBot, host }
 }
 
 describe('generated Live answers', () => {
   it('recognizes direct prefixes only and strips complete and truncated guest programs', () => {
-    for (const s of ['/live 调一下', ' 交互演示：试试', '交互演示:试试']) expect(liveRequest(s)).toBe('explicit')
-    for (const s of ['/lively', '    /live 示例', '> /live 示例', '讲讲 /live', '```\n/live 示例']) expect(liveRequest(s)).toBe('auto')
-    expect(liveRequest('/live')).toBe('empty')
-    expect(liveReminder(bot as never, 'session', 'mention', '/live 调一下')).toContain('必须生成')
+    for (const s of ['/page 调一下', '   /page 试试', '交互页：试试', ' 交互演示：试试', '交互演示:试试']) {
+      expect(liveRequest(s)).toBe('explicit')
+    }
+    for (const s of ['/live', '/live 调整', '/pages', '    /page 示例', '\n    /page', '\t/page',
+      '> /page 示例', '讲讲 /page', '```\n/page 示例']) expect(liveRequest(s)).toBe('auto')
+    expect(liveRequest('/page')).toBe('empty')
+    const prompt = liveReminder(bot as never, 'session', 'mention', '/page 调一下')
+    expect(prompt).toContain('必须生成')
+    expect(prompt).toContain('打开交互页')
+    expect(prompt).not.toMatch(/<h3>|<details|打开 Live|\/live\b/)
     expect(readProgram(raw)).toBe(program)
     expect(readProgram(raw + '\n' + raw)).toBeUndefined()
     expect(readProgram('````md\n' + raw + '\n````')).toBeUndefined()
@@ -56,17 +65,18 @@ describe('generated Live answers', () => {
   it('routes only explicit, authorized human requests into an independent non-silent turn', () => {
     const router = { enabled: true, coalesceQueuedMessages: true }
     const route = (text: string, trigger = 'mention', source = msg) => routeLive(bot as never, source, {
-      userText: text, trigger, steerMode: 'auto', allowSilentEmptyReply: true, useCard: false,
+      userText: text, trigger, steerMode: 'auto', allowSilentEmptyReply: true, useCard: true, cotEnabled: true,
     } as never, router as never)
-    for (const text of ['/live', '/live 调整', '交互演示：调一下']) {
+    for (const text of ['/page', '/page 调整', '交互演示：调一下']) {
       expect(route(text, 'active-thread')).toMatchObject({
         router: { enabled: false, coalesceQueuedMessages: false },
-        decision: { steerMode: undefined, allowSilentEmptyReply: false, useCard: false },
+        decision: { steerMode: undefined, allowSilentEmptyReply: false, useCard: true, cotEnabled: true },
       })
     }
-    expect(route('/live x', 'listener').router).toBe(router)
-    expect(route('/live x', 'mention', { ...msg, senderType: 'bot' }).router).toBe(router)
-    expect(route('> /live x').router).toBe(router)
+    expect(route('/page x', 'listener').router).toBe(router)
+    expect(route('/page x', 'mention', { ...msg, senderType: 'bot' }).router).toBe(router)
+    expect(route('> /page x').router).toBe(router)
+    expect(route('/live x').router).toBe(router)
     expect(route('普通问题').router).toBe(router)
   })
 
@@ -141,17 +151,20 @@ describe('generated Live answers', () => {
 
   it('keeps full text and sends one native link with no session, credentials or navigation parameters', () => {
     const id = 'a'.repeat(32)
-    const { content } = livePost('https://example.org/private?secret=bad', id, '简短结论'.repeat(200)).zh_cn
+    const { content } = buildLarkPostPayload('简短结论'.repeat(200), { page: { origin: 'https://example.org', id } }).zh_cn
     expect(content).toHaveLength(3)
     expect(content[1]).toEqual([{ tag: 'hr' }])
     expect(content[0]![0]).toEqual({ tag: 'md', text: '简短结论'.repeat(200) })
     const link = content[2]![0]!
-    expect(link).toMatchObject({ tag: 'a', text: '打开 Live 交互' })
+    expect(link).toMatchObject({ tag: 'a', text: '打开交互页' })
     const target = new URL('href' in link ? link.href : '')
     expect(target.origin + target.pathname).toBe('https://applink.feishu.cn/client/web_url/open')
     expect(target.searchParams.get('mode')).toBe('sidebar-semi')
     expect(target.searchParams.get('url')).toBe('https://example.org/workmate-live#' + id)
-    expect(() => livePost('javascript:alert(1)', id, '')).toThrow()
+    for (const origin of ['javascript:alert(1)', 'https://example.org/base', 'https://example.org/?secret=bad',
+      'http://127.0.0.1', 'http://[::1]', 'http://localhost:9000', 'https://name@example.org']) {
+      expect(() => pageLinks({ origin, id })).toThrow()
+    }
   })
 
   it('keeps page actions private across tabs and Web, even after 24 steps, and supports reset', async () => {
@@ -188,9 +201,9 @@ describe('generated Live answers', () => {
       { op: 'act', action: 'next', value: 3 }, { op: 'act', action: 'missing' }]) {
       expect((await service.sidebar({ id, ...input })).snapshot).toBeUndefined()
     }
-    const second = (await service.prepare({ ...msg, messageId: 'other' }, 'session', 6, program, '第二题'))!
-    second.delivered('another')
-    expect((await service.sidebar({ ...next, id: second.id, cursor: first.cursor })).error).toBeTruthy()
+    const second = (await service.prepare({ ...msg, messageId: 'other' }, 'session', 6, program, 'reply'))!
+    second.delivered(receiptFor('another'))
+    expect((await service.sidebar({ ...next, id: second.entry.id, cursor: first.cursor })).error).toBeTruthy()
     const pending = service.sidebar({ ...next, cursor: first.cursor })
     service.revoke(msg.botId, 'message')
     expect((await pending).unavailable).toBe(true)
@@ -203,10 +216,10 @@ describe('generated Live answers', () => {
   it('drops a late receipt after cancellation and refuses recalled sources', async () => {
     const { service, id } = await setup()
     const stop = new AbortController()
-    const ready = (await service.prepare(msg, 'session', 6, program, '第二题', stop.signal))!
+    const ready = (await service.prepare(msg, 'session', 6, program, 'reply', stop.signal))!
     stop.abort()
-    expect(ready.delivered('late')).toBe(false)
-    expect((await service.sidebar({ id: ready.id, op: 'read' })).unavailable).toBe(true)
+    expect(ready.delivered(receiptFor('late'))).toBe(false)
+    expect((await service.sidebar({ id: ready.entry.id, op: 'read' })).unavailable).toBe(true)
     service.revoke(msg.botId, msg.messageId)
     expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
   })
@@ -250,7 +263,7 @@ describe('generated Live answers', () => {
     expect((await service.owner('session', 5, { op: 'read' })).snapshot).toEqual(restored)
     expect((await service.sidebar({ id, op: 'act', action: 'finish' })).error).toBeTruthy()
     expect(stored()).toBe(old)
-    await expect(service.prepare(msg, 'session', 6, 'function view(){return <p>纯文本</p>}', '静态')).rejects.toThrow()
+    await expect(service.prepare(msg, 'session', 6, 'function view(){return <p>纯文本</p>}', 'reply')).rejects.toThrow()
     await expect(evaluateLive('function view(){return <script/>}', {}, undefined, undefined, 'restore')).rejects.toThrow()
     service.revoke(bot.id, 'message')
     expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
@@ -271,9 +284,9 @@ describe('generated Live answers', () => {
       const source = { ...msg, messageId: 'pending' }
       const result = deliverLive({ service, msg: source, session: 'session', proposal: { seq: 6, program },
         transport, signal: new AbortController().signal, cancelled: () => false, record, warn: vi.fn(),
-        empty: false, replyMode: 'reply', text: '测量' }).catch(error => error)
+        empty: false, useCard: false, footer, replyMode: 'reply', text: '测量' }).catch(error => error)
       await started.promise
-      const post = send.mock.calls[0]![0].post as ReturnType<typeof livePost>
+      const post = send.mock.calls[0]![0].post as ReturnType<typeof buildLarkPostPayload>
       const link = post.zh_cn.content[2]![0]!
       const id = new URL(new URL('href' in link ? link.href : '').searchParams.get('url')!).hash.slice(1)
       const recall = (who: string, messageId: string) => registry.handleMessageRecalled(who,
@@ -282,7 +295,7 @@ describe('generated Live answers', () => {
       if (order === 'reply first') recall(bot.id, 'late')
       if (order === 'source') recall(bot.id, source.messageId)
       if (order === 'other bot') recall('other', 'late')
-      receipt.resolve({ messageId: 'late' })
+      receipt.resolve(receiptFor('late')[0]!)
       const ended = await result
       const retired = order === 'reply first' || order === 'source'
       if (retired) expect(ended).toMatchObject({ retired: true })

@@ -128,6 +128,33 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     expect(tracker.result()).toBe('')
   })
 
+  it.each(['submit', 'reattach'])('rejects a failed page checkpoint after listener cleanup (%s)', async mode => {
+    const events = [
+      { type: 'turn/start', seq: 1, data: { turn: 1 } },
+      { type: 'assistant/message', seq: 2, data: { turn: 1, message: {
+        content: [{ type: 'text', text: '正文\n```workmate-live-jsx\nfunction view(){}\n```' }],
+      } } },
+      { type: 'turn/end', seq: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    ] as unknown as SessionEvent[]
+    const listeners = new Set<(s: Session, event: SessionEvent) => void>()
+    const ctx = { on(_: string, cb: (s: Session, event: SessionEvent) => void) {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    } } as unknown as Context
+    const session = { id: 'session-page-' + mode, snapshotEvents: () => events } as unknown as Session
+    const agent = { session, followup() {
+      for (const event of events) for (const cb of listeners) cb(session, event)
+    } } as unknown as Agent
+    const failure = new Error('checkpoint failed')
+    const onLive = vi.fn(() => { throw failure })
+    const pending = mode === 'submit'
+      ? runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '演示' }], { onLive })
+      : reattachTurnAndCollectReply(ctx, agent, { targetTurn: 1, onLive })
+    await expect(pending).rejects.toBe(failure)
+    expect(onLive).toHaveBeenCalledOnce()
+    expect(listeners.size).toBe(0)
+  })
+
   it('runTurnAndCollectReply resolves with only the terminal response of the turn', async () => {
     const handlers: Array<(s: Session, ev: SessionEvent) => void> = []
     const session = { id: 'session-turn-test' } as unknown as Session

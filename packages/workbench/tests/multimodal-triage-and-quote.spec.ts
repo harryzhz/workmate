@@ -6,6 +6,7 @@ import type { ContentBlock, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { InboundMediaCache } from '../src/media-intake.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
 import { LarkBridgeStore } from '../src/store.js'
 
@@ -1386,4 +1387,25 @@ describe('Multimodal triage, DSH ImageAttachmentRef admission & quoted message a
     await manager2.stop()
     store2.close()
   })
+})
+
+it('checks recall before returning cached quotes and before admitting their media', async () => {
+  let recalled = false
+  const cache = new InboundMediaCache()
+  const transport = {
+    isMessageRecalled: () => recalled,
+    getMessageDetail: vi.fn(async () => ({
+      messageId: 'om_quote', msgType: 'post', text: '正文 https://example.org/workmate-live#grantMarker',
+      resources: [{ type: 'image', key: 'fixture' }],
+    })),
+    downloadResourceBuffer: vi.fn(async () => JPEG_BYTES),
+  } as unknown as LarkBotTransport
+  const first = await cache.prefetchQuotedMessage(transport, 'om_quote')
+  expect(first?.text).toContain('正文')
+  expect(first?.text).not.toContain('grantMarker')
+  recalled = true
+  expect(await cache.prefetchQuotedMessage(transport, 'om_quote')).toBeUndefined()
+  expect(await cache.admitImage({} as Context, transport, 'om_quote', 'fixture')).toBeUndefined()
+  expect(transport.getMessageDetail).toHaveBeenCalledTimes(1)
+  expect(transport.downloadResourceBuffer).not.toHaveBeenCalled()
 })

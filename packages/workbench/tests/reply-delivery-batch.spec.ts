@@ -15,7 +15,7 @@ import { FeishuAskUserService } from '../src/ask-user-service.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
 import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
 import { LarkBridgeStore } from '../src/store.js'
-import { deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
+import { createRecoveredReplyTargets, deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
 import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
@@ -246,32 +246,39 @@ function createHarness(options: {
   }
 }
 
-describe('single Live post delivery', () => {
-  it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected'])(
-    'keeps the link out of cards and requires a receipt (%s)', async mode => {
-      const bot = makeBot({ experimental: { live: true } })
+describe('single page delivery', () => {
+  it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected', 'disabled'])(
+    'keeps session access separate and only publishes acknowledged entries (%s)', async mode => {
+      const bot = makeBot({ experimental: { live: true }, dshSessionLinkInCard: true })
       const h = createHarness({ bot })
+      const sessionUrl = vi.spyOn(h.host, 'sessionWebUrl')
       const item = h.makeItem()
       Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
-      Object.assign(item.decision, { userText: mode === 'auto' ? '估算' : mode === 'empty' ? '/live' : '/live 估算', useCard: true })
+      Object.assign(item.decision, { userText: mode === 'auto' ? '估算' : mode === 'empty' ? '/page' : '/page 估算', useCard: true })
       item.activeTurn.live = { seq: 9, program: 'private-program' }
+      if (mode === 'disabled') {
+        item.activeTurn.pageDelivery = { mode: 'auto', agentPreset: 'standard' }
+        item.activeTurn.live = undefined
+        h.setBot({ ...bot, experimental: { live: false } })
+      }
       const delivered = vi.fn(() => true)
       const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
-        { parts: [{ markdown: '公开说明', post: { link: '打开 Live 交互' } }], delivered, available: () => true })
+        { entry: { origin: 'https://example.org', id: 'p'.repeat(32) }, delivered, available: () => true })
       Object.assign(h.host, {
         liveAnswers: { prepare },
         pendingQuestionForTurn: () => mode === 'question'
           ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
       })
-      Object.assign(h.transport, { state: { cardCallback: { status: 'missing' } } })
       const send = vi.mocked(h.transport.sendReply)
       if (mode === 'rejected') send.mockImplementationOnce(async options => {
         options.onAttemptState?.('rejected')
-        throw Error('rejected')
+        throw Object.assign(Error('rejected'), { code: 230099 })
       })
+      const receipt = { messageId: 'delivered', rootId: item.msg.messageId, threadId: 'omt_demo',
+        chatId: item.msg.chatId, larkAppId: bot.larkAppId }
       send.mockImplementation(async () => {
         if (mode === 'stopped') item.cancelController.abort()
-        return mode === 'unknown' ? {} : { messageId: 'delivered' }
+        return mode === 'unknown' ? {} : receipt
       })
       const settle = () => h.delivery.settleBatchReply({
         bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(), batchItems: [item],
@@ -280,17 +287,19 @@ describe('single Live post delivery', () => {
       await settle()
       await settle()
       expect(send).toHaveBeenCalledTimes(mode === 'rejected' ? 2 : 1)
-      expect(JSON.stringify(send.mock.calls)).not.toContain('private-program')
+      expect(sessionUrl).not.toHaveBeenCalled()
+      expect(JSON.stringify(send.mock.calls)).not.toMatch(/private-program|接管会话|ticket=/)
       const payload = send.mock.calls.at(-1)![0]
       if (mode === 'question') {
         expect(prepare).not.toHaveBeenCalled()
         expect(JSON.stringify(payload.card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
         return
       }
-      expect(payload.card).toBeUndefined()
-      if (mode === 'explicit' || mode === 'auto') {
-        expect(payload.post).toEqual({ link: '打开 Live 交互' })
-        expect(delivered).toHaveBeenCalledExactlyOnceWith('delivered', [{ messageId: 'delivered' }])
+      const body = JSON.stringify(mode === 'rejected' ? payload.post : payload.card)
+      expect(body).toContain(mode === 'empty' ? '想用交互页探索什么？请在 /page 后写下问题。' : '公开说明')
+      if (['explicit', 'auto', 'rejected'].includes(mode)) {
+        expect(body).toContain('打开交互页')
+        expect(delivered).toHaveBeenCalledExactlyOnceWith([receipt])
       } else {
         expect(delivered).not.toHaveBeenCalled()
         if (mode === 'stopped' || mode === 'unknown') {
@@ -299,11 +308,50 @@ describe('single Live post delivery', () => {
           }))
           return
         }
-        expect(JSON.stringify(payload.post)).toContain(mode === 'empty' ? '想探索什么' : '公开说明')
-        expect(JSON.stringify(payload.post)).not.toContain('打开 Live 交互')
+        expect(body).not.toContain('打开交互页')
       }
       expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
     })
+
+  it.each(['explicit', 'empty', 'auto', 'detected'] as const)('pins recovered %s replies to the original recipient without a session URL', async mode => {
+    const bot = makeBot({ dshSessionLinkInCard: true, replyFooterEnabled: true, replyFooterSignature: true,
+      signature: '署名', replyFooterModel: true, useInteractiveCard: true, receivedReactionEmoji: 'NONE', experimental: { live: false } })
+    const h = createHarness({ bot })
+    Object.assign(h.host.runtimes, { resolveAgentLaunch: async () => ({ model: 'test-model', provider: 'test' }) })
+    const url = vi.spyOn(h.host, 'sessionWebUrl')
+    const item = h.makeItem()
+    Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
+    item.activeTurn.sessionId = 'session'
+    Object.assign(item.activeTurn, { trigger: 'active-thread' })
+    if (mode !== 'detected') item.activeTurn.pageDelivery = { mode, agentPreset: 'standard', model: 'test-model' }
+    h.registry.persistActiveTurn(item.activeTurn)
+    const turn = vi.mocked(h.host.store.upsertPendingTurn).mock.calls.at(-1)![0]
+    expect(JSON.stringify(turn)).not.toContain('program')
+    const peer = { ...turn, id: 'peer', messageId: 'other', inboundMsg: { ...item.msg, messageId: 'other' } }
+    const targets = createRecoveredReplyTargets(turn, [{ member: peer }, { member: turn }], () => false, mode === 'detected')
+    const send = vi.mocked(h.transport.sendReply)
+    send.mockImplementation(async options => {
+      expect(options.replyToMessageId).toBe(item.msg.messageId)
+      return { messageId: 'result', chatId: item.msg.chatId, larkAppId: bot.larkAppId, rootId: item.msg.messageId,
+        threadId: 'omt_demo' }
+    })
+    const recover = () => deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+      bot, transport: h.transport, groupConfig: undefined, turn, targets, pageDetected: mode === 'detected',
+      replyText: mode === 'empty' ? '' : '完整正文 https://example.org/workmate-live#private',
+      silencedByTool: mode === 'empty',
+    })
+    await recover()
+    const content = JSON.stringify(send.mock.calls)
+    expect(content).toContain(mode === 'empty' ? '想用交互页探索什么？' : '完整正文')
+    expect(content).toContain('署名')
+    if (mode !== 'detected') expect(content).toContain('test-model')
+    expect(content).not.toMatch(/接管会话|private|ticket=|打开交互页/)
+    targets.reject(turn)
+    await recover()
+    expect(send).toHaveBeenCalledOnce()
+    expect(url).not.toHaveBeenCalled()
+    targets.dispose()
+  })
 })
 
 async function startQuestionTurn(
@@ -799,7 +847,8 @@ describe('settling interrupted question fallback posts', () => {
     })])
     expect(h.replies()[0].summary).toContain('停止')
     expect(h.mocks.recordWorkerReply).toHaveBeenCalledExactlyOnceWith(
-      h.latestItem.decision.routeKey, PROGRESS_PARTS[0], expect.any(Number), { chatScopeKey: `chat:${h.bot.id}:${h.latestItem.msg.chatId}` },
+      h.latestItem.decision.routeKey, PROGRESS_PARTS[0], expect.any(Number),
+      { chatScopeKey: `chat:${h.bot.id}:${h.latestItem.msg.chatId}`, messageId: 'om_first' },
     )
   })
 

@@ -8,6 +8,7 @@ import {
   extractRouteScope,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
+  stripCapabilityLinks,
   type GroupReplyMode,
   type GroupSessionMode,
   type LarkHistoryMessage,
@@ -471,7 +472,7 @@ function collectPreviewTurns(
     if (item.kind === 'user' && /^\/(?:summary|tasks|topics|title|done|help)\b/i.test(clean)) {
       continue
     }
-    out.push({ role: item.kind, text: redactSecretsAndPii(clean) })
+    out.push({ role: item.kind, text: redactSecretsAndPii(stripCapabilityLinks(clean)) })
   }
   return out
 }
@@ -488,7 +489,7 @@ function collectFeishuHistoryTurns(messages: readonly LarkHistoryMessage[]): Top
     out.push({
       role: m.senderType === 'bot' ? 'assistant' : 'user',
       ...(m.senderName ? { speaker: m.senderName } : {}),
-      text: redactSecretsAndPii(clean),
+      text: redactSecretsAndPii(stripCapabilityLinks(clean)),
     })
   }
   return out
@@ -690,14 +691,19 @@ async function handleSummaryCommand(
   }
 
   const status: TopicStatus = ctx.topic?.status ?? 'active'
-  const effectiveTitle =
-    ctx.topic?.title.trim() ||
-    deriveHeuristicTopicTitle(turns[0]?.text) ||
-    '当前话题'
+  const effectiveTitle = stripCapabilityLinks(
+    ctx.topic?.title.trim() || deriveHeuristicTopicTitle(turns[0]?.text) || '当前话题',
+  )
   const transcript = formatTranscriptForSummary(turns)
-  const generated =
+  const draft =
     (await generateLlmTopicSummary(host, input, transcript, effectiveTitle, status)) ??
     buildDeterministicSummary(turns, ctx.topic)
+  const generated = {
+    ...draft,
+    goal: stripCapabilityLinks(draft.goal),
+    progress: stripCapabilityLinks(draft.progress),
+    nextSteps: stripCapabilityLinks(draft.nextSteps),
+  }
 
   const summaryPlainText = [
     `原始目标：${generated.goal}`,

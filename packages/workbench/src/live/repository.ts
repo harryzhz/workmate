@@ -1,3 +1,4 @@
+import { recalledMessageIds } from '../storage/outbound-card-repo.js'
 import type { LiveSnapshot } from '@workmate/live'
 import type { BridgeDatabase } from '../storage/database.js'
 
@@ -22,13 +23,17 @@ export class AnswerRepository {
 
   insert(answer: Answer) {
     const { id, bot, source, message, session, seq, expires } = answer
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
+      // The transport records recalls durably, including those received before an ACK.
+      const associated = [source, ...(answer.preceding ?? []), message]
+      if (recalledMessageIds(this.db, associated).size) return false
       this.db.prepare('DELETE FROM live_answers WHERE expires <= ?').run(Date.now())
       this.db.prepare(`DELETE FROM live_answers WHERE id IN (
         SELECT id FROM live_answers ORDER BY expires DESC LIMIT -1 OFFSET 999)`).run()
       this.db.prepare(`INSERT INTO live_answers
         (id, bot, source, message, session, seq, expires, revision, payload) VALUES (?,?,?,?,?,?,?,?,?)`)
         .run(id, bot, source, message, session, seq, expires, 0, JSON.stringify(answer))
+      return true
     })
   }
 
