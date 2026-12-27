@@ -1,15 +1,17 @@
 import { PAGE_REGISTRATION_MS } from '@workmate/live'
 import type { InboundLarkMessage } from '@workmate/channel-lark'
+import { pageRecallMatches } from './turn.js'
 
 const MAX_WAITERS = 32
 const MAX_PUBLICATIONS = 128
+const MAX_PENDING_RECALLS = 128
 const keyFor = (session: string, seq: number) => JSON.stringify([session, seq])
+
+type Audience = Pick<InboundLarkMessage, 'botId' | 'chatId' | 'chatType'>
 
 interface Flight {
   deadline: number
-  bot: string
-  chat: string
-  group: boolean
+  audience: Audience
   messages: ReadonlySet<string>
   cancel: AbortController
 }
@@ -25,6 +27,7 @@ interface Reader {
 // draft nor a promise for the answer here. Readers recheck storage and access.
 export class PagePublications {
   private readonly flights = new Map<string, Flight>()
+  private readonly requests = new Set<{ audience: Audience; ids: Set<string> }>()
   private readonly readers = new Set<Reader>()
   private readonly settled = new Set<string>()
 
@@ -39,7 +42,8 @@ export class PagePublications {
     const cancel = new AbortController()
     const stop = AbortSignal.any([signal, this.shutdown, cancel.signal])
     this.settled.delete(key)
-    this.flights.set(key, { deadline, bot: msg.botId, chat: msg.chatId, group: msg.chatType === 'group', messages, cancel })
+    const { botId, chatId, chatType } = msg
+    this.flights.set(key, { deadline, audience: { botId, chatId, chatType }, messages, cancel })
     for (const reader of this.readers) if (reader.key === key) reader.arm(deadline)
     const finish = () => {
       if (this.flights.get(key)?.cancel !== cancel) return
@@ -55,11 +59,26 @@ export class PagePublications {
     return { signal: stop, finish }
   }
 
+  // Only the ACK reveals the sent message ID. Keep same-audience recalls for
+  // the duration of this request, even if the ordinary caches roll over.
+  watchReceipt({ botId, chatId, chatType }: Audience) {
+    if (this.requests.size >= MAX_PUBLICATIONS) throw Error('交互页回执核验已达上限')
+    const request = { audience: { botId, chatId, chatType }, ids: new Set<string>() }
+    this.requests.add(request)
+    return {
+      recalled: (id: string) => request.ids.size > MAX_PENDING_RECALLS || request.ids.has(id),
+      off: () => this.requests.delete(request),
+    }
+  }
+
   revoke(bot: string, message: string, chat?: string) {
+    for (const request of this.requests) {
+      if (request.ids.size <= MAX_PENDING_RECALLS && pageRecallMatches(request.audience, bot, chat)) {
+        request.ids.add(message)
+      }
+    }
     for (const flight of this.flights.values()) {
-      if (chat && chat !== flight.chat) continue
-      if (bot !== flight.bot && !(flight.group && chat === flight.chat)) continue
-      if (flight.messages.has(message)) flight.cancel.abort()
+      if (flight.messages.has(message) && pageRecallMatches(flight.audience, bot, chat)) flight.cancel.abort()
     }
   }
 

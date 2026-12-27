@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { publicReply } from '@workmate/live'
 import { buildReplyCard, redactSecretsAndPiiPreservingWhitespace } from './cards.js'
 import { stripCapabilityLinks } from './capability-links.js'
@@ -30,13 +31,21 @@ interface PagePart {
 
 // Count the serialized payload including native controls, escapes, emoji and footer.
 // Splitting an unsent suffix must not move its footer onto an earlier segment.
-export function liveReplyParts(text: string, footer: ReplyFooterOptions, useCard: boolean, page?: PageEntry) {
+export function liveReplyParts(text: string, footer: ReplyFooterOptions, useCard: boolean, page?: PageEntry,
+  mode?: 'preview') {
   const parts: PagePart[] = []
   const tail = pageFooter(footer)
   const body = { bot: { ...tail.bot, replyFooterEnabled: false, replyFooterTopicTitle: false } }
   function append(markdown: string, last: boolean) {
     const options = last ? { markdown, ...tail, page } : { markdown, ...body }
     const payload = useCard ? buildReplyCard(options) : buildReplyPost(options)
+    if (mode === 'preview' && useCard) {
+      // A unique element ID distinguishes otherwise identical segments when a
+      // send times out and only the original platform message is available.
+      const card = payload as { config: Record<string, unknown>; body: { elements: Record<string, unknown>[] } }
+      card.config.enable_forward = false
+      card.body.elements[0]!.element_id = 'p' + randomBytes(9).toString('hex')
+    }
     const bytes = Buffer.byteLength(JSON.stringify(payload))
     if (bytes <= DEFAULT_LARK_POST_CHUNK_MAX_BYTES) {
       parts.push(useCard ? { markdown, card: payload } : { markdown, post: payload })

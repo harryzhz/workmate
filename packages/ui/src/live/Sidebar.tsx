@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LiveResponse } from '@workmate/live'
 import { Program } from './Program.js'
+import { PAGE_PATH, pagePost } from './sidebar-request.js'
 
 async function post(body: object, signal: AbortSignal): Promise<LiveResponse> {
-  const response = await fetch('/workmate-live', {
-    method: 'POST', credentials: 'omit', signal, redirect: 'error',
-    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-  })
+  const response = await fetch(PAGE_PATH, pagePost(body, signal))
   if ([401, 403, 410].includes(response.status)) {
     return { unavailable: true, ended: 'watch' in body, error: '交互页已失效。' }
   }
@@ -30,7 +28,7 @@ function CopyAnswer({ id, share }: {
     try {
       const answer = share ? (await share(signal)).share : id
       if (!answer || !/^[\w-]{32}$/.test(answer) || signal.aborted) throw Error('Unavailable')
-      const link = location.origin + '/workmate-live#' + answer
+      const link = location.origin + PAGE_PATH + '#' + answer
       try {
         await navigator.clipboard.writeText(link)
         setLabel('本题链接已复制')

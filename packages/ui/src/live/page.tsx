@@ -1,13 +1,17 @@
 import { createRoot } from 'react-dom/client'
 import { Sidebar } from './Sidebar.js'
+import { PreviewSidebar } from './PreviewSidebar.js'
 import { LIVE_CSS } from '../styles/live.js'
 
-// Remove the optional limited grant before mounting. The remaining address shares one answer.
+// Neither preview nor legacy follow grants may remain in the address bar or session history.
 const root = createRoot(document.querySelector('main')!)
 let generation = 0
 function mount() {
-  const [id = '', ticket, extra] = location.hash.slice(1).split('~')
-  if (location.hash.includes('~')) history.replaceState(null, '', location.pathname + '#' + id)
+  const hash = location.hash.slice(1)
+  const [id = '', ticket, extra] = hash.split('~')
+  const preview = hash.startsWith('preview.')
+  if (preview) history.replaceState(null, '', location.pathname)
+  else if (hash.includes('~')) history.replaceState(null, '', location.pathname + '#' + id)
   root.render(<>
     <style>{`
       :root {
@@ -29,7 +33,8 @@ function mount() {
       }
       ${LIVE_CSS}
     `}</style>
-    <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />
+    {preview ? <PreviewSidebar key={++generation} id={hash.slice('preview.'.length)} />
+      : <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />}
   </>)
 }
 

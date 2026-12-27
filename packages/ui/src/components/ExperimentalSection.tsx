@@ -264,6 +264,10 @@ export function ExperimentalSection({
         <Switch label="WorkMate 交互页" checked={experimental.live === true}
           onChange={(live) => onChange({ ...experimental, live })} />
       </SettingRow>
+      <SettingRow title="生成时实时预览" desc="开启后，飞书交互页卡片会向本题接收者分享生成中的内容。">
+        <Switch label="生成时实时预览" checked={experimental.livePreview === true}
+          onChange={(livePreview) => onChange({ ...experimental, livePreview })} />
+      </SettingRow>
 
       <GroupTitle>Dreaming 与长期记忆</GroupTitle>
       <div className="fb-dream-card">

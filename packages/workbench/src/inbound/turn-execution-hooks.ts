@@ -1,3 +1,4 @@
+import { createPreviewTurn } from '../live/preview-turn.js'
 import { pageTurn } from '../live/turn.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
@@ -7,6 +8,7 @@ import type { RunTurnOptions } from '../turn-runner.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import type {
   ExecutingTurnContext,
+  InboundPipelineHost,
   QueuedWorkerTurnItem,
   TurnStateRegistry,
 } from './turn-state-registry.js'
@@ -15,7 +17,7 @@ export interface TurnCotPushTarget {
   push(event: TurnCotInputEvent): void
 }
 
-export interface TurnExecutionHooksHost {
+export interface TurnExecutionHooksHost extends Partial<Pick<InboundPipelineHost, 'store' | 'pendingQuestionForTurn' | 'liveAnswers'>> {
   readonly ctx: {
     readonly logger: {
       info(message: string): void
@@ -101,6 +103,9 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
   const isSuppressed = () => isSilenced() || isBatchCancelled()
   const mergedInput = input.mergedInput || batchItems.length > 1 || batchItems.some(item => item.activeTurn.mergedInput)
 
+  const preview = mergedInput ? undefined : createPreviewTurn(input)
+  if (preview) latestItem.activeTurn.preview = preview
+
   // Save the original input shape together with the submission ID, before followup can run.
   function persistBinding(userMessageId?: string, turn?: number) {
     for (const { activeTurn } of batchItems) {
@@ -139,6 +144,11 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
 
   return {
     signal: host.shutdownSignal,
+    ...(preview && {
+      onPreviewInput: preview.input,
+      onAssistantTextDelta: preview.delta,
+      onPreviewInvalidated: preview.stop,
+    }),
     onLive: (proposal) => {
       if (host.isDisposed() || isBatchCancelled()) return
       const turn = latestItem.activeTurn
@@ -165,7 +175,7 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
       ? {
           onCotEvent: (ev: TurnCotInputEvent) => {
             if (isSuppressed() || host.isDisposed()) return
-            cotController.push(ev)
+            if (!preview || preview.progress()) cotController.push(ev)
           },
         }
       : {}),
@@ -176,6 +186,7 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
     onTurnBound: (info) => {
       onTurnBound?.(info)
       persistBinding(info.userMessageId, info.turn)
+      preview?.start()
     },
     onEventSeq: (seq) => {
       for (const item of batchItems) {

@@ -18,6 +18,14 @@ function buildCardConfig(widthMode: LarkCardWidthMode): Record<string, unknown> 
   }
 }
 
+export function buildPagePreviewCard(entry: PageEntry) {
+  return {
+    schema: '2.0',
+    config: { ...buildCardConfig('fill'), enable_forward: false },
+    body: { elements: [pageButton(entry, 'preview')] },
+  }
+}
+
 export interface ReplyCardImage {
   readonly imgKey: string
   readonly alt?: string

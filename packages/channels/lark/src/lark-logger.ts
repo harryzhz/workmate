@@ -1,5 +1,18 @@
 import { stripCapabilityLinks } from './capability-links.js'
 
+export function assertLarkApiResponseOk(res: unknown, action: string): void {
+  if (!res || typeof res !== 'object') return
+  const rec = res as { code?: unknown; msg?: unknown }
+  if (typeof rec.code === 'number' && rec.code !== 0) {
+    const msg =
+      typeof rec.msg === 'string' && rec.msg.trim() ? stripCapabilityLinks(rec.msg.trim()) : `${action} failed`
+    const err = new Error(msg) as Error & { code?: number; msg?: string }
+    err.code = rec.code
+    err.msg = msg
+    throw err
+  }
+}
+
 export interface LarkSdkErrorRecord {
   readonly code: string
   readonly count: number
@@ -84,7 +97,15 @@ function hasHttpStatus429(item: unknown): boolean {
 // Only structured SDK responses establish rejection. Network error text is not a receipt.
 export function isLarkApiRejection(err: unknown): boolean {
   const items = Array.isArray(err) ? err : [err]
-  return items.some(item => hasHttpStatus429(item) || Number(extractErrorMeta(item).code) >= 1000)
+  return items.some(item => {
+    if (hasHttpStatus429(item)) return true
+    const { code } = extractErrorMeta(item)
+    if (!code || !/^[1-9]\d{3,9}$/.test(code)) return false
+    // A bare Error.code can also be a socket error. Only recognizable IM
+    // codes or explicit SDK response fields establish a business rejection.
+    if (/^230\d{3}$/.test(code) || LARK_CARD_FALLBACK_CODES.has(code) || Object.hasOwn(KNOWN_ERROR_HINTS, code)) return true
+    return item?.response?.data?.code != null || item?.data?.code != null || typeof item?.msg === 'string'
+  })
 }
 
 /**

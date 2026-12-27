@@ -3,6 +3,8 @@ import type { AgentDecision } from '../session-coordinator.js'
 import type { LarkPendingTurn } from '../types.js'
 
 export type PageTurn = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'> & {
+  /** Persist only a claim or verified platform receipt, never the draft or its capability. */
+  readonly early?: 'claimed' | import('./delivery.js').PreviewCardReceipt
   readonly mode: 'explicit' | 'auto' | 'empty' | 'batch-text'
 }
 
@@ -31,4 +33,11 @@ export function samePageRecipient(turn: Pick<LarkPendingTurn, 'botId' | 'chatId'
     msg.messageId === turn.messageId && original.messageId === turn.messageId &&
     msg.senderOpenId === original.senderOpenId && msg.rootId === original.rootId && msg.threadId === original.threadId &&
     msg.replyAnchorMessageId === original.replyAnchorMessageId && mode === turn.replyMode
+}
+
+// Only a group with a verified chat ID can share a recall between receiving applications.
+export function pageRecallMatches(msg: Pick<InboundLarkMessage, 'botId' | 'chatId' | 'chatType'>,
+  botId: string, chatId?: string) {
+  if (chatId && msg.chatId !== chatId) return false
+  return msg.botId === botId || (!!chatId && msg.chatType === 'group')
 }

@@ -1,3 +1,5 @@
+import { MessageRecalls } from '../message-recalls.js'
+import { recallWrites } from '../storage/recall-writes.js'
 import { recalledMessageIds } from '../storage/outbound-card-repo.js'
 import { PAGE_FORMAT, type LiveNode, type LiveResponse } from '@workmate/live'
 import { legacySnapshot } from './view.js'
@@ -32,11 +34,20 @@ export function answerMessages(answer: Audience) {
 }
 
 export class AnswerRepository {
-  constructor(private readonly db: BridgeDatabase) {}
+  private readonly removal
+
+  constructor(private readonly db: BridgeDatabase, private readonly recalls = new MessageRecalls(db),
+    shutdown?: AbortSignal) {
+    this.removal = recallWrites(db).live_answers
+    this.removal.flush()
+    // Storage may recover just before shutdown, with no subsequent reader.
+    shutdown?.addEventListener('abort', () => this.removal.flush(), { once: true })
+  }
 
   hasRecalled(chat: string, group: boolean, bot: string, ids: readonly string[]) {
     // Group recalls are shared across partners. A private conversation belongs to one application.
-    return recalledMessageIds(this.db, ids, { chatId: chat, botId: group ? undefined : bot }).size > 0
+    return ids.some(id => this.recalls.hasForPage(bot, chat, group, id)) ||
+      recalledMessageIds(this.db, ids, { chatId: chat, botId: group ? undefined : bot }).size > 0
   }
 
   private revoked(answer: Answer) {
@@ -44,6 +55,9 @@ export class AnswerRepository {
   }
 
   insert(answer: PageAnswer) {
+    // A late receipt must be rejected even if BEGIN IMMEDIATE would fail.
+    if (this.revoked(answer)) return false
+    this.removal.flush()
     const { id, bot, source, message, session, seq, expires } = answer
     return this.db.transaction(() => {
       // The transport records recalls durably, including those received before an ACK.
@@ -59,6 +73,8 @@ export class AnswerRepository {
   }
 
   read(id: string): Answer | undefined {
+    this.removal.flush()
+    if (this.removal.has(id)) return
     const row = this.db.prepare(`SELECT bot, source, message, session, seq, expires, payload FROM live_answers
       WHERE id=? AND expires>? AND json_valid(payload)`).get(id, Date.now())
     if (!row) return
@@ -71,7 +87,7 @@ export class AnswerRepository {
     }
     if (this.revoked(answer)) {
       // The recall can precede the workbench callback, or the process can restart before it runs.
-      this.db.prepare('DELETE FROM live_answers WHERE id = ?').run(id)
+      this.removal.apply([id])
       return
     }
     if (answer.format === PAGE_FORMAT) {
@@ -93,17 +109,25 @@ export class AnswerRepository {
     return row && this.read(String(row.id))
   }
 
-  revoke(bot: string, message: string, chatId?: string) {
-    const marker = this.db.prepare(`SELECT chat_id FROM outbound_card_contents
+  recallChat(message: string): string | undefined {
+    const row = this.db.prepare(`SELECT chat_id FROM outbound_card_contents
       WHERE message_id = ? AND text = ''`).get(message)
-    const chat = chatId || marker?.chat_id || null
-    const removed = this.db.prepare(`DELETE FROM live_answers
+    return typeof row?.chat_id === 'string' ? row.chat_id : undefined
+  }
+
+  revoke(bot: string, message: string, chatId?: string) {
+    const chat = chatId ?? null
+    // Resolve the exact rows even on a read-only connection. Their access is
+    // revoked before deletion and stays revoked until deletion succeeds.
+    const rows = this.db.prepare(`SELECT id FROM live_answers
       WHERE json_valid(payload) AND (? IS NULL OR json_extract(payload, '$.chat') = ?)
-        AND (bot = ? OR (json_extract(payload, '$.group') = 1 AND json_extract(payload, '$.chat') = ?))
+        AND (bot = ? OR (? IS NOT NULL AND json_extract(payload, '$.group') = 1))
         AND (source = ? OR message = ?
           OR EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value = ?)
-          OR EXISTS (SELECT 1 FROM json_each(payload, '$.anchors') WHERE value = ?))
-      RETURNING id`).all(chat, chat, bot, marker?.chat_id ?? null, message, message, message, message)
-    return { removed, chat: chat == null ? undefined : String(chat) }
+          OR EXISTS (SELECT 1 FROM json_each(payload, '$.anchors') WHERE value = ?))`)
+      .all(chat, chat, bot, chat, message, message, message, message)
+    const ids = rows.map(row => String(row.id))
+    this.removal.apply(ids)
+    return ids
   }
 }

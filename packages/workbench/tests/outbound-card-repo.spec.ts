@@ -323,3 +323,95 @@ it('projects old cache rows and audit summaries safely, and persists recall acro
     second.close()
   }
 })
+
+it.each(['timer', 'shutdown'])('masks a confirmed deletion across readers until %s persists it', path => {
+  const dir = makeTempDir()
+  const store = new LarkBridgeStore(dir)
+  const repo = store.outboundCardRepo
+  const otherReader = new OutboundCardRepo(store.db)
+  const entry = { messageId: 'early', botId: 'partner', chatId: 'room', text: '旧正文', updatedAtMs: Date.now() }
+  const warnings = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    repo.record(entry)
+    store.db.exec('PRAGMA query_only=ON')
+    repo.recall('early', 'partner', 'room', 'confirmed-delete')
+    expect(otherReader.isRecalled('early')).toBe(true)
+    expect(otherReader.isRecalled('early', { chatId: 'room' })).toBe(true)
+    expect(otherReader.isRecalled('early', { chatId: 'room', botId: 'peer' })).toBe(false)
+    expect(otherReader.isRecalled('early', { chatId: 'other' })).toBe(false)
+    expect(otherReader.recalledIds(['early', 'other'])).toEqual(new Set(['early']))
+    expect(otherReader.getMany(['early'], 'room').size).toBe(0)
+    expect(() => otherReader.record({ ...entry, text: '迟到正文' })).not.toThrow()
+    if (path === 'shutdown') {
+      vi.advanceTimersByTime(60_000)
+      expect(vi.getTimerCount()).toBe(0)
+    }
+    expect(warnings).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('缓存'))
+    expect(JSON.stringify(warnings.mock.calls)).not.toMatch(/early|partner|room|旧正文/)
+    store.db.exec('PRAGMA query_only=OFF')
+    if (path === 'timer') {
+      vi.advanceTimersByTime(1000)
+      expect(store.db.prepare('SELECT text FROM outbound_card_contents').get()?.text).toBe('')
+      expect(vi.getTimerCount()).toBe(0)
+    }
+  } finally {
+    store.close()
+    vi.useRealTimers()
+    warnings.mockRestore()
+  }
+  const reopened = new LarkBridgeStore(dir)
+  try {
+    expect(reopened.outboundCardRepo.isRecalled('early', entry)).toBe(true)
+    expect(reopened.outboundCardRepo.getMany(['early']).size).toBe(0)
+  } finally {
+    reopened.close()
+  }
+})
+
+it('does not let a delayed self-delete replace an independent recall, a new card or another chat', () => {
+  const store = new LarkBridgeStore(makeTempDir())
+  const repo = store.outboundCardRepo
+  const warnings = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+  const entry = { messageId: 'card', botId: 'partner', chatId: 'room', text: '新正文', updatedAtMs: Date.now() }
+  try {
+    repo.record(entry)
+    repo.record({ ...entry, messageId: 'unrelated', chatId: 'elsewhere' })
+    store.db.exec('PRAGMA query_only=ON')
+    for (const id of ['early', 'card', 'unrelated']) repo.recall(id, 'partner', 'room', 'confirmed-delete')
+    expect(repo.getMany(['unrelated'], 'elsewhere').get('unrelated')).toBe(entry.text)
+    store.db.exec('PRAGMA query_only=OFF')
+    repo.recall('early', 'peer', 'room')
+    store.db.prepare("UPDATE outbound_card_contents SET updated_at_ms = ? WHERE message_id = 'card'").run(Date.now() + 1)
+    repo.flushRecalls()
+    expect(repo.isRecalled('early', { chatId: 'room', botId: 'peer' })).toBe(true)
+    expect(repo.isRecalled('early', { chatId: 'room', botId: 'partner' })).toBe(false)
+    expect(repo.getMany(['card'], 'room').get('card')).toBe(entry.text)
+    expect(repo.getMany(['unrelated'], 'elsewhere').get('unrelated')).toBe(entry.text)
+  } finally {
+    store.close()
+    warnings.mockRestore()
+  }
+})
+
+it('persists other confirmed deletions while one marker is temporarily rejected', () => {
+  const store = new LarkBridgeStore(makeTempDir())
+  const repo = store.outboundCardRepo
+  const warnings = vi.spyOn(process, 'emitWarning').mockImplementation(() => {})
+  try {
+    store.db.exec(`CREATE TEMP TRIGGER fail_first BEFORE INSERT ON outbound_card_contents
+      WHEN NEW.message_id = 'first' BEGIN SELECT RAISE(FAIL, 'private reason'); END`)
+    repo.recall('first', 'partner', 'room', 'confirmed-delete')
+    repo.recall('second', 'partner', 'room', 'confirmed-delete')
+    expect(repo.isRecalled('first')).toBe(true)
+    expect(store.db.prepare('SELECT message_id, text FROM outbound_card_contents').all())
+      .toEqual([{ message_id: 'second', text: '' }])
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain('private reason')
+    store.db.exec('DROP TRIGGER fail_first')
+    repo.flushRecalls()
+    expect(repo.count()).toBe(2)
+  } finally {
+    store.close()
+    warnings.mockRestore()
+  }
+})

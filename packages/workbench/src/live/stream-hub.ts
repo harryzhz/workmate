@@ -1,4 +1,4 @@
-import { MAX_PROGRAM_ANSWER } from '@workmate/live'
+import { MAX_PROGRAM_ANSWER, PAGE_PREVIEW_TTL_MS } from '@workmate/live'
 import { compileStreamingPage, readStreamingPage, type StreamingPageFrame } from '@workmate/live/stream-page'
 
 type Preview = Readonly<StreamingPageFrame>
@@ -17,7 +17,6 @@ interface Entry {
 
 const MAX_STREAMS = 32
 const MAX_LISTENERS = 8
-const TTL_MS = 2 * 60_000
 
 // A broken listener must not block revocation for peers or cleanup of other streams.
 function notifyAll<T>(items: Iterable<T>, run: (item: T) => void) {
@@ -43,7 +42,7 @@ export class LiveStreamHub {
     process.emitWarning('交互页预览取消时订阅者异常')
   }) {}
 
-  open(signal: AbortSignal): symbol | undefined {
+  open(signal: AbortSignal, onClose?: () => void): symbol | undefined {
     if (this.disposed || signal.aborted || this.entries.size >= MAX_STREAMS) return
     const key = Symbol()
     const cancel = () => {
@@ -54,12 +53,13 @@ export class LiveStreamHub {
         this.onBackgroundError(error)
       }
     }
-    const timer = setTimeout(cancel, TTL_MS)
+    const timer = setTimeout(cancel, PAGE_PREVIEW_TTL_MS)
     timer.unref?.()
     signal.addEventListener('abort', cancel, { once: true })
     this.entries.set(key, {
       listeners: new Map(),
       cleanup() {
+        onClose?.()
         clearTimeout(timer)
         signal.removeEventListener('abort', cancel)
       },

@@ -1,7 +1,8 @@
 import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import { directLive } from '../live.js'
-import { deliverLive, LiveDeliveryError } from '../live/delivery.js'
+import { discardPreview, finishPage } from '../live/preview-turn.js'
+import { LiveDeliveryError } from '../live/delivery.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -635,6 +636,9 @@ export class TurnReplyDelivery {
     // Never move a withdrawn question's notice to a surviving input.
     if (surviving.deliveryItem !== latestItem) pending = undefined
     const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
+    if (outcome.isSilentSkip || outcome.silencedItem || pending || !outcome.hasFinalText) {
+      for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
+    }
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
       transport,
@@ -1233,6 +1237,7 @@ export class TurnReplyDelivery {
     if (err instanceof TurnAbortedError && (err.kind === 'disposed' || err.kind === 'interrupted')) {
       return this.handleRestartAbortFailure(input, targetCtx, err)
     }
+    for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
     const controlledAbort = this.resolveControlledAbortSpec(input, targetCtx)
     if (controlledAbort) {
       return this.handleControlledAbortFailure(input, targetCtx, controlledAbort)
@@ -1664,7 +1669,13 @@ export class TurnReplyDelivery {
     const labels = { bot: cardBot, topicTitle, modelLabel }
     const sendPage = item && !textOnly && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
     const footer = protectedReply ? pageFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
-    const transmission = sendPage ? await deliverLive({
+    if (!sendPage && item && !collabMeta?.pendingQuestion) {
+      await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
+    }
+    if (!sendPage && item && protectedReply && this.registry.isPageTurnRecalled(item.activeTurn)) {
+      throw new LiveDeliveryError('交互页已撤回，停止投递', true)
+    }
+    const transmission = sendPage ? await finishPage({
       service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
       transport, replyMode: decision.replyMode, text, empty: (page?.mode ?? request) === 'empty',
       useCard: decision.useCard, footer: labels,
@@ -1672,7 +1683,7 @@ export class TurnReplyDelivery {
       cancelled: () => this.registry.isTurnRecalled(bot.id, item),
       record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
       warn: message => this.host.ctx.logger.warn(message),
-    }) : await sendReplyWithCardFallback({
+    }, item.activeTurn) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       botId: bot.id,
       transport,

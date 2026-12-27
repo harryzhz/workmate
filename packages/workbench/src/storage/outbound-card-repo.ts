@@ -1,12 +1,16 @@
 import type { StatementSync } from 'node:sqlite'
 import {
   OUTBOUND_CARD_TEXT_MAX_CHARS,
+  matchesCardRecall,
   stripCapabilityLinks,
+  type CardRecallScope,
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,
+  type PreviewCardReceipt,
 } from '@workmate/channel-lark'
 import { trimReplyEdges } from '@workmate/live'
 import { sha256, type BridgeDatabase } from './database.js'
+import { flushRecallEntries, RecallWriteRetry, writeWithoutWaiting } from './recall-write-retry.js'
 import { ensureOutboundCardHash } from './migrations/043-outbound-card-sanitization.js'
 
 export const OUTBOUND_CARD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
@@ -28,15 +32,37 @@ interface OutboundCardRow {
   readonly sanitized_hash: string | null
 }
 
-interface RecallScope { chatId: string; botId?: string }
+// An inbound event may arrive on another transport before the DELETE returns.
+// Never spend the receipt deadline waiting for the same card's cache write.
+const inFlight = new WeakMap<BridgeDatabase, Set<PreviewCardReceipt>>()
 
-export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: RecallScope): ReadonlySet<string> {
+export function watchCardDeletion(db: BridgeDatabase, card: PreviewCardReceipt) {
+  const cards = inFlight.get(db) ?? new Set()
+  inFlight.set(db, cards)
+  cards.add(card)
+  return () => cards.delete(card)
+}
+
+// Other readers on this connection must see a verified deletion even while SQLite is busy.
+type DeletedCard = Required<CardRecallScope> & { at: number }
+const deletedCards = new WeakMap<BridgeDatabase, Map<string, DeletedCard>>()
+
+function pendingDelete(db: BridgeDatabase, messageId: string, scope?: CardRecallScope) {
+  const card = deletedCards.get(db)?.get(messageId)
+  return !!card && matchesCardRecall(scope, card.botId, card.chatId)
+}
+
+export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: CardRecallScope): ReadonlySet<string> {
   if (!db.isOpen || !ids.length) return new Set()
   const rows = db.prepare(`SELECT message_id FROM outbound_card_contents
     WHERE message_id IN (SELECT value FROM json_each(?)) AND text = ''
       AND (? IS NULL OR chat_id = ?) AND (? IS NULL OR bot_id = ?)`)
     .all(JSON.stringify(ids), scope?.chatId ?? null, scope?.chatId ?? null, scope?.botId ?? null, scope?.botId ?? null)
-  return new Set(rows.map(row => String(row.message_id)))
+  const result = new Set(rows.map(row => String(row.message_id)))
+  if (deletedCards.get(db)?.size) {
+    for (const id of ids) if (pendingDelete(db, id, scope)) result.add(id)
+  }
+  return result
 }
 
 /**
@@ -49,6 +75,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
   private readonly maxRows: number
   private readonly pruneEveryWrites: number
   private writesSincePrune = 0
+  private readonly deleted: Map<string, DeletedCard>
+  private readonly retry: RecallWriteRetry
 
   private readonly upsertStmt: StatementSync
   private readonly recallStmt: StatementSync
@@ -73,6 +101,12 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       typeof options.pruneEveryWrites === 'number' && options.pruneEveryWrites > 0
         ? Math.floor(options.pruneEveryWrites)
         : OUTBOUND_CARD_PRUNE_EVERY_WRITES
+
+    this.deleted = deletedCards.get(db) ?? new Map()
+    deletedCards.set(db, this.deleted)
+    this.retry = new RecallWriteRetry(() => {
+      flushRecallEntries(this.deleted, (id, card) => this.writeRecall(id, card, true))
+    }, '预览卡已删除，缓存撤回标记写入失败，已安排重试', db)
 
     ensureOutboundCardHash(this.db)
     this.upsertStmt = this.db.prepare(
@@ -99,7 +133,9 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
        ON CONFLICT(message_id) DO UPDATE SET
          text = '', sanitized_v = 0, sanitized_hash = NULL, bot_id = excluded.bot_id, chat_id = excluded.chat_id,
          updated_at_ms = excluded.updated_at_ms
-       WHERE outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id`,
+       WHERE (outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id)
+         AND (? = 0 OR (outbound_card_contents.text <> '' AND outbound_card_contents.bot_id = excluded.bot_id
+              AND outbound_card_contents.updated_at_ms <= excluded.updated_at_ms))`,
     )
     this.isRecalledStmt = this.db.prepare(
       "SELECT 1 FROM outbound_card_contents WHERE message_id = ? AND text = ''",
@@ -129,6 +165,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
 
     const botId = entry.botId?.trim() || 'unknown'
     const chatId = entry.chatId?.trim() || null
+    if (pendingDelete(this.db, messageId, chatId ? { chatId } : undefined)) return
     const text =
       rawText.length <= OUTBOUND_CARD_TEXT_MAX_CHARS
         ? rawText
@@ -142,15 +179,39 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     this.afterWrite(updatedAtMs)
   }
 
-  recall(messageId: string, botId: string, chatId: string): void {
-    if (!this.db.isOpen || !messageId.trim() || !chatId.trim()) return
-    const now = Date.now()
-    this.recallStmt.run(messageId.trim(), botId, chatId.trim(), now)
-    this.afterWrite(now)
+  private writeRecall(id: string, card: DeletedCard, confirmed: boolean) {
+    this.recallStmt.run(id, card.botId, card.chatId, card.at, Number(confirmed))
+    this.afterWrite(card.at)
   }
 
-  isRecalled(messageId: string, scope?: RecallScope): boolean {
+  recall(messageId: string, botId: string, chatId: string, source?: 'confirmed-delete'): void {
+    const id = messageId.trim()
+    if (!this.db.isOpen || !id || !chatId.trim()) return
+    const card = { botId, chatId: chatId.trim(), at: Date.now() }
+    if (source !== 'confirmed-delete') {
+      for (const receipt of inFlight.get(this.db) ?? []) {
+        if (receipt.messageId === id && receipt.chatId === card.chatId &&
+            (!receipt.privateBotId || receipt.privateBotId === botId)) {
+          return writeWithoutWaiting(this.db, () => this.writeRecall(id, card, false))
+        }
+      }
+      return this.writeRecall(id, card, false)
+    }
+    // Retry only the cache mutation. Never resubmit a DELETE or replace an independent recall.
+    if (!this.deleted.has(id)) this.deleted.set(id, card)
+    if (this.deleted.size > this.maxRows) this.deleted.delete(this.deleted.keys().next().value!)
+    this.flushRecalls()
+  }
+
+  flushRecalls() {
+    if (this.deleted.size) this.retry.flush()
+  }
+
+  close() { this.retry.close() }
+
+  isRecalled(messageId: string, scope?: CardRecallScope): boolean {
     if (scope) return recalledMessageIds(this.db, [messageId.trim()], scope).size > 0
+    if (this.deleted.has(messageId.trim())) return true
     return this.db.isOpen && !!this.isRecalledStmt.get(messageId.trim())
   }
 
@@ -178,7 +239,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     const seen = new Set<string>()
     for (const rawId of messageIds) {
       const id = rawId?.trim()
-      if (!id || seen.has(id)) continue
+      if (!id || seen.has(id) || pendingDelete(this.db, id, chatId ? { chatId } : undefined)) continue
       seen.add(id)
       uniqueIds.push(id)
     }

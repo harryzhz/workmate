@@ -297,7 +297,7 @@ export class InboundPipeline {
 
     const dedupKey = `${bot.larkAppId}:${msg.messageId}`
     if (!this.dedup.claim(dedupKey)) return
-    if (this.registry.isMessageRecalled(bot.id, msg.messageId)) {
+    if (this.registry.isMessageRecalled(bot.id, msg.messageId, Date.now(), msg.chatId)) {
       this.host.store.rememberSeenMessage?.(dedupKey)
       return
     }
@@ -830,7 +830,7 @@ export class InboundPipeline {
     for (const entry of entries) {
       const item = entry.payload
       if (!this.host.connections.isActiveTransport(item.bot.id, item.transport)) continue
-      if (this.registry.isMessageRecalled(item.bot.id, item.msg.messageId)) continue
+      if (this.registry.isMessageRecalled(item.bot.id, item.msg.messageId, Date.now(), item.msg.chatId)) continue
       if (this.registry.getDisabledScope(item.bot.id, item.msg.chatType, item.msg.chatId)) continue
       live.push(item)
     }

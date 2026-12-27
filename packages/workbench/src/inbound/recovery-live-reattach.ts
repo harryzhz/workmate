@@ -1,4 +1,4 @@
-import { deliverLive } from '../live/delivery.js'
+import { finishPage } from '../live/preview-turn.js'
 import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -294,6 +294,7 @@ function prepareReattachContext(
       bi.msg.messageId,
       bi.cancelController,
       {
+        pageTurn: bi.activeTurn,
         routeKey: bi.activeTurn.routeKey,
         ...(bi.msg.threadId ? { threadId: bi.msg.threadId } : {}),
         ...(bi.msg.rootId ? { rootId: bi.msg.rootId } : {}),
@@ -359,7 +360,7 @@ async function adoptOrCloseBatchCot(
   const { boundDecision, batchItems, latestItem, envelope, isBatchCancelled } = prepared
   // Adopt the existing open CoT bubble across a lossless hot-reload swap so Feishu
   // keeps streaming inside the same bubble instead of marking it `Task failed`.
-  const cotEligible = isEligibleForNativeCot(boundDecision)
+  const cotEligible = !latestItem.activeTurn.pageDelivery?.early && isEligibleForNativeCot(boundDecision)
   const adoptedCot = cotEligible ? selectAdoptedBatchCot(registry, batchItems, latestItem) : undefined
 
   const orphanCotMembers = batchItems
@@ -452,6 +453,15 @@ async function reattachAndCollectLiveTurn(
   return { result, execStartedMs }
 }
 
+// A pinned page always has one recipient. Never replay the pre-reattach
+// snapshot after cancellation while waiting for a slot or closing progress.
+function settleRecalledPage(registry: TurnStateRegistry, prepared: PreparedReattachContext) {
+  const turn = prepared.latestItem.activeTurn
+  if (!isPinnedPage(turn.pageDelivery) || !registry.isPageTurnRecalled(turn)) return false
+  registry.settleRecalledTurn(turn, '原消息已撤回，已取消交互页恢复')
+  return true
+}
+
 async function handleReattachNotFound(
   deps: LiveReattachDeps,
   input: RunLiveTurnReattachInput,
@@ -475,6 +485,7 @@ async function handleReattachNotFound(
     notice: canReplay ? '未匹配到运行中会话，已切回恢复流程' : '本轮执行因服务重载中断',
   })
 
+  if (settleRecalledPage(registry, prepared)) return
   callbacks.onMarkFellBackToReplay()
   for (const bi of batchItems) {
     transitionTurnLifecycle(bi.activeTurn, 'suspended_reload', { settle: true })
@@ -656,9 +667,12 @@ export async function runLiveTurnReattach(
   try {
     releaseTurnSlot = await host.sessions.acquireTurnSlot(
       sessionId,
-      host.shutdownSignal,
+      isPinnedPage(lead.inboundMsg?.pageDelivery)
+        ? AbortSignal.any([host.shutdownSignal, prepared.linkedCancel.signal])
+        : host.shutdownSignal,
       () => host.isDisposed(),
     )
+    if (settleRecalledPage(registry, prepared)) return
     if (!releaseTurnSlot) {
       prepared.batchItems.forEach((bi) => {
         registry.suspendSingleTurnForRestart(bi.activeTurn, Date.now(), { preserveLiveAgents: true })
@@ -992,14 +1006,14 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
   const modelLabel = plan.cardBot.replyFooterEnabled && plan.cardBot.replyFooterModel && original
     ? await formatReplyModelLabel(host, original) : undefined
   try {
-    const result = await deliverLive({
-      msg, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
+    const result = await finishPage({
+      msg, turnId: turn.id, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
       useCard: plan.useCard, footer: { bot: plan.cardBot, topicTitle, modelLabel }, text,
       empty: original?.mode === 'empty', recoveredText: true, cancelled,
       signal: AbortSignal.any([targets.signal, host.shutdownSignal]),
       record: id => hydrator.recordSentLarkMessage(turn.sessionId, undefined, id),
       warn: message => host.ctx.logger.warn(message),
-    })
+    }, msg)
     return { text: result.text, sentMissedIntermediates: 0, finalSent: true, sentReply: result.sent, sendError: undefined }
   } catch (sendError) {
     return { text, sentMissedIntermediates: 0, finalSent: false, sentReply: undefined, sendError }

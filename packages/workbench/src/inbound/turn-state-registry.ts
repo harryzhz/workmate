@@ -1,4 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import type { PreviewRetirements } from '../live/preview-retirement.js'
+import { isPinnedPage } from '../live/turn.js'
+import {
+  matchesPageSource,
+  pageSource,
+  pageSourceIds,
+  type PageRecord,
+  type RoutingPage,
+} from './page-recall.js'
 import { MessageRecalls } from '../message-recalls.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -151,6 +160,9 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  pageRecalled?: true
+  preview?: import('../live/preview-turn.js').PreviewTurn
+  previewInput?: boolean
   mergedInput?: true
   pageDelivery?: import('../live/turn.js').PageTurn
   live?: import('../turn-stream-collector.js').LiveProposal
@@ -172,7 +184,7 @@ export interface ActiveTurnRecord {
   queuedReactionApplied?: boolean
   readonly startedAtMs: number
   readonly transport: LarkBotTransport
-  readonly inboundMsg?: InboundLarkMessage
+  readonly inboundMsg?: LarkPendingTurn['inboundMsg']
   readonly senderName?: string
   readonly cancelController?: AbortController
   handoffTurns?: readonly RouterHandoffTurn[]
@@ -216,7 +228,7 @@ export interface ActiveTurnRecord {
 export interface InboundPipelineHost {
   readonly liveAnswers?: import('../live/service.js').LiveService
   readonly pendingQuestionForTurn?: (sessionId: string, activeTurnId: string) => PendingQuestionDelivery | undefined
-  readonly cancelQuestions?: (scope: { botId: string; sessionId?: string; routeKey?: string }) => number
+  readonly cancelQuestions?: (scope: { botId: string; chatId?: string; messageId?: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
   readonly dataDir?: string
   readonly store: LarkBridgeStore
@@ -372,6 +384,12 @@ export class TurnStateRegistry {
   readonly activeTurns = new Map<string, ActiveTurnRecord>()
   readonly executingTurnBySession = new Map<string, ExecutingTurnContext>()
   private readonly recalledMessages: MessageRecalls
+  // A natural question may turn into a page much later. Remember only its
+  // controller until the turn ends, without cancelling ordinary replies.
+  private readonly withdrawnSources = new WeakSet<AbortController>()
+  // Keep the live receipt through final delivery, after claimActiveTurn
+  // removes the record from activeTurns but before the caller untracks it.
+  private readonly pageInputs = new WeakMap<AbortController, () => RoutingPage | undefined>()
   private readonly inflightCancels = new Set<InflightCancelEntry>()
 
   constructor(private readonly host: InboundPipelineHost) {
@@ -426,7 +444,7 @@ export class TurnStateRegistry {
       execution.topic.chatId === target.topic.chatId &&
       execution.topic.topicAnchor === target.topic.topicAnchor &&
       !turn.cancelledByRecall && !turn.cancelledByUser && !turn.cancelledByDisable &&
-      !turn.cancelController?.signal.aborted && !this.isMessageRecalled(turn.botId, turn.messageId))
+      !turn.cancelController?.signal.aborted && !this.isMessageRecalled(turn.botId, turn.messageId, Date.now(), turn.chatId))
   }
 
   registerExecutingTurnContext(
@@ -502,6 +520,8 @@ export class TurnStateRegistry {
     const { tainted, restoreOn } = taintExecutingTurnContextForSteer(prev, msg, (query) =>
       this.host.identity?.resolveCanonicalMemberId(query).unionId,
     )
+    // The driver can emit steered text before its acknowledgement or user/message.
+    for (const turn of this.resolveExecutingActiveTurns(sid)) void turn.preview?.stop()
     this.executingTurnBySession.set(sid, tainted)
     return () => {
       const current = this.executingTurnBySession.get(sid)
@@ -618,6 +638,7 @@ export class TurnStateRegistry {
     }
     const trimmedReason = reason?.trim()
     for (const turn of matching) {
+      void turn.preview?.stop()
       transitionTurnLifecycle(turn, 'silenced', {
         ...(trimmedReason ? { silenceReason: trimmedReason } : {}),
       })
@@ -721,6 +742,19 @@ export class TurnStateRegistry {
     return this.recalledMessages.mark(botId, messageId, nowMs)
   }
 
+  isPageTurnRecalled(turn: PageRecord): boolean {
+    const source = pageSource(turn)
+    if (!source || !isPinnedPage(source.page)) return false
+    if (!turn.pageRecalled && !turn.inboundMsg?.pageSourceRecalled &&
+        !(turn.cancelController && this.withdrawnSources.has(turn.cancelController)) &&
+        !this.host.store.pendingPageSourceRecalled?.(turn.id) &&
+        !this.host.liveAnswers?.hasRecalled?.(source.msg,
+          pageSourceIds(source, 'lifecycleState' in turn ? this.host.liveAnswers.retirements : undefined))) return false
+    if ('lifecycleState' in turn) turn.pageRecalled = true
+    this.host.store.retirePageTurn?.(turn.id)
+    return true
+  }
+
   trackInflightController(
     botId: string,
     chatId: string,
@@ -728,6 +762,8 @@ export class TurnStateRegistry {
     messageId: string,
     controller: AbortController,
     meta?: {
+      readonly pageTurn?: PageRecord
+      readonly routingPage?: RoutingPage
       readonly routeKey?: string
       readonly threadId?: string
       readonly rootId?: string
@@ -749,8 +785,17 @@ export class TurnStateRegistry {
       ...(meta?.senderOpenId ? { senderOpenId: meta.senderOpenId } : {}),
       controller,
     }
+    const source = meta?.routingPage
+    const previous = meta?.pageTurn
+    if (previous) this.pageInputs.set(controller, () => pageSource(previous))
+    else if (source) this.pageInputs.set(controller, () => source)
+    if (source && this.host.liveAnswers?.hasRecalled?.(source.msg, pageSourceIds(source))) {
+      this.withdrawnSources.add(controller)
+      if (isPinnedPage(source.page)) controller.abort(createRecalledAbortError())
+    }
     this.inflightCancels.add(entry)
     return () => {
+      this.pageInputs.delete(controller)
       this.inflightCancels.delete(entry)
     }
   }
@@ -832,7 +877,7 @@ export class TurnStateRegistry {
     botId: string,
     item: Pick<QueuedWorkerTurnItem, 'msg' | 'activeTurn' | 'cancelController'>,
   ): boolean {
-    if (item.activeTurn.cancelledByRecall || this.isMessageRecalled(botId, item.msg.messageId)) {
+    if (item.activeTurn.cancelledByRecall || this.isMessageRecalled(botId, item.msg.messageId, Date.now(), item.msg.chatId)) {
       return true
     }
     return (
@@ -981,80 +1026,118 @@ export class TurnStateRegistry {
     event: RecalledLarkMessageEvent,
     listenerDebounce: ListenerDebounceBuffer<DebouncedInboundItem>,
   ): void {
-    if (this.host.isDisposed()) return
+    // stop() stops intake before it awaits the last snapshot. The current
+    // connection can still deliver recalls until it is detached.
+    const stopping = this.host.isDisposed()
+    if (stopping && (!this.host.store.isOpen || this.host.connections.getTransport(botId) !== transport)) return
     if (!this.host.connections.isActiveTransport(botId, transport)) return
     const messageId = event.messageId.trim()
     if (!messageId) return
 
-    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId, event.chatId) ?? this.markMessageRecalled(botId, messageId)
-    this.host.triage?.context.removeMessage(messageId)
-    if (!firstSeen) return
-
+    const chatId = event.chatId?.trim() || undefined
+    const scope = this.host.liveAnswers?.revokeSource(botId, messageId, chatId)
+    const pageChat = scope?.chatId ?? chatId
+    // An administrator withdrawal cannot be an echo of the author's own DELETE.
+    const deleting = event.recallType === 'group_admin' ? undefined : this.host.liveAnswers?.retirements
+    const firstSeen = !stopping && (scope?.firstSeen ??
+      this.recalledMessages.mark(botId, messageId, Date.now(), chatId))
+    const matches = (item: Pick<InflightCancelEntry, 'botId' | 'messageId' | 'chatId'>) =>
+      item.botId === botId && item.messageId === messageId && (!chatId || item.chatId === chatId)
     const reason = createRecalledAbortError()
+    const handoffs: ActiveTurnRecord[] = []
     let matchedAny = false
 
-    if (listenerDebounce.cancelMessage(botId, messageId)) {
+    // Complete cancellation before touching persisted handoffs, waiting questions or audit rows.
+    for (const turn of this.activeTurns.values()) {
+      if (turn.settled) continue
+      const source = pageSource(turn)
+      if (matchesPageSource(source, botId, messageId, pageChat, deleting)) {
+        if (turn.cancelController) this.withdrawnSources.add(turn.cancelController)
+        if (isPinnedPage(source?.page)) {
+          turn.pageRecalled = true
+          turn.cancelController?.abort(reason)
+          matchedAny = true
+        }
+      }
+      if (!firstSeen || !matches(turn)) continue
+      matchedAny = true
+      if (turn.pendingHandoff) handoffs.push(turn)
+      transitionTurnLifecycle(turn, 'cancelled_recall')
+      turn.cancelController?.abort(reason)
+    }
+    for (const entry of [...this.inflightCancels]) {
+      const source = this.pageInputs.get(entry.controller)?.()
+      const affected = matchesPageSource(source, botId, messageId, pageChat, deleting)
+      if (affected) this.withdrawnSources.add(entry.controller)
+      if (!(firstSeen && matches(entry)) && !(affected && isPinnedPage(source?.page))) continue
+      matchedAny = true
+      entry.controller.abort(reason)
+    }
+
+    const pending = this.recallCleanup('读取待恢复轮次', () => this.host.store.listPendingTurns())
+    const pages = this.retirePendingPages(pending ?? [], botId, messageId, pageChat, deleting)
+    if (pages.size) matchedAny = true
+    if (!firstSeen) return
+    const buffered = listenerDebounce.cancelMessage(botId, messageId, chatId)
+    this.recallCleanup('取消关联提问', () => this.host.cancelQuestions?.({ botId, chatId, messageId }))
+    this.recallCleanup('清理分流上下文', () => this.host.triage?.context.removeMessage(messageId))
+    for (const turn of handoffs) this.recallCleanup('清理待交棒记录', () => this.persistActiveTurn(turn))
+    if (buffered) {
       matchedAny = true
       this.host.onActivityChange?.()
-      this.host.store.recordEvent({
-        botId,
-        chatId: event.chatId,
-        kind: 'lifecycle',
-        summary: '原消息已撤回，已取消防抖缓冲中的监听消息',
-      })
+      this.recallCleanup('记录防抖取消', () => this.host.store.recordEvent({
+        botId, chatId, kind: 'lifecycle', summary: '原消息已撤回，已取消防抖缓冲中的监听消息',
+      }))
     }
 
-    for (const turn of this.activeTurns.values()) {
-      if (turn.settled || turn.botId !== botId || turn.messageId !== messageId) continue
+    for (const turn of pending ?? []) {
+      if (!matches(turn) || this.activeTurns.has(turn.id) || pages.has(turn.id)) continue
+      const deleted = this.recallCleanup('删除待恢复轮次', () => this.host.store.deletePendingTurn(turn.id))
+      if (!deleted) continue
       matchedAny = true
-      const hadHandoff = Boolean(turn.pendingHandoff)
-      transitionTurnLifecycle(turn, 'cancelled_recall')
-      if (hadHandoff) {
-        this.persistActiveTurn(turn)
+      if (turn.cotId && turn.cotMessageId) {
+        void closePendingTurnOrphanCot(transport, turn, 'error', '原消息已撤回，已取消执行')
       }
-      if (turn.cancelController && !turn.cancelController.signal.aborted) {
-        turn.cancelController.abort(reason)
-      }
-    }
-
-    for (const entry of [...this.inflightCancels]) {
-      if (entry.botId !== botId || entry.messageId !== messageId) continue
-      matchedAny = true
-      if (!entry.controller.signal.aborted) {
-        entry.controller.abort(reason)
-      }
-    }
-
-    const activeTurnIds = new Set(this.activeTurns.keys())
-    for (const pending of this.host.store.listPendingTurns()) {
-      if (pending.botId !== botId || pending.messageId !== messageId) continue
-      if (activeTurnIds.has(pending.id)) continue
-      matchedAny = true
-      this.host.store.deletePendingTurn(pending.id)
-      if (pending.cotId && pending.cotMessageId) {
-        void closePendingTurnOrphanCot(
-          transport,
-          pending,
-          'error',
-          '原消息已撤回，已取消执行',
-        )
-      }
-      this.host.store.recordEvent({
-        botId: pending.botId,
-        chatId: pending.chatId,
-        ...(pending.chatName ? { chatName: pending.chatName } : {}),
-        routeKey: pending.routeKey,
-        ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
-        ...(pending.traceId ? { traceId: pending.traceId } : {}),
+      this.recallCleanup('记录待恢复轮次取消', () => this.host.store.recordEvent({
+        botId, chatId: turn.chatId,
+        ...(turn.chatName ? { chatName: turn.chatName } : {}),
+        routeKey: turn.routeKey,
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+        ...(turn.traceId ? { traceId: turn.traceId } : {}),
         kind: 'lifecycle',
         summary: '原消息已撤回，已取消待恢复轮次',
-      })
+      }))
     }
 
-    if (matchedAny) {
-      this.host.ctx.logger.info(
-        `[workmate][bot=${botId}][msg=${messageId}] message recalled; cancelling in-flight turn`,
-      )
+    if (matchedAny) this.host.ctx.logger.info('[workmate] 原消息已撤回，已取消关联轮次')
+  }
+
+  private retirePendingPages(pending: readonly LarkPendingTurn[], bot: string, id: string, chat?: string,
+    deleting?: PreviewRetirements) {
+    const confirmed = new Set<string>()
+    const undecided: string[] = []
+    for (const turn of pending) {
+      const source = pageSource(this.activeTurns.get(turn.id) ?? turn)
+      if (!source || !matchesPageSource(source, bot, id, chat, deleting)) continue
+      if (isPinnedPage(source.page)) {
+        confirmed.add(turn.id)
+      } else if (!source.page && !turn.inboundMsg?.mergedInput && source.msg.senderType === 'user' &&
+          ['mention', 'active-thread', 'p2p'].includes(turn.trigger)) {
+        undecided.push(turn.id)
+      }
+    }
+    if (confirmed.size || undecided.length) {
+      this.recallCleanup('清理已撤回交互页', () => this.host.store.recallPendingPages([...confirmed], undecided))
+    }
+    return confirmed
+  }
+
+  private recallCleanup<T>(action: string, run: () => T): T | undefined {
+    try {
+      return run()
+    } catch {
+      // Keep processing independent cleanup steps even if storage remains read-only.
+      this.host.ctx.logger.warn(`[workmate] 原消息已撤回，${action}失败`)
     }
   }
 
@@ -1090,7 +1173,7 @@ export class TurnStateRegistry {
   settleRecalledTurn(record: ActiveTurnRecord, summary: string): void {
     transitionTurnLifecycle(record, 'cancelled_recall')
     if (!this.claimActiveTurn(record)) return
-    this.host.store.recordEvent({
+    this.recallCleanup('记录撤回轮次', () => this.host.store.recordEvent({
       botId: record.botId,
       chatId: record.chatId,
       ...(record.chatName ? { chatName: record.chatName } : {}),
@@ -1100,7 +1183,7 @@ export class TurnStateRegistry {
       durationMs: Date.now() - record.startedAtMs,
       kind: 'lifecycle',
       summary,
-    })
+    }))
   }
 
   settleUserCancelledTurn(record: ActiveTurnRecord, summary: string): void {
@@ -1125,6 +1208,12 @@ export class TurnStateRegistry {
     options: { readonly preserveLiveAgents?: boolean } = {},
   ): void {
     if (record.settled) return
+    if (this.isPageTurnRecalled(record)) {
+      transitionTurnLifecycle(record, 'cancelled_recall', { settle: true })
+      this.activeTurns.delete(record.id)
+      this.host.onActivityChange?.()
+      return
+    }
     const preserveLiveAgents = Boolean(options.preserveLiveAgents)
     transitionTurnLifecycle(record, 'suspended_reload', { settle: true })
     record.status = 'interrupted'
@@ -1167,6 +1256,8 @@ export class TurnStateRegistry {
     const nowMs = Date.now()
     const record: ActiveTurnRecord = {
       ...input,
+      ...(input.id && input.inboundMsg && this.host.store.pendingPageSourceRecalled?.(input.id) &&
+        { inboundMsg: { ...input.inboundMsg, pageSourceRecalled: true as const } }),
       id: input.id || randomUUID(),
       status: 'running',
       lifecycleState: 'running',
@@ -1178,6 +1269,7 @@ export class TurnStateRegistry {
       settled: false,
       reactionRemoved: false,
     }
+    if (record.cancelController) this.pageInputs.set(record.cancelController, () => pageSource(record))
     this.activeTurns.set(record.id, record)
     this.persistActiveTurn(record)
     this.host.onActivityChange?.()
@@ -1189,6 +1281,17 @@ export class TurnStateRegistry {
     options: { readonly force?: boolean } = {},
   ): void {
     if (!options.force && (record.settled || this.host.isDisposed())) return
+    if (isPinnedPage(record.pageDelivery)) {
+      // A second shutdown snapshot can arrive after the row was withdrawn
+      // while the progress card was being detached. Never recreate it.
+      if (options.force && this.host.store.hasPendingTurn && !this.host.store.hasPendingTurn(record.id)) return
+      if (this.isPageTurnRecalled(record)) {
+        record.cancelController?.abort(createRecalledAbortError())
+        return
+      }
+    }
+    const sourceRecalled = (record.cancelController && this.withdrawnSources.has(record.cancelController)) ||
+      (options.force && this.host.store.pendingPageSourceRecalled?.(record.id))
     this.host.store.upsertPendingTurn({
       id: record.id,
       botId: record.botId,
@@ -1206,6 +1309,7 @@ export class TurnStateRegistry {
       status: record.status,
       ...(record.inboundMsg && { inboundMsg: {
         ...record.inboundMsg,
+        ...(sourceRecalled && { pageSourceRecalled: true as const }),
         ...(record.mergedInput && { mergedInput: true as const }),
         ...(record.pageDelivery && { pageDelivery: record.pageDelivery }),
       } }),
@@ -1241,7 +1345,8 @@ export class TurnStateRegistry {
     if (record.settled) return false
     transitionTurnLifecycle(record, finalState, { settle: true })
     this.activeTurns.delete(record.id)
-    this.host.store.deletePendingTurn(record.id)
+    if (record.pageRecalled && isPinnedPage(record.pageDelivery)) this.host.store.retirePageTurn(record.id)
+    else this.host.store.deletePendingTurn(record.id)
     this.host.onActivityChange?.()
     return true
   }

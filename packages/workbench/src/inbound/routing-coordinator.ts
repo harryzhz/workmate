@@ -525,7 +525,7 @@ export class TurnRoutingCoordinator {
     } else if (this.registry.isSignalUserCancelled(cancelSignal)) {
       summary = `用户手动停止，${options.actionSuffix}`
     } else if (
-      this.registry.isMessageRecalled(bot.id, msg.messageId) ||
+      this.registry.isMessageRecalled(bot.id, msg.messageId, Date.now(), msg.chatId) ||
       (Boolean(cancelSignal?.aborted) &&
         !this.registry.isSignalDisabled(cancelSignal) &&
         !this.registry.isSignalUserCancelled(cancelSignal))

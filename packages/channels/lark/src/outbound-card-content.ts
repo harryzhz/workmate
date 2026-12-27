@@ -15,10 +15,21 @@ export interface OutboundMessageContentRecord {
   readonly updatedAtMs: number
 }
 
+export interface CardRecallScope {
+  readonly chatId: string
+  /** Group recalls are shared. Private chats are local to their partner. */
+  readonly botId?: string
+}
+
+export function matchesCardRecall(scope: CardRecallScope | undefined, botId?: string, chatId?: string) {
+  return !scope || (scope.chatId === chatId && (scope.botId === undefined || scope.botId === botId))
+}
+
 export interface OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void
-  recall(messageId: string, botId: string, chatId: string): void
-  isRecalled(messageId: string): boolean
+  /** Only a verified platform DELETE can be cached independently of its delivery result. */
+  recall(messageId: string, botId: string, chatId: string, source?: 'confirmed-delete'): void
+  isRecalled(messageId: string, scope?: CardRecallScope): boolean
   recalledIds(messageIds: readonly string[]): ReadonlySet<string>
   getMany(
     messageIds: readonly string[],
@@ -323,8 +334,9 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
     this.put({ messageId, botId, chatId, text: '', updatedAtMs: Date.now() })
   }
 
-  isRecalled(messageId: string): boolean {
-    return this.entries.get(messageId)?.text === ''
+  isRecalled(messageId: string, scope?: CardRecallScope): boolean {
+    const entry = this.entries.get(messageId)
+    return entry?.text === '' && matchesCardRecall(scope, entry.botId, entry.chatId)
   }
 
   recalledIds(messageIds: readonly string[]): ReadonlySet<string> {

@@ -265,10 +265,8 @@ export class LarkBridgeManager {
       isDraining: () => this.drain.isDrainingOrStopping(),
       onInboundMessage: (botId, transport, msg) =>
         this.inbound.handleInbound(botId, transport, msg),
-      onMessageRecalled: (botId, transport, event) => {
-        this.questions.cancelMatching({ botId, messageId: event.messageId })
-        this.inbound.handleMessageRecalled(botId, transport, event)
-      },
+      onMessageRecalled: (botId, transport, event) =>
+        this.inbound.handleMessageRecalled(botId, transport, event),
       onMessageReactionCreated: (_botId, _transport, event) => {
         this.backoffCoordinator.observeReaction(event)
       },

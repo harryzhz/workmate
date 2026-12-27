@@ -21,6 +21,7 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
 import { inferErrorCodeFromSummary } from './observability-event-parsers.js'
@@ -138,10 +139,12 @@ export class LarkBridgeStore {
   readonly topicRepo: TopicRepo
   readonly topicBoardRepo: TopicBoardRepo
   readonly outboundCardRepo: OutboundCardRepo
+  private readonly recallWrites
   readonly targetResolver: ChatTargetResolver
   readonly projector: CockpitProjector
   private lastMigrationReport?: MigrationVerificationReport
   private botOpenIdProvider?: (botId: string) => string | undefined
+  private previewAccess?: { recheck(): void; detach(): void }
   private readonly localPeerOpenIdCache = new LocalPeerOpenIdCache()
 
   constructor(
@@ -163,6 +166,7 @@ export class LarkBridgeStore {
       listBindings: () => this.collabTeamRepo.listBindings(),
     })
     this.runtimeRepo = new RuntimeRepo(this.db)
+    this.recallWrites = recallWrites(this.db)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
@@ -198,8 +202,31 @@ export class LarkBridgeStore {
     return this.db.isOpen
   }
 
+  // Observe each write synchronously: an off/on sequence between heartbeats
+  // must still permanently revoke the original draft.
+  watchPreviewAccess(signal: AbortSignal, observer: { recheck(): void; dispose(): void }): void {
+    if (signal.aborted) return
+    // During a hot swap the replacement can start before the previous manager shuts down.
+    this.previewAccess?.detach()
+    const detach = () => {
+      signal.removeEventListener('abort', detach)
+      this.previewAccess = undefined
+      observer.dispose()
+      // A hot replacement can detach the manager without closing the database.
+      this.recallWrites.pending_turns.flush()
+      this.recallWrites.source.flush()
+      this.recallWrites.previews.flush()
+      this.outboundCardRepo.flushRecalls()
+    }
+    this.previewAccess = { recheck: () => observer.recheck(), detach }
+    signal.addEventListener('abort', detach, { once: true })
+  }
+
   close(): void {
+    this.previewAccess?.detach()
     this.localPeerOpenIdCache.clear()
+    for (const queue of Object.values(this.recallWrites)) queue.close()
+    this.outboundCardRepo.close()
     this.configRepo.dispose()
     this.db.close({ checkpoint: true })
   }
@@ -330,7 +357,9 @@ export class LarkBridgeStore {
     raw: unknown,
     options?: { readonly preserveUninitializedAdmins?: boolean },
   ): LarkBotConfig {
-    return this.configRepo.upsertBot(raw, options)
+    const bot = this.configRepo.upsertBot(raw, options)
+    this.previewAccess?.recheck()
+    return bot
   }
 
   updateBotAvatar(botId: string, avatarUrl: string): void {
@@ -349,6 +378,7 @@ export class LarkBridgeStore {
     const deleted = this.configRepo.deleteBot(id)
     if (deleted) {
       this.localPeerOpenIdCache.deleteBot(id)
+      this.previewAccess?.recheck()
     }
     return deleted
   }
@@ -586,7 +616,9 @@ export class LarkBridgeStore {
   }
 
   upsertGroup(raw: unknown): LarkGroupConfig {
-    return this.configRepo.upsertGroup(raw)
+    const group = this.configRepo.upsertGroup(raw)
+    this.previewAccess?.recheck()
+    return group
   }
 
   disableChatTopicBoard(chatId: string): void {
@@ -596,6 +628,7 @@ export class LarkBridgeStore {
   deleteGroup(botId: string, chatId: string): boolean {
     const deleted = this.configRepo.deleteGroup(botId, chatId)
     this.localPeerOpenIdCache.deleteGroup(botId, chatId)
+    if (deleted) this.previewAccess?.recheck()
     return deleted
   }
 
@@ -685,6 +718,7 @@ export class LarkBridgeStore {
 
   upsertBinding(binding: LarkSessionBinding): void {
     this.runtimeRepo.upsertBinding(binding)
+    this.previewAccess?.recheck()
   }
 
   bindRouteAlias(routeKey: string, aliasRouteKey: string): boolean {
@@ -707,7 +741,9 @@ export class LarkBridgeStore {
   }
 
   deleteBinding(routeKey: string): LarkSessionBinding | undefined {
-    return this.runtimeRepo.deleteBinding(routeKey)
+    const removed = this.runtimeRepo.deleteBinding(routeKey)
+    if (removed) this.previewAccess?.recheck()
+    return removed
   }
 
   getManagedSession(sessionId: string): LarkManagedSession | undefined {
@@ -716,6 +752,7 @@ export class LarkBridgeStore {
 
   upsertManagedSession(entry: LarkManagedSession): void {
     this.runtimeRepo.upsertManagedSession(entry)
+    this.previewAccess?.recheck()
   }
 
   touchManagedSession(sessionId: string, now = Date.now()): void {
@@ -725,6 +762,7 @@ export class LarkBridgeStore {
 
   markSessionArchived(sessionId: string, now = Date.now()): void {
     this.runtimeRepo.markSessionArchived(sessionId, now)
+    this.previewAccess?.recheck()
     this.collabTaskRepo.markSessionArchived(sessionId, now)
   }
 
@@ -815,7 +853,16 @@ export class LarkBridgeStore {
   }
 
   listPendingTurns(): LarkPendingTurn[] {
-    return this.runtimeRepo.listPendingTurns()
+    this.recallWrites.pending_turns.flush()
+    this.recallWrites.source.flush()
+    this.recallWrites.previews.flush()
+    const pending: LarkPendingTurn[] = []
+    for (const turn of this.runtimeRepo.listPendingTurns()) {
+      if (this.recallWrites.pending_turns.has(turn.id)) continue
+      const current = this.recallWrites.previews.reconcile(turn)
+      if (current) pending.push(current)
+    }
+    return pending
   }
 
   countPendingTurns(): number {
@@ -823,15 +870,49 @@ export class LarkBridgeStore {
   }
 
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
-    return this.runtimeRepo.upsertPendingTurn(turn)
+    const current = this.recallWrites.previews.reconcile(turn)
+    if (!current) return turn
+    const saved = this.runtimeRepo.upsertPendingTurn(current)
+    this.recallWrites.previews.forget(turn.id)
+    return saved
   }
 
   hasPendingTurn(id: string): boolean {
-    return this.runtimeRepo.hasPendingTurn(id)
+    if (this.recallWrites.previews.withdrawn(id)) return false
+    if (!this.recallWrites.pending_turns.has(id)) return this.runtimeRepo.hasPendingTurn(id)
+    this.recallWrites.pending_turns.flush()
+    return false
+  }
+
+  retirePageTurn(id: string): void {
+    // Never queue a pre-registration event or an already claimed delivery.
+    if (this.recallWrites.previews.withdrawn(id)) return this.recallWrites.previews.flush()
+    if (this.runtimeRepo.hasPendingTurn(id)) this.recallWrites.pending_turns.apply([id])
+  }
+
+  recallPendingPages(confirmed: readonly string[], undecided: readonly string[]): void {
+    if (confirmed.length) this.recallWrites.pending_turns.apply(confirmed)
+    if (undecided.length) this.recallWrites.source.apply(undecided)
+  }
+
+  pendingPageSourceRecalled(id: string): boolean {
+    if (this.recallWrites.previews.withdrawn(id) || this.recallWrites.pending_turns.has(id) ||
+        this.recallWrites.source.has(id)) return true
+    return this.runtimeRepo.pendingPageSourceRecalled(id)
   }
 
   deletePendingTurn(id: string): boolean {
-    return this.runtimeRepo.deletePendingTurn(id)
+    if (this.recallWrites.previews.withdrawn(id)) {
+      this.recallWrites.previews.flush()
+      return false
+    }
+    if (this.recallWrites.pending_turns.has(id)) {
+      this.recallWrites.pending_turns.flush()
+      return false
+    }
+    const deleted = this.runtimeRepo.deletePendingTurn(id)
+    this.recallWrites.previews.forget(id)
+    return deleted
   }
 
   resolvePrimaryRouteKey(routeKey: string): string {

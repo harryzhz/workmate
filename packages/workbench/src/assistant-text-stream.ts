@@ -23,6 +23,8 @@ export interface AssistantTextDelta {
 }
 
 export interface AssistantStreamOptions {
+  readonly onPreviewInput?: (turn: number, userMessageId: string) => void
+  readonly onPreviewInvalidated?: () => void
   readonly onAssistantTextDelta?: (update: AssistantTextDelta) => void
   readonly onCotEvent?: (event: TurnCotInputEvent) => void
 }
@@ -105,7 +107,7 @@ function reasoning(start: Start, chunk: StreamChunk, emit: NonNullable<Assistant
 // One listener for the bound turn. A broken text stream must not stop CoT or final delivery.
 export function subscribeAssistantStream(
   ctx: Context, sessionId: string, targetTurn: () => number | undefined,
-  { onAssistantTextDelta, onCotEvent }: AssistantStreamOptions,
+  { onAssistantTextDelta, onCotEvent, onPreviewInvalidated }: AssistantStreamOptions,
 ) {
   if (!onAssistantTextDelta && !onCotEvent) return
   let active: Start | undefined
@@ -131,6 +133,7 @@ export function subscribeAssistantStream(
       if (frame.turn !== turn || closed || !Number.isSafeInteger(frame.step) || frame.step < 1) return
       if (!frame.attemptId || (step !== undefined && frame.step !== step)) return
       if (frame.revision <= revision || attempts?.has(frame.attemptId)) return
+      if (active || attempts?.size || frame.step !== 1) onPreviewInvalidated?.()
       reset()
       revision = frame.revision ?? revision
       active = frame
@@ -141,9 +144,15 @@ export function subscribeAssistantStream(
       return
     }
     if (!active || active.attemptId !== frame.attemptId) return
-    if (frame.type === 'end') return reset()
+    if (frame.type === 'end') {
+      if (frame.outcome?.kind !== 'committed' || frame.outcome.eventType !== 'assistant/message') onPreviewInvalidated?.()
+      return reset()
+    }
     if (onCotEvent) reasoning(active, frame.chunk, onCotEvent)
-    if (text && !text.push(frame)) stopText()
+    if (text && !text.push(frame)) {
+      stopText()
+      onPreviewInvalidated?.()
+    }
   }, { global: true })
 
   return {
@@ -152,6 +161,11 @@ export function subscribeAssistantStream(
       const type: string = event.type
       const index = (event.data as { step?: number }).step
       if (step !== undefined && index !== undefined && index < step) return
+      if (onPreviewInvalidated && ((event.type === 'step/start' && event.data.step > 1) || type === 'assistant/attempt' ||
+          type === 'tool/call' || type === 'tool/result' || type === 'llm/retry' || type === 'llm/retry-started' ||
+          (event.type === 'assistant/message' && (event.data.interrupted ||
+            !Array.isArray(event.data.message?.content) ||
+            event.data.message.content.some(block => block.type === 'tool-call'))))) onPreviewInvalidated()
       if (event.type === 'step/start') {
         if (step === event.data.step) return
         step = event.data.step

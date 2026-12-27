@@ -530,10 +530,11 @@ export class FeishuAskUserService {
     if (agent?.session.id === sessionId) withdrawQueuedAnswer(agent, delivery)
   }
 
-  cancelMatching(scope: { botId?: string; sessionId?: string; messageId?: string; routeKey?: string }): number {
+  cancelMatching(scope: { botId?: string; chatId?: string; sessionId?: string; messageId?: string; routeKey?: string }): number {
     let count = 0
     for (const r of this.pending.values()) {
       if (scope.botId && r.view.botId !== scope.botId) continue
+      if (scope.chatId && r.view.chatId !== scope.chatId) continue
       if (scope.sessionId && r.view.sessionId !== scope.sessionId) continue
       if (scope.routeKey && r.target.routeKey !== scope.routeKey) continue
       if (scope.messageId && ![r.target.messageId, r.cardMessageId, r.origin.replyToMessageId].includes(scope.messageId)) continue

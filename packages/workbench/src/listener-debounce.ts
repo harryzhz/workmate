@@ -128,10 +128,10 @@ export class ListenerDebounceBuffer<T> {
   }
 
   /** Removes a recalled message from any pending debounce bucket. Returns true if removed. */
-  cancelMessage(botId: string, messageId: string): boolean {
+  cancelMessage(botId: string, messageId: string, chatId?: string): boolean {
     let removed = false
     for (const [key, bucket] of [...this.buckets.entries()]) {
-      if (bucket.botId !== botId) continue
+      if (bucket.botId !== botId || (chatId && bucket.chatId !== chatId)) continue
       const idx = bucket.entries.findIndex((e) => e.messageId === messageId)
       if (idx < 0) continue
       bucket.entries.splice(idx, 1)

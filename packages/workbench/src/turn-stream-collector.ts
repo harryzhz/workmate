@@ -1077,6 +1077,13 @@ export class TurnStreamCollector {
     this.stream?.session(event)
 
     if (event.type === 'user/message') {
+      // Loose matching remains useful for text-only runtimes. Sharing a draft
+      // requires the exact ID from this submission, never a guessed step.
+      const { id, turn } = event.data as { id?: string; turn?: number }
+      if (!fromSnapshot && id && id === this.options.expectedUserMessageId &&
+          (turn === undefined || turn === this.targetTurn)) {
+        this.options.onPreviewInput?.(this.targetTurn, id)
+      } else if (this.targetTurnConfirmed) this.options.onPreviewInvalidated?.()
       if (!this.targetTurnConfirmed) {
         if (this.matchesExpectedUserMessage(event)) {
           this.targetTurnConfirmed = true
