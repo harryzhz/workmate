@@ -873,6 +873,70 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     }
   })
 
+  it.each([
+    { card: true, page: true }, { card: false, page: true },
+    { card: true, page: false }, { card: false, page: false },
+  ])('keeps a coalesced answer on its original route without sharing a generated page (card=$card, page=$page)',
+    async ({ card, page }) => {
+      const h = createHarness({
+        manualTurnControl: true, publicBaseUrl: 'https://example.org',
+        triageStream: () => makeToolCallStream({ action: 'handoff', reason: '补充任务信息' }),
+      })
+      const rootId = 'om_first'
+      const fx = makeFakeTransport({ rootId, threadId: 'omt_demo' })
+      const bot = h.store.upsertBot({
+        id: 'bot-1', name: 'DevBot', larkAppId: 'cli_demo', larkAppSecret: 'sec_demo',
+        defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
+        experimental: { live: true }, useInteractiveCard: card, dshSessionLinkInCard: true,
+        replyFooterEnabled: true, replyFooterSignature: true, signature: '测试署名',
+        router: { enabled: true, scope: 'passive_only', coalesceQueuedMessages: true },
+      })
+      vi.spyOn(h.manager.connections, 'getTransport').mockReturnValue(fx.transport)
+      const sessionUrl = vi.spyOn(h.manager, 'sessionWebUrl').mockReturnValue('https://example.org/sessions/demo')
+      const prepare = vi.spyOn(h.manager.liveAnswers, 'prepare')
+      const send = (overrides: Partial<InboundLarkMessage>) =>
+        h.manager.inbound.handleInbound(bot.id, fx.transport, makeGroupMsg(overrides))
+      try {
+        const start = send({ messageId: rootId, text: '@DevBot 估算用水量',
+          mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'DevBot' }] })
+        await vi.waitFor(() => expect(h.submittedWorkerPrompts).toHaveLength(1))
+        const rate = send({ rootId, messageId: 'om_rate', text: '每分钟 5 升' })
+        await vi.waitFor(() => expect(h.store.listPendingTurns()).toHaveLength(2))
+        const duration = send({ rootId, messageId: 'om_duration', text: '持续 8 分钟' })
+        await vi.waitFor(() => expect(h.store.listPendingTurns()).toHaveLength(3))
+        h.finishNextTurn('先确认条件。')
+        await start
+        await vi.waitFor(() => expect(h.submittedWorkerPrompts).toHaveLength(2))
+        const prompt = h.submittedWorkerPrompts[1]
+        expect(prompt).toContain('每分钟 5 升')
+        expect(prompt).toContain('持续 8 分钟')
+        expect(prompt).toContain('workmate-live-jsx')
+
+        sessionUrl.mockClear()
+        const answer = '预计用水 40 升。'
+        h.finishNextTurn(page ? [answer, '```workmate-live-jsx',
+          'function view(s){s.n??=8;return <button id="go" onClick={()=>s.n++}>{5*s.n} 升</button>}',
+          '```'].join('\n') : answer)
+        await Promise.all([rate, duration])
+        expect(h.submittedWorkerPrompts).toHaveLength(2)
+        expect(fx.sentReplies).toHaveLength(2)
+        const reply = fx.sentReplies[1]!
+        expect(reply.replyToMessageId).toBe('om_duration')
+        const payload = JSON.stringify(card ? reply.card : reply.post)
+        expect(payload).toContain(answer)
+        expect(payload).toContain('测试署名')
+        expect(payload).not.toMatch(/打开交互页|workmate-live|function view/)
+        expect(sessionUrl).toHaveBeenCalledTimes(page ? 0 : 1)
+        expect(payload.includes('接管会话')).toBe(!page)
+        expect(payload.includes('https://example.org/sessions/demo')).toBe(!page)
+        expect(prepare).not.toHaveBeenCalled()
+        expect(h.store.db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+      } finally {
+        await h.manager.stop()
+        h.store.close()
+      }
+    })
+
   it('coalesces multiple messages queued while Worker is busy into a single follow-up turn and cleans up all reactions', async () => {
     const h = createHarness({
       manualTurnControl: true,

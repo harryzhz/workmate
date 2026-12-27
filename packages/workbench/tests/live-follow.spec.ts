@@ -109,6 +109,21 @@ it.each(['anchor', rootId, 'result-1-1'])('rechecks %s during a pending action e
   expect((await service.sidebar({ id: page.id, op: 'read' })).snapshot).toBeUndefined()
 })
 
+it.each(['anchor', 'question', 'result-1-0', 'result-1-1', 'result-1-2'])(
+  'invalidates a legacy watch when another partner records a recall of %s before the callback', async id => {
+    const { service, publish, db, host, open } = fixture(true)
+    const page = await publish(1, { text: '正文'.repeat(3800),
+      source: { messageId: 'question', replyAnchorMessageId: 'anchor', threadId, rootId } })
+    expect(page.delivery.sent.partMessageIds).toEqual(['result-1-0', 'result-1-1', 'result-1-2'])
+    const { watch } = await open(page)
+    expect(watch).toBeTruthy()
+    new OutboundCardRepo(db).recall(id, 'second-partner', 'room')
+    expect((await service.sidebar({ op: 'read', watch })).ended).toBe(true)
+    expect((await new LiveService(host).owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+    expect((await service.sidebar({ id: page.id, op: 'read' })).unavailable).toBe(true)
+    expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+  })
+
 it.each(['ack', 'retry', 'fallback'])('stops the unsent suffix on a shared recall during %s', async phase => {
   const { service, publish, db } = fixture()
   const cards = new OutboundCardRepo(db)
@@ -608,27 +623,29 @@ it.each(['root', 'first', 'last'])('checks durable %s recall markers atomically 
 })
 
 it.each([
-  { name: 'valid', change: {} },
-  { name: 'missing root', change: { rootId: undefined } },
-  { name: 'wrong root', change: { rootId: 'other' } },
-  { name: 'ancestor ID', change: { messageId: 'ancestor' } },
-  { name: 'question ID', change: { messageId: 'question' } },
-  { name: 'reply anchor ID', change: { messageId: 'anchor' } },
-  { name: 'earlier receipt ID', change: { messageId: 'part-0' } },
-])('requires the original quote root on every non-thread reply receipt ($name)', async ({ name, change }) => {
+  { name: 'valid', part: undefined, change: {} },
+  { name: 'wrong root', part: 2, change: { rootId: 'other' } },
+  { name: 'earlier receipt ID', part: 2, change: { messageId: 'part-0' } },
+  ...[1, 2, 3].flatMap(part => [
+    { name: 'missing root', part, change: { rootId: undefined } },
+    { name: 'ancestor ID', part, change: { messageId: 'ancestor' } },
+    { name: 'question ID', part, change: { messageId: 'question' } },
+    { name: 'reply anchor ID', part, change: { messageId: 'anchor' } },
+  ]),
+])('requires the original quote root on every non-thread reply receipt ($name, part $part)', async ({ part, change }) => {
   const { publish, service, db } = fixture()
   const source = { rootId: 'ancestor', threadId: undefined, messageId: 'question', replyAnchorMessageId: 'anchor' }
   const send = vi.fn(async (_args: SendLarkReplyOptions, index: number) => ({
-    messageId: 'part-' + index, rootId: source.rootId, ...(index === 1 && change),
+    messageId: 'part-' + index, rootId: source.rootId, ...(index + 1 === part && change),
   }))
   const pending = publish(2, { source, text: '正文'.repeat(3800), send })
-  if (name === 'valid') {
+  if (part === undefined) {
     const { id } = await pending
     expect(send).toHaveBeenCalledTimes(3)
     expect((await service.sidebar({ id, op: 'read' })).snapshot).toBeDefined()
   } else {
     await expect(pending).rejects.toThrow()
-    expect(send).toHaveBeenCalledTimes(2)
+    expect(send).toHaveBeenCalledTimes(part)
     expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
     expect((await service.owner('session', 2, { op: 'read' })).unavailable).toBe(true)
   }

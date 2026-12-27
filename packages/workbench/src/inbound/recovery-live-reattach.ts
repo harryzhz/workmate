@@ -1,5 +1,5 @@
 import { deliverLive } from '../live/delivery.js'
-import { samePageRecipient } from '../live/turn.js'
+import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
@@ -206,7 +206,7 @@ function buildReattachBatchItems(
       transport,
       inboundMsg: mMsg,
       pageDelivery: member.inboundMsg?.pageDelivery,
-      silenceForbidden: !!member.inboundMsg?.pageDelivery && member.inboundMsg.pageDelivery.mode !== 'auto',
+      silenceForbidden: isExplicitPage(member.inboundMsg?.pageDelivery?.mode),
       ...(member.senderName ? { senderName: member.senderName } : {}),
       cancelController: mCancelController,
       ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
@@ -767,7 +767,7 @@ function resolveRecoveredTurnPlan(input: {
     (turn.intermediateSentCount ?? 0) +
     peerTurns.reduce((sum, peer) => sum + (peer.intermediateSentCount ?? 0), 0)
   const pageMode = turn.inboundMsg?.pageDelivery?.mode
-  const allowSilentTurn = (!pageMode || pageMode === 'auto') && canSilenceTurnBatch([turn, ...peerTurns])
+  const allowSilentTurn = !isExplicitPage(pageMode) && canSilenceTurnBatch([turn, ...peerTurns])
   const effectiveSilencedByTool = silencedByTool && allowSilentTurn
   const effectiveCleanMissedReplies = effectiveSilencedByTool ? [] : cleanMissedReplies
   const interceptedSilentSentinel =
@@ -868,6 +868,7 @@ function sameRecoveredReplyScope(lead: LarkPendingTurn, member: LarkPendingTurn)
 }
 
 interface RecoveredReplyTargets {
+  readonly protectedReply: boolean
   readonly signal: AbortSignal
   readonly survivors: () => readonly LarkPendingTurn[]
   readonly reject: (turn: LarkPendingTurn) => void
@@ -887,15 +888,19 @@ export function createRecoveredReplyTargets(
     remaining.delete(turn.messageId)
     if (!remaining.size) batch.abort()
   }
-  const pinned = entries.filter(({ member }) => member.inboundMsg?.pageDelivery)
-  const page = lead.inboundMsg?.pageDelivery || pageDetected ? lead : pinned[0]?.member
+  const pinned = entries.filter(({ member }) => isPinnedPage(member.inboundMsg?.pageDelivery))
+  const textOnly = entries.some(({ member }) => member.inboundMsg?.pageDelivery?.mode === 'batch-text')
+  const page = lead.inboundMsg?.pageDelivery || pageDetected || textOnly ? lead : pinned[0]?.member
+  const conflict = pinned.length > 1 || (textOnly && pinned.length > 0)
   for (const { member, signal } of entries) {
-    if (pinned.length > 1 || (page && member.id !== page.id)) continue
+    if (conflict || (page && member.id !== page.id)) continue
     if (signal?.aborted || !sameRecoveredReplyScope(lead, member)) continue
     remaining.set(member.messageId, member)
     signal?.addEventListener('abort', () => exclude(member), { once: true, signal: batch.signal })
   }
   return {
+    // A sibling may be the only row persisted before shutdown. Keep its restriction after filtering.
+    protectedReply: !!page,
     signal: batch.signal,
     survivors: () => isDisposed() ? [] : [...remaining.values()],
     reject: exclude,
@@ -1339,7 +1344,7 @@ async function settleRecoveredTurn(
       : undefined
 
   const reply = { host, bot, transport, plan, targets, topicTitle }
-  const delivered = turn.inboundMsg?.pageDelivery || input.pageDetected
+  const delivered = targets.protectedReply || input.pageDetected
     ? await recoverPageReply(turn, reply, hydrator)
     : await deliverRecoveredTurnReplies(reply)
   if (!delivered) return 'stopped'

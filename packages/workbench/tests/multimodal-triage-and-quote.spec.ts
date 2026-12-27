@@ -1414,7 +1414,11 @@ it('checks recall before returning cached quotes and before admitting their medi
 })
 
 describe('queued quote recall', () => {
-  function fixture(revoke: 'parent' | 'child', duringDownload: boolean) {
+  function fixture(revoke: 'parent' | 'child', options: {
+    readonly recallOnKey?: string
+    readonly ownKeys?: readonly string[]
+    readonly quotedKeys?: readonly string[]
+  } = {}) {
     const recalled = new Set<string>()
     const recall = () => recalled.add(revoke)
     const runtime = createMultimodalMockCtx({
@@ -1427,10 +1431,11 @@ describe('queued quote recall', () => {
       hasRecalledMessage: (ids: readonly string[]) => ids.some(id => recalled.has(id)),
       getMessageDetail: async () => ({
         messageId: 'parent', msgType: 'merge_forward', forwardedMessageIds: ['child'],
-        text: '已撤回的引用标记', resources: [{ type: 'image', key: 'quotedResource' }],
+        text: '已撤回的引用标记',
+        resources: (options.quotedKeys ?? ['quotedResource']).map(key => ({ type: 'image', key })),
       }),
       downloadResourceBuffer: vi.fn(async (_id: string, key: string) => {
-        if (duringDownload && key === 'ownResource') recall()
+        if (key === options.recallOnKey) recall()
         return PNG_BYTES
       }),
       addReaction: vi.fn(), removeReaction: vi.fn(),
@@ -1439,7 +1444,7 @@ describe('queued quote recall', () => {
     const msg = makeMsg({
       parentId: 'parent', msgType: 'post', text: '@_user_1 请分析我的截图',
       mentions: [{ key: '@_user_1', openId: 'ou_bot_mm', name: 'QuoteBot' }],
-      imageKeys: ['ownResource'],
+      imageKeys: options.ownKeys ?? ['ownResource'],
     })
     const bot = LarkBotConfigSchema.parse({
       id: msg.botId, name: 'QuoteBot', larkAppId: msg.larkAppId, larkAppSecret: 'mock-secret',
@@ -1452,22 +1457,20 @@ describe('queued quote recall', () => {
     return { bot, msg, runtime, transport, recall }
   }
 
-  function expectOwnQuestion(blocks: readonly ContentBlock[]) {
-    expect(JSON.stringify(blocks)).toContain('请分析我的截图')
-    expect(JSON.stringify(blocks)).not.toMatch(/已撤回的引用标记|quotedResource|<quoted_message/)
-    expect(blocks.filter(block => block.type === 'image')).toMatchObject([
-      { attachment: { name: 'ownResource.png' } },
-    ])
+  function expectImageKeys(blocks: readonly ContentBlock[], keys: readonly string[]) {
+    expect(blocks.filter(block => block.type === 'image')).toMatchObject(
+      keys.map(key => ({ attachment: { name: key + '.png' } })),
+    )
   }
 
-  it.each([
-    ['batch', 'parent', 'queue'],
-    ['steer', 'parent', 'queue'],
-    ['batch', 'parent', 'download'],
-    ['steer', 'child', 'download'],
-    ['batch', 'child', 'submit'],
-  ] as const)('drops %s quote when %s is recalled during %s', async (mode, revoke, timing) => {
-    const { bot, msg, transport, runtime, recall } = fixture(revoke, timing === 'download')
+  function expectOwnQuestion(blocks: readonly ContentBlock[], keys: readonly string[] = ['ownResource']) {
+    expect(JSON.stringify(blocks)).toContain('请分析我的截图')
+    expect(JSON.stringify(blocks)).not.toMatch(/已撤回的引用标记|quotedResource|<quoted_message/)
+    expectImageKeys(blocks, keys)
+  }
+
+  async function queued(input: ReturnType<typeof fixture>) {
+    const { bot, msg, transport, runtime } = input
     const mediaCache = new InboundMediaCache()
     const prefetchedQuote = await mediaCache.prefetchQuotedMessage(transport, 'parent')
     expect(prefetchedQuote?.text).toContain('已撤回的引用标记')
@@ -1479,6 +1482,18 @@ describe('queued quote recall', () => {
     const hydrator = new InboundPayloadHydrator({
       ctx: runtime.ctx, store: {}, memory: { composeFirstTurnReminder },
     } as never)
+    return { ...input, item, mediaCache, hydrator, composeFirstTurnReminder }
+  }
+
+  it.each([
+    ['batch', 'parent', 'queue'],
+    ['steer', 'parent', 'queue'],
+    ['batch', 'parent', 'download'],
+    ['steer', 'child', 'download'],
+    ['batch', 'child', 'submit'],
+  ] as const)('drops %s quote when %s is recalled during %s', async (mode, revoke, timing) => {
+    const { bot, transport, recall, item, mediaCache, hydrator, composeFirstTurnReminder } =
+      await queued(fixture(revoke, { recallOnKey: timing === 'download' ? 'ownResource' : undefined }))
     if (timing === 'queue') recall()
     if (timing === 'submit') {
       const render = await hydrator.prepareBatchPrompt(bot, transport, [item], item.decision, true)
@@ -1496,8 +1511,94 @@ describe('queued quote recall', () => {
     expect(await mediaCache.prefetchQuotedMessage(transport, 'parent')).toBeUndefined()
   })
 
-  it.each(['parent', 'child'] as const)('sanitizes triage, recorded input and handoff on %s recall', async revoke => {
-    const { bot, msg, transport, runtime } = fixture(revoke, true)
+  const quotedKeys = (count: number) => Array.from({ length: count }, (_, i) => 'quotedResource' + i)
+  const twoOriginals = ['first', 'second']
+
+  for (const mode of ['batch', 'steer'] as const) {
+    it.each([
+      [8, twoOriginals, 'first'],
+      [9, twoOriginals, 'first'],
+      [10, ['first'], 'quotedResource8'],
+    ] as const)(mode + ' retains originals when a merged quote of %i images is revoked during download', async (n, ownKeys, recallOnKey) => {
+      const { bot, transport, item, hydrator } = await queued(fixture('child', {
+        ownKeys, quotedKeys: quotedKeys(n), recallOnKey,
+      }))
+      const blocks = mode === 'batch'
+        ? await hydrator.buildBatchPrompt(bot, transport, [item], item.decision, true)
+        : await hydrator.buildMidTurnSteerContent(transport, item)
+      expectOwnQuestion(blocks, ownKeys)
+      expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(n === 10 ? 10 : ownKeys.length)
+    })
+
+    it(mode + ' reserves slots for unique debounced and current images before a full quote', async () => {
+      const quotes = quotedKeys(10)
+      const { bot, transport, item, hydrator } = await queued(fixture('parent', {
+        ownKeys: ['last', 'last'], quotedKeys: [quotes[0]!, ...quotes],
+      }))
+      const first = { messageId: 'earlier', imageKey: 'first' }
+      const merged = { ...item, extraImageTargets: [first, first] }
+      const blocks = mode === 'batch'
+        ? await hydrator.buildBatchPrompt(bot, transport, [merged], item.decision, true)
+        : await hydrator.buildMidTurnSteerContent(transport, merged)
+      expectImageKeys(blocks, [...quotes.slice(0, 8), 'first', 'last'])
+      expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(10)
+      if (mode === 'batch') {
+        expect(blocks[0]).toMatchObject({ text: expect.stringContaining('images="10"') })
+        expect(blocks[0]).toMatchObject({ text: expect.stringContaining('已自动附带 8 张引用图片') })
+        expect(blocks[0]).toMatchObject({ text: expect.stringContaining('另有 2 张引用图片未附带') })
+      }
+    })
+  }
+
+  it('uses all ten slots for originals before quoting or adding recent context images', async () => {
+    const ownKeys = Array.from({ length: 10 }, (_, i) => 'original' + i)
+    const { bot, transport, item, hydrator } = await queued(fixture('parent', { ownKeys }))
+    const current = {
+      ...item,
+      recentContextImages: [{ messageId: 'recent', imageKey: 'context', timestampMs: Date.now() }],
+    }
+    const blocks = await hydrator.buildBatchPrompt(bot, transport, [current], item.decision, true)
+    expectImageKeys(blocks, ownKeys)
+    expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(10)
+    expect(blocks[0]).toMatchObject({ text: expect.stringContaining('另有 1 张引用图片未附带') })
+    expect(JSON.stringify(blocks)).not.toContain('已自动附带')
+  })
+
+  it.each([8, 9])('still delivers both originals when a %i-image quote is revoked just before submit', async n => {
+    const { bot, transport, item, hydrator, recall } = await queued(fixture('parent', {
+      ownKeys: twoOriginals, quotedKeys: quotedKeys(n),
+    }))
+    const render = await hydrator.prepareBatchPrompt(bot, transport, [item], item.decision, true)
+    recall()
+    expectOwnQuestion(render(), twoOriginals)
+    const retry = await hydrator.buildBatchPrompt(bot, transport, [item], item.decision, true)
+    expectOwnQuestion(retry, twoOriginals)
+    expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(10)
+  })
+
+  it('counts shared quote attachments once across distinct prefetched copies in a batch', async () => {
+    const quotes = quotedKeys(9)
+    const { bot, transport, item, hydrator } = await queued(fixture('parent', {
+      ownKeys: ['last'], quotedKeys: quotes,
+    }))
+    const earlier = {
+      ...item, msg: { ...item.msg, messageId: 'earlier', imageKeys: ['first'] },
+      prefetchedQuote: { ...item.prefetchedQuote! }, mediaCache: new InboundMediaCache(),
+    }
+    const blocks = await hydrator.buildBatchPrompt(bot, transport, [earlier, item], item.decision, true)
+    expectImageKeys(blocks, [...quotes.slice(0, 8), 'first', 'last'])
+    expect(blocks[0]).toMatchObject({ text: expect.stringContaining('已自动附带 8 张引用图片') })
+    expect(blocks[0]).toMatchObject({ text: expect.stringContaining('另有 1 张引用图片未附带') })
+    expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(10)
+  })
+
+  it.each([
+    ['parent', 1], ['child', 1], ['parent', 8], ['child', 9],
+  ] as const)('preserves the original inbound question on %s recall with %i quote images', async (revoke, count) => {
+    const ownKeys = count === 1 ? ['ownResource'] : twoOriginals
+    const { bot, msg, transport, runtime } = fixture(revoke, {
+      ownKeys, quotedKeys: quotedKeys(count), recallOnKey: ownKeys[0],
+    })
     const dataDir = bot.defaultWorkingDir
     const store = new LarkBridgeStore(dataDir)
     const manager = new LarkBridgeManager(runtime.ctx, {
@@ -1508,9 +1609,13 @@ describe('queued quote recall', () => {
       store.upsertBot(bot)
       store.upsertGroup({ botId: bot.id, chatId: msg.chatId, enabled: true })
       await manager.inbound.handleInbound(bot.id, transport, msg)
-      expectOwnQuestion(runtime.llmRequests[0]!.messages[0]!.content)
-      expectOwnQuestion(runtime.persistedTriageUserContents[0]!)
-      expectOwnQuestion(runtime.workerContentBlocks[0]!)
+      if (count === 1) {
+        expectOwnQuestion(runtime.llmRequests[0]!.messages[0]!.content)
+        expectOwnQuestion(runtime.persistedTriageUserContents[0]!)
+      } else {
+        expect(runtime.llmRequests).toHaveLength(0)
+      }
+      expectOwnQuestion(runtime.workerContentBlocks[0]!, ownKeys)
       expect(transport.downloadResourceBuffer).toHaveBeenCalledTimes(2)
     } finally {
       await manager.stop()

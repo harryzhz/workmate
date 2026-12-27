@@ -1,6 +1,6 @@
 import { resolveEffectiveRouterConfig } from '@workmate/channel-lark'
 import { routeLive } from '../live.js'
-import { samePageRecipient } from '../live/turn.js'
+import { isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { isQuestionReply, questionReplyDecision } from '../ask-user-resume.js'
 import type {
   InboundLarkMessage,
@@ -557,7 +557,7 @@ export class TurnRecoveryCoordinator {
         })
       : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName)
     if (decision.action !== 'agent') return false
-    if (survivingMembers.some(m => m.inboundMsg?.pageDelivery) &&
+    if (survivingMembers.some(m => isPinnedPage(m.inboundMsg?.pageDelivery)) &&
         (survivingMembers.length !== 1 || !samePageRecipient(item, bot, item.inboundMsg, decision.replyMode))) return false
     const isHotReload = item.interruptKind === 'hot_reload'
     if (isHotReload) {
@@ -1018,7 +1018,7 @@ export class TurnRecoveryCoordinator {
     })
     const effectiveReplayMsg = mergedBatch.mergedMsg
     const decision = mergedBatch.mergedDecision
-    if (peerItems.some(peer => peer.inboundMsg?.pageDelivery) || (replayMsg.pageDelivery &&
+    if (peerItems.some(peer => isPinnedPage(peer.inboundMsg?.pageDelivery)) || (isPinnedPage(replayMsg.pageDelivery) &&
         (peerItems.length || !samePageRecipient(item, bot, effectiveReplayMsg, decision.replyMode)))) return false
 
     const isGracefulShutdown =
@@ -1103,7 +1103,8 @@ export class TurnRecoveryCoordinator {
       traceId,
       {
         pendingTurnId: item.id,
-        pageDelivery: item.inboundMsg?.pageDelivery,
+        pageDelivery: replayMsg.pageDelivery ??
+          peerItems.find(peer => peer.inboundMsg?.pageDelivery)?.inboundMsg?.pageDelivery,
         ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),
         ...(targetSessionId ? { previousSessionId: targetSessionId } : {}),
         ...(targetSessionId ? { forceResumeSessionId: targetSessionId } : {}),

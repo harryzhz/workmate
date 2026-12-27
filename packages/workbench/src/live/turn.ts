@@ -3,7 +3,16 @@ import type { AgentDecision } from '../session-coordinator.js'
 import type { LarkPendingTurn } from '../types.js'
 
 export type PageTurn = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' | 'reasoningEffort'> & {
-  readonly mode: 'explicit' | 'auto' | 'empty'
+  readonly mode: 'explicit' | 'auto' | 'empty' | 'batch-text'
+}
+
+// A coalesced answer keeps the page's text restrictions, but grants no single-answer capability.
+export function isPinnedPage(page?: PageTurn) {
+  return !!page && page.mode !== 'batch-text'
+}
+
+export function isExplicitPage(mode?: PageTurn['mode']): mode is 'explicit' | 'empty' {
+  return mode === 'explicit' || mode === 'empty'
 }
 
 // Stored with the original inbound envelope. No program, page ID or session ticket is persisted here.

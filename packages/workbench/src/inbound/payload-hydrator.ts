@@ -446,51 +446,9 @@ export class InboundPayloadHydrator {
     const quote = item.prefetchedQuote
     const unseenQuote = quoteAlreadyInSession || quoteRecalled(transport, quote) ? undefined : quote
 
-    const admittedQuoteBlocks: ContentBlock[] = []
-    const admittedMessageBlocks: ContentBlock[] = []
-    const seenImageKeys = new Set<string>()
-    const admitTargets = async (
-      targets: readonly ImageRefTarget[],
-      dest: ContentBlock[],
-    ): Promise<void> => {
-      const remaining =
-        MAX_BATCH_IMAGES - (admittedQuoteBlocks.length + admittedMessageBlocks.length)
-      if (remaining <= 0) return
-      const pending: ImageRefTarget[] = []
-      for (const t of targets) {
-        if (pending.length >= remaining) break
-        const k = `${t.messageId}:${t.imageKey}`
-        if (seenImageKeys.has(k)) continue
-        seenImageKeys.add(k)
-        pending.push(t)
-      }
-      if (pending.length === 0) return
-      const admitted = await item.mediaCache.admitImages(this.host.ctx, transport, pending)
-      dest.push(...admitted.blocks)
-    }
-
-    if (unseenQuote && unseenQuote.imageKeys.length > 0 && !sessionInjectedIds.has(unseenQuote.messageId)) {
-      await admitTargets(
-        unseenQuote.imageKeys.map((imageKey) => ({
-          messageId: unseenQuote.messageId,
-          imageKey,
-        })),
-        admittedQuoteBlocks,
-      )
-    }
-    if (item.extraImageTargets && item.extraImageTargets.length > 0) {
-      await admitTargets(item.extraImageTargets, admittedMessageBlocks)
-    }
-    if (item.msg.imageKeys.length > 0) {
-      await admitTargets(
-        item.msg.imageKeys.map((imageKey) => ({
-          messageId: item.msg.messageId,
-          imageKey,
-        })),
-        admittedMessageBlocks,
-      )
-    }
-
+    const { quoteImages, admittedMessageBlocks } = await this.loadBatchMedia(
+      transport, [item], sessionInjectedIds,
+    )
     const activeQuote = quoteRecalled(transport, unseenQuote) ? undefined : unseenQuote
     const rawUserText = item.decision.userText.trim()
     const rawQuoteText = activeQuote?.text?.trim() ?? ''
@@ -512,7 +470,8 @@ export class InboundPayloadHydrator {
           ? `${quotePrefix}\n\n${rawUserText}`
           : quotePrefix
     }
-    const imageBlocks = activeQuote ? [...admittedQuoteBlocks, ...admittedMessageBlocks] : admittedMessageBlocks
+    const quoteBlocks = activeQuote ? quoteImages.get(activeQuote) : undefined
+    const imageBlocks = quoteBlocks ? [...quoteBlocks, ...admittedMessageBlocks] : admittedMessageBlocks
     if (imageBlocks.length > 0 && (text === '[图片消息]' || text === '[引用补充]')) {
       text = ''
     }
@@ -556,9 +515,11 @@ export class InboundPayloadHydrator {
     transport: LarkBotTransport,
     items: readonly QueuedWorkerTurnItem[],
     sessionInjectedIds: ReadonlySet<string>,
-    batchOwnMessageIds: ReadonlySet<string>,
-    sessionRecentContextImageIds: ReadonlySet<string>,
+    sessionRecentContextImageIds?: ReadonlySet<string>,
   ) {
+    const batchOwnMessageIds = new Set<string>(
+      items.map((item) => item.msg.messageId).filter((id): id is string => Boolean(id)),
+    )
     const admittedContextBlocks: ContentBlock[] = []
     let remaining = MAX_BATCH_IMAGES
     const admittedMessageBlocks: ContentBlock[] = []
@@ -585,20 +546,7 @@ export class InboundPayloadHydrator {
       return admitted.attachedByMessageId
     }
 
-    const quoteImages = new Map<PrefetchedQuotedMessage, ContentBlock[]>()
-    for (const item of items) {
-      const quote = item.prefetchedQuote
-      if (!quote?.imageKeys.length || quoteRecalled(transport, quote)) continue
-      const { messageId } = quote
-      if (sessionInjectedIds.has(messageId) || batchOwnMessageIds.has(messageId)) continue
-      const blocks: ContentBlock[] = []
-      await collectFromCache(
-        item.mediaCache,
-        quote.imageKeys.map(imageKey => ({ messageId, imageKey })),
-        blocks,
-      )
-      if (blocks.length) quoteImages.set(quote, blocks)
-    }
+    // Admit the user's images first. Rendering still follows prompt order: context, quote, user.
     for (const item of items) {
       if (item.extraImageTargets && item.extraImageTargets.length > 0) {
         await collectFromCache(item.mediaCache, item.extraImageTargets, admittedMessageBlocks)
@@ -615,10 +563,25 @@ export class InboundPayloadHydrator {
       }
     }
 
+    const quoteImages = new Map<PrefetchedQuotedMessage, ContentBlock[]>()
+    for (const item of items) {
+      const quote = item.prefetchedQuote
+      if (!quote?.imageKeys.length || quoteRecalled(transport, quote)) continue
+      const { messageId } = quote
+      if (sessionInjectedIds.has(messageId) || batchOwnMessageIds.has(messageId)) continue
+      const blocks: ContentBlock[] = []
+      await collectFromCache(
+        item.mediaCache,
+        quote.imageKeys.map(imageKey => ({ messageId, imageKey })),
+        blocks,
+      )
+      if (blocks.length) quoteImages.set(quote, blocks)
+    }
+
     const recentContextRefs: RecentContextImageRef[] = []
     const recentContextAttachedByMessageId = new Map<string, number>()
     for (const item of items) {
-      if (!item.recentContextImages || item.recentContextImages.length === 0) continue
+      if (!sessionRecentContextImageIds || !item.recentContextImages?.length) continue
       const eligibleRefs = item.recentContextImages.filter(
         (ref) =>
           !sessionInjectedIds.has(ref.messageId) &&
@@ -669,9 +632,6 @@ export class InboundPayloadHydrator {
     const sessionInjectedIds = isNewSession
       ? new Set<string>()
       : this.collectInjectedMessageIds(sessionId, session)
-    const batchOwnMessageIds = new Set<string>(
-      items.map((item) => item.msg.messageId).filter((id): id is string => Boolean(id)),
-    )
     const earlierBatchMessageIds = new Set<string>(
       items
         .slice(0, -1)
@@ -685,7 +645,7 @@ export class InboundPayloadHydrator {
     )
 
     const media = await this.loadBatchMedia(
-      transport, items, sessionInjectedIds, batchOwnMessageIds,
+      transport, items, sessionInjectedIds,
       isNewSession ? new Set() : collectSessionRecentContextImageIds(session),
     )
 
@@ -716,9 +676,14 @@ export class InboundPayloadHydrator {
     const recalled = quoteRecalled(transport, source)
     const currentQuote = recalled ? undefined : primary.prefetchedQuote
     const primaryQuote = primaryQuoteAlreadyInSession ? undefined : currentQuote
-    const visibleQuoteImages = [...quoteImages].flatMap(([quote, blocks]) =>
-      (quote === primary.prefetchedQuote ? recalled : quoteRecalled(transport, quote)) ? [] : blocks,
-    )
+    const visibleQuoteImages: ContentBlock[] = []
+    let attachedImageCount = 0
+    for (const [quote, blocks] of quoteImages) {
+      if (recalled && quote.messageId === source?.messageId) continue
+      if (quote !== primary.prefetchedQuote && quoteRecalled(transport, quote)) continue
+      visibleQuoteImages.push(...blocks)
+      if (quote.messageId === primaryQuote?.messageId) attachedImageCount += blocks.length
+    }
     const reminders: string[] = []
     const { isFinalCollabRound, staticListenerReminders, dynamicTurnReminders } =
       collectBatchReminders(items, effectiveDecision)
@@ -817,8 +782,8 @@ export class InboundPayloadHydrator {
                 ...(primaryQuote.senderName ? { senderName: primaryQuote.senderName } : {}),
                 ...(primaryQuote.senderType ? { senderType: primaryQuote.senderType } : {}),
                 ...(primaryQuote.text ? { text: primaryQuote.text } : {}),
-                imageCount: primaryQuote.imageKeys.length,
-                attachedImageCount: quoteImages.get(primaryQuote)?.length ?? 0,
+                imageCount: new Set(primaryQuote.imageKeys).size,
+                attachedImageCount,
                 hasUnfetchedResources: primaryQuote.hasNonImageResources,
               },
             }

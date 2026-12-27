@@ -1,4 +1,4 @@
-import { pageTurn } from '../live/turn.js'
+import { isExplicitPage, pageTurn } from '../live/turn.js'
 import { directLive, routeLive } from '../live.js'
 import { prepareQuestionRetry } from '../question-admission.js'
 import { isQuestionReply } from '../ask-user-resume.js'
@@ -414,9 +414,9 @@ export class InboundTurnExecutor {
     } = options
     const requested = directLive(bot, msg, decision, this.host.store)
     const pageDelivery = recovery?.pageDelivery ??
-      (requested && requested !== 'auto' ? pageTurn(requested, decision) : undefined)
+      (isExplicitPage(requested) ? pageTurn(requested, decision) : undefined)
     return this.registry.registerActiveTurn({
-      ...(pageDelivery ? { pageDelivery, silenceForbidden: pageDelivery.mode !== 'auto' } : {}),
+      ...(pageDelivery ? { pageDelivery, silenceForbidden: isExplicitPage(pageDelivery.mode) } : {}),
       ...(recovery ? { id: recovery.pendingTurnId } : {}),
       traceId,
       botId: bot.id,
@@ -1724,6 +1724,7 @@ export class InboundTurnExecutor {
         host: this.host,
         registry: this.registry,
         delivery: this.delivery,
+        mergedInput: options.cancelHelpers.batchSize > 1 || (turn.recovery?.batchSourceMsgs?.length ?? 0) > 1,
         bot: turn.bot,
         transport: turn.transport,
         decision: snapshot.effectiveDecision,

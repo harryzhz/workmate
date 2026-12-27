@@ -1,4 +1,4 @@
-import { samePageRecipient } from '../live/turn.js'
+import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import { directLive } from '../live.js'
 import { deliverLive, LiveDeliveryError } from '../live/delivery.js'
@@ -1649,17 +1649,20 @@ export class TurnReplyDelivery {
       cardBot.replyFooterEnabled && cardBot.replyFooterModel
         ? collabMeta?.preparedModelLabel ?? await formatReplyModelLabel(this.host, decision)
         : ''
-    const item = collabMeta?.batchItems?.length === 1 ? collabMeta.batchItems[0] : undefined
+    const batch = collabMeta?.batchItems
+    const item = batch?.length === 1 ? batch[0] : undefined
     const request = directLive(bot, msg, decision, this.host.store)
     const page = item?.activeTurn.pageDelivery
-    const mixed = !item && collabMeta?.batchItems?.some(member => member.activeTurn.pageDelivery)
-    const protectedReply = !!page || !!item?.activeTurn.live || (!!request && request !== 'auto')
-    if (mixed || (page && item &&
-        !samePageRecipient(item.activeTurn, this.host.store.getBot(bot.id), msg, decision.replyMode))) {
+    const mixed = !item && batch?.some(member => isPinnedPage(member.activeTurn.pageDelivery))
+    const textOnly = batch?.some(member => member.activeTurn.pageDelivery?.mode === 'batch-text')
+    const protectedReply = textOnly || !!page || !!item?.activeTurn.live || isExplicitPage(request)
+    const recipient = item ?? (textOnly ? batch?.find(member => member.msg === msg) : undefined)
+    if (mixed || ((page || textOnly) && (!recipient ||
+        !samePageRecipient(recipient.activeTurn, this.host.store.getBot(bot.id), msg, decision.replyMode)))) {
       throw new LiveDeliveryError('交互页原受众已变化，停止投递', true)
     }
     const labels = { bot: cardBot, topicTitle, modelLabel }
-    const sendPage = item && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
+    const sendPage = item && !textOnly && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
     const footer = protectedReply ? pageFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
     const transmission = sendPage ? await deliverLive({
       service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,

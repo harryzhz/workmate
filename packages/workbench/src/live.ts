@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, liveRequest } from '@workmate/live'
+import { isExplicitPage } from './live/turn.js'
 import { LIVE_DESIGN } from './live/design.js'
 import { currentLiveBot, liveEnabled, type LiveOrigin, type LiveStore } from './live/policy.js'
 import type { AgentDecision } from './session-coordinator.js'
@@ -18,7 +19,7 @@ export function directLive(bot: LarkBotConfig, msg: InboundLarkMessage, decision
 export function routeLive(bot: LarkBotConfig, msg: InboundLarkMessage, decision: AgentDecision,
   router: EffectiveRouterConfig, store?: LiveStore, restored?: import('./live/turn.js').PageTurn) {
   const mode = restored?.mode ?? directLive(bot, msg, decision, store)
-  if (!mode || mode === 'auto') return { decision, router }
+  if (!isExplicitPage(mode)) return { decision, router }
   return {
     decision: { ...decision, steerMode: undefined, allowSilentEmptyReply: false,
       sendIntermediateMessages: false },

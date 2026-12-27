@@ -38,6 +38,8 @@ export interface TurnExecutionHooksInput {
   readonly sessionId: string
   readonly session?: Session
   readonly batchItems: readonly QueuedWorkerTurnItem[]
+  /** True when a merged prompt is replayed or the batch shrank during media preparation. */
+  readonly mergedInput?: boolean
   readonly latestItem: QueuedWorkerTurnItem
   readonly executingTurnCtx: ExecutingTurnContext
   readonly cancelSignal: AbortSignal
@@ -121,8 +123,19 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
   return {
     signal: host.shutdownSignal,
     onLive: (proposal) => {
-      if (batchItems.length !== 1 || isSuppressed() || host.isDisposed()) return
+      if (host.isDisposed() || isBatchCancelled()) return
       const turn = latestItem.activeTurn
+      if (batchItems.length > 1 || input.mergedInput || turn.pageDelivery?.mode === 'batch-text') {
+        // Any member can survive a recall. Preserve the restriction on every pending row,
+        // without replacing an existing single-recipient binding or retaining executable code.
+        for (const { activeTurn } of batchItems) {
+          if (activeTurn.pageDelivery) continue
+          activeTurn.pageDelivery = pageTurn('batch-text', decision)
+          registry.persistActiveTurn(activeTurn)
+        }
+        return
+      }
+      if (isSilenced()) return
       turn.live = proposal
       if (!turn.pageDelivery && latestItem.msg.senderType === 'user' && !latestItem.msg.localBusSynthetic &&
           ['mention', 'p2p', 'active-thread'].includes(decision.trigger)) {

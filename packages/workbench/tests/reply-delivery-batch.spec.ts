@@ -13,9 +13,9 @@ import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
 import { FeishuAskUserService } from '../src/ask-user-service.js'
 import { createTurnExecutionHooks } from '../src/inbound/turn-execution-hooks.js'
-import { assembleBatchExecutionEnvelope } from '../src/inbound/turn-execution-envelope.js'
+import { assembleBatchExecutionEnvelope, buildEffectiveBatchDecision } from '../src/inbound/turn-execution-envelope.js'
 import { LarkBridgeStore } from '../src/store.js'
-import { createRecoveredReplyTargets, deliverRecoveredCompletedTurn } from '../src/inbound/recovery-live-reattach.js'
+import { createRecoveredReplyTargets, deliverRecoveredCompletedTurn, runLiveTurnReattach } from '../src/inbound/recovery-live-reattach.js'
 import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
@@ -257,11 +257,11 @@ const pageConclusion = pageMessage(2, [
   'function view(s){return <button id="go" onClick={()=>s.n++}>点我</button>}', '```',
 ].join('\n'))
 
-function pageSession(tail?: SessionEvent, end = 'completed') {
+function pageSession(tail?: SessionEvent, end = 'completed', answer = pageConclusion) {
   const listeners = new Set<(s: Session, event: SessionEvent) => void>()
   const events = [
     { type: 'turn/start', seq: 1, data: { turn: 1 } },
-    pageConclusion, ...(tail ? [tail] : []),
+    answer, ...(tail ? [tail] : []),
     { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: end } } },
   ] as SessionEvent[]
   const session = { id: 'sess_1', snapshotEvents: () => events } as unknown as Session
@@ -278,7 +278,88 @@ function pageSession(tail?: SessionEvent, end = 'completed') {
   return { ctx, agent, listeners }
 }
 
-describe.each(['submit', 'reattach', 'recover'])('automatic page reply via %s', path => {
+const replyPaths = ['submit', 'reattach', 'recover'] as const
+
+function automaticReply(useCard: boolean, questions: string[]) {
+  const bot = makeBot({
+    experimental: { live: true }, dshSessionLinkInCard: true, useInteractiveCard: useCard,
+    replyFooterEnabled: true, replyFooterSignature: true, signature: '合成署名', receivedReactionEmoji: 'NONE',
+  })
+  const h = createHarness({ bot })
+  const acquired = makeAcquired()
+  const batchItems = questions.map((text, index) => {
+    const item = h.makeItem({ messageId: `question-${index}` })
+    const routeKey = 'app:room:topic'
+    Object.assign(item.msg, { text, botId: bot.id, larkAppId: bot.larkAppId, rootId: 'root', threadId: 'omt_demo' })
+    Object.assign(item.decision, { userText: text, promptText: text, routeKey, useCard })
+    Object.assign(item.activeTurn, { sessionId: acquired.sessionId, routeKey })
+    return item
+  })
+  const latestItem = batchItems.at(-1)!
+  const effectiveDecision = buildEffectiveBatchDecision(batchItems, latestItem)
+  const batch = { bot, latestItem, batchItems, effectiveDecision }
+  const url = vi.spyOn(h.host, 'sessionWebUrl')
+  const send = vi.mocked(h.transport.sendReply)
+  send.mockResolvedValue({ messageId: 'delivered', rootId: 'root', threadId: 'omt_demo',
+    chatId: latestItem.msg.chatId, larkAppId: bot.larkAppId })
+  const prepare = vi.fn(async () => undefined)
+  Object.assign(h.host, { liveAnswers: { prepare, hasRecalled: () => false } })
+  return { ...h, ...batch, acquired, url, send, prepare }
+}
+
+async function collectAutomaticReply(
+  h: ReturnType<typeof automaticReply>,
+  path: 'submit' | 'reattach',
+  { agent, ctx, listeners }: ReturnType<typeof pageSession>,
+) {
+  const { bot, latestItem, batchItems, effectiveDecision, transport } = h
+  const { sessionId } = h.acquired
+  const hooks = createTurnExecutionHooks({
+    ...h, sessionId, decision: effectiveDecision,
+    executingTurnCtx: assembleBatchExecutionEnvelope(h).executingTurnCtx,
+    cancelSignal: latestItem.cancelController.signal, isSilenced: () => false,
+    isBatchCancelled: () => false, onRoutePromoted: () => {},
+  })
+  const content = await h.hydrator.buildBatchPrompt(bot, transport, batchItems, effectiveDecision, false, undefined, sessionId)
+  const prompt = JSON.stringify(content)
+  expect(prompt).toContain('workmate-live-jsx')
+  for (const item of batchItems) expect(prompt).toContain(item.decision.userText)
+  const replyText = path === 'submit'
+    ? await runTurnAndCollectReply(ctx, agent, content, hooks)
+    : (await reattachTurnAndCollectReply(ctx, agent, { ...hooks, targetTurn: 1 })).replyText
+  expect(listeners.size).toBe(0)
+  return replyText
+}
+
+async function deliverAutomaticReply(
+  h: ReturnType<typeof automaticReply>,
+  path: typeof replyPaths[number],
+  runtime: ReturnType<typeof pageSession>,
+  beforeSettle?: () => void,
+) {
+  const { acquired, bot, latestItem, batchItems, effectiveDecision, transport } = h
+  const { sessionId } = acquired
+  if (path === 'recover') {
+    const result = await inspectPersistedTurnCompletion(runtime.ctx, sessionId, latestItem.msg.messageId,
+      { targetTurn: 1, includeIntermediate: false })
+    if (result.state !== 'completed') throw Error('expected completed turn')
+    const turns = batchItems.map(item => {
+      h.registry.persistActiveTurn(item.activeTurn)
+      return vi.mocked(h.host.store.upsertPendingTurn).mock.calls.at(-1)![0]
+    })
+    await deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+      bot, transport, groupConfig: undefined, ...result, turn: turns.at(-1)!, peerTurns: turns.slice(0, -1),
+    })
+    return
+  }
+  const replyText = await collectAutomaticReply(h, path, runtime)
+  beforeSettle?.()
+  await h.delivery.settleBatchReply({
+    bot, batchItems, effectiveDecision, transport, groupConfig: undefined, acquired, replyText, startedMs: Date.now(),
+  })
+}
+
+describe.each(replyPaths)('automatic page reply via %s', path => {
   it.each([
     { name: 'no trailer', tail: undefined },
     { name: 'blank', tail: pageMessage(3, '  ') },
@@ -288,46 +369,9 @@ describe.each(['submit', 'reattach', 'recover'])('automatic page reply via %s', 
   ])('preserves the access policy of the delivered text after $name', async ({ name, tail }) => {
     const ordinary = name === 'new ordinary answer'
     const useCard = name !== 'interrupted'
-    const bot = makeBot({ experimental: { live: true }, dshSessionLinkInCard: true,
-      useInteractiveCard: useCard, receivedReactionEmoji: 'NONE' })
-    const h = createHarness({ bot })
-    const item = h.makeItem()
-    const acquired = makeAcquired()
-    Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
-    Object.assign(item.decision, { useCard })
-    item.activeTurn.sessionId = acquired.sessionId
-    const { agent, ctx, listeners } = pageSession(tail)
-    const url = vi.spyOn(h.host, 'sessionWebUrl')
-    const send = vi.mocked(h.transport.sendReply)
-    send.mockResolvedValue({ messageId: 'delivered', rootId: item.msg.messageId, threadId: 'omt_demo',
-      chatId: item.msg.chatId, larkAppId: bot.larkAppId })
-    const prepare = vi.fn(async () => undefined)
-    Object.assign(h.host, { liveAnswers: { prepare, hasRecalled: () => false } })
-    if (path === 'recover') {
-      const result = await inspectPersistedTurnCompletion(ctx, acquired.sessionId, item.msg.messageId,
-        { targetTurn: 1, includeIntermediate: false })
-      if (result.state !== 'completed') throw Error('expected completed turn')
-      h.registry.persistActiveTurn(item.activeTurn)
-      const turn = vi.mocked(h.host.store.upsertPendingTurn).mock.calls.at(-1)![0]
-      await deliverRecoveredCompletedTurn(h.host, h.hydrator, {
-        bot, transport: h.transport, groupConfig: undefined, ...result, turn,
-      })
-    } else {
-      const batch = { bot, latestItem: item, batchItems: [item], effectiveDecision: item.decision }
-      const hooks = createTurnExecutionHooks({
-        ...h, ...batch, sessionId: acquired.sessionId, decision: item.decision,
-        executingTurnCtx: assembleBatchExecutionEnvelope(batch).executingTurnCtx,
-        cancelSignal: item.cancelController.signal, isSilenced: () => false,
-        isBatchCancelled: () => false, onRoutePromoted: () => {},
-      })
-      const replyText = path === 'submit'
-        ? await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '估算' }], hooks)
-        : (await reattachTurnAndCollectReply(ctx, agent, { ...hooks, targetTurn: 1 })).replyText
-      expect(listeners.size).toBe(0)
-      await h.delivery.settleBatchReply({
-        ...batch, transport: h.transport, groupConfig: undefined, acquired, replyText, startedMs: Date.now(),
-      })
-    }
+    const h = automaticReply(useCard, ['估算'])
+    const { prepare, send, url } = h
+    await deliverAutomaticReply(h, path, pageSession(tail))
     expect(prepare).toHaveBeenCalledTimes(!tail && path !== 'recover' ? 1 : 0)
     expect(send).toHaveBeenCalledOnce()
     expect(url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
@@ -336,6 +380,125 @@ describe.each(['submit', 'reattach', 'recover'])('automatic page reply via %s', 
     expect(sent.includes('接管会话')).toBe(ordinary)
     expect(sent).not.toMatch(/workmate-live-jsx|function view|打开交互页/)
   })
+})
+
+function mergedQuestions(useCard: boolean) {
+  return automaticReply(useCard, ['估算变化趋势', '再比较两个方案'])
+}
+
+function expectProtectedBatch(h: ReturnType<typeof mergedQuestions>, useCard: boolean, target = h.latestItem) {
+  expect(h.prepare).not.toHaveBeenCalled()
+  expect(h.url).not.toHaveBeenCalled()
+  expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/接管会话|sessions\/|ticket=|workmate-live-jsx|function view|打开交互页/)
+  const payload = h.send.mock.calls.at(-1)![0]
+  expect(payload).toMatchObject({ chatId: target.msg.chatId, replyToMessageId: target.msg.messageId,
+    replyMode: target.decision.replyMode })
+  const body = JSON.stringify(useCard ? payload.card : payload.post)
+  expect(body).toContain('公开结论')
+  expect(body).toContain('合成署名')
+  return body
+}
+
+describe.each(replyPaths)('merged natural questions via %s', path => {
+  it.each([true, false])('delivers only the public page answer to the original audience (card %s)', async useCard => {
+    const h = mergedQuestions(useCard)
+    await deliverAutomaticReply(h, path, pageSession())
+    expect(h.send).toHaveBeenCalledOnce()
+    expectProtectedBatch(h, useCard)
+  })
+
+  it.each([true, false])('keeps the configured session link on an ordinary answer (card %s)', async useCard => {
+    const h = mergedQuestions(useCard)
+    await deliverAutomaticReply(h, path, pageSession(undefined, 'completed', pageMessage(2, '普通结论')))
+    expect(h.send).toHaveBeenCalledOnce()
+    expect(h.prepare).not.toHaveBeenCalled()
+    expect(h.url).toHaveBeenCalledExactlyOnceWith(h.acquired.sessionId)
+    const sent = JSON.stringify(h.send.mock.calls)
+    expect(sent).toContain('普通结论')
+    expect(sent).toContain('接管会话')
+  })
+})
+
+async function persistedMergedPage(h: ReturnType<typeof mergedQuestions>) {
+  await collectAutomaticReply(h, 'submit', pageSession())
+  const saved = new Map(vi.mocked(h.host.store.upsertPendingTurn).mock.calls.map(([turn]) => [turn.id, turn]))
+  const turns = h.batchItems.map(item => saved.get(item.activeTurn.id)!)
+  expect(JSON.stringify(turns)).not.toMatch(/workmate-live-jsx|function view/)
+  return turns
+}
+
+it.each(['complete', 'interrupted'] as const)(
+  'recovers the public merged reply from saved turns alone after %s persistence', async state => {
+    const h = mergedQuestions(true)
+    const turns = await persistedMergedPage(h)
+    const lead = turns.at(-1)!
+    // A restart between the two writes can leave the original inbound envelope on the final row.
+    const turn = state === 'interrupted' ? { ...lead, inboundMsg: h.latestItem.msg } : lead
+    await deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+      bot: h.bot, transport: h.transport, groupConfig: undefined, turn, peerTurns: turns.slice(0, -1),
+      replyText: '公开结论 https://example.org/sessions/private-link', silencedByTool: false,
+    })
+    expect(h.send).toHaveBeenCalledOnce()
+    const body = expectProtectedBatch(h, true)
+    expect(body).not.toContain('private-link')
+  })
+
+it('keeps the combined input text-only when only one record remains by submission', async () => {
+  const h = { ...automaticReply(true, ['估算变化趋势，再比较两个方案']), mergedInput: true }
+  await deliverAutomaticReply(h, 'submit', pageSession())
+  expect(h.send).toHaveBeenCalledOnce()
+  expectProtectedBatch(h, true)
+})
+
+it.each([0, 1])('keeps a merged reply text-only when just member %i reattaches and emits a program', async index => {
+  const h = mergedQuestions(false)
+  const lead = (await persistedMergedPage(h))[index]!
+  const { agent, ctx, listeners } = pageSession()
+  Object.assign(h.host.ctx, ctx)
+  Object.assign(h.host.sessions, {
+    markTurnRegistered: vi.fn(), markTurnFinished: vi.fn(), acquireTurnSlot: async () => vi.fn(),
+  })
+  await runLiveTurnReattach({ ...h, onReattachNotFoundReplay: () => false }, {
+    bot: h.bot, transport: h.transport, liveAgent: agent, sessionId: h.acquired.sessionId,
+    lead, members: [lead], decision: h.effectiveDecision, groupConfig: undefined,
+    skipFirstIntermediates: 0, nowMs: Date.now(),
+  })
+  expect(listeners.size).toBe(0)
+  expect(h.send).toHaveBeenCalledOnce()
+  expectProtectedBatch(h, false, h.batchItems[index]!)
+})
+
+describe.each(['submit', 'reattach'] as const)('merged page delivery via %s', path => {
+  it.each(['question', 'fallback', 'recall-first', 'recall-last', 'recall-all', 'mixed', 'app-changed'] as const)(
+    'keeps the original access boundary after %s', async mode => {
+      const h = mergedQuestions(true)
+      const first = h.batchItems[0]!
+      if (mode === 'mixed') {
+        first.activeTurn.pageDelivery = { mode: 'explicit', agentPreset: 'standard' }
+      }
+      if (mode === 'question') Object.assign(h.host, {
+        pendingQuestionForTurn: () => ({ executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE }),
+      })
+      if (mode === 'fallback') h.send.mockImplementationOnce(async options => {
+        options.onAttemptState?.('rejected')
+        throw CARD_REJECTED()
+      })
+      await deliverAutomaticReply(h, path, pageSession(), () => {
+        if (mode === 'app-changed') h.setBot({ ...h.bot, larkAppId: 'another-app' })
+        if (mode === 'recall-first' || mode === 'recall-all') first.activeTurn.cancelledByRecall = true
+        if (mode === 'recall-last' || mode === 'recall-all') h.latestItem.activeTurn.cancelledByRecall = true
+      })
+      if (mode === 'mixed' || mode === 'recall-all' || mode === 'app-changed') {
+        expect(h.send).not.toHaveBeenCalled()
+        expect(h.prepare).not.toHaveBeenCalled()
+        expect(h.url).not.toHaveBeenCalled()
+        return
+      }
+      expect(h.send).toHaveBeenCalledTimes(mode === 'fallback' ? 2 : 1)
+      if (mode === 'fallback') expect(h.send.mock.calls[0]![0].card).toBeDefined()
+      const body = expectProtectedBatch(h, mode !== 'fallback', mode === 'recall-last' ? first : h.latestItem)
+      if (mode === 'question') expect(body.split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+    })
 })
 
 it.each([0, 1])('protects a recovered page only while its intermediate reply is still owed (sent %i)', async count => {
