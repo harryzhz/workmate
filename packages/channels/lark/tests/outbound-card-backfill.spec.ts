@@ -420,6 +420,95 @@ describe('Feishu history and PATCH receipts', () => {
     expect((await transport.listMessages({ chatId: 'oc_team' }))[0]?.text).toBe('')
   })
 
+  it('removes fragmented page sources at card extraction and on reads from an older cache', async () => {
+    const elements = ['公开结论', '```workmate-pa', 'ge', '<div>privateSource</div>']
+      .map(content => ({ tag: 'markdown', content }))
+    expect(extractInteractiveCardMarkdown(JSON.stringify({ body: { elements } }))).toBe('公开结论')
+    const entry = item('old-page')
+    const { store, transport } = fixture([entry])
+    vi.spyOn(store, 'getMany').mockReturnValue(new Map([['old-page', '公开结论\n```workmate-page\n<script>privateSource()']]))
+    expect((await transport.getMessageDetail('old-page'))?.text).toBe('公开结论')
+    expect((await transport.listMessages({ chatId: entry.chat_id }))[0]?.text).toBe('公开结论')
+  })
+
+  it.each(['`', '~'])('keeps every %s fragment until a private fence can be recognized', marker => {
+    const elements = ['公开结论', marker, marker, marker + 'workmate-page', 'privateSource', marker.repeat(3)]
+      .map(content => ({ tag: 'markdown', content }))
+    const note = { tag: 'note', elements: elements.slice(1, 4) }
+    for (const parts of [elements, [elements[0], note, ...elements.slice(4)]]) {
+      expect(extractInteractiveCardMarkdown(JSON.stringify({ body: { elements: parts } }))).toBe('公开结论')
+    }
+  })
+
+  it.each([
+    ['```workmate-pa', 'ge'],
+    ['`', '`workmate-page'],
+    ['~', '~workmate-live-jsx'],
+    ['`', 'workmate-history'],
+    ['`', '`workmate-l', 'ive'],
+  ])('cleans old card fragments on detail, quote and list reads %#', async (...head) => {
+    const entry = item('old-joined')
+    const { store, transport } = fixture([entry])
+    const text = ['公开结论', ...head, '<div>privateSource</div>'].join('\n\n')
+    store.record({ messageId: entry.message_id, chatId: entry.chat_id, text, updatedAtMs: 1 })
+    expect((await transport.getMessageDetail(entry.message_id))?.text).toBe('公开结论')
+    expect((await transport.getMessageDetail(entry.message_id, { forQuote: true }))?.text).toBe('公开结论')
+    expect((await transport.listMessages({ chatId: entry.chat_id }))[0]?.text).toBe('公开结论')
+    store.recall(entry.message_id, 'other-bot', entry.chat_id)
+    expect(await transport.getMessageDetail(entry.message_id)).toBeUndefined()
+  })
+
+  it('keeps ordinary examples, note spacing and public duplicate suppression', async () => {
+    const examples = ['公开结论', '```ts\nconst value = 1\n```', '`', '`公开引用', '    ```workmate-page\n    代码示例\n    ```']
+    const elements = [examples[0], ...examples].map(content => ({ tag: 'markdown', content }))
+    const note = { tag: 'note', elements: ['第一段', '第二段'].map(content => ({ tag: 'plain_text', content })) }
+    const expected = [...examples, '第一段 第二段'].join('\n\n')
+    expect(extractInteractiveCardMarkdown(JSON.stringify({ elements: [...elements, note] }))).toBe(expected)
+    const entry = item('example')
+    const { store, transport } = fixture([entry])
+    store.record({ messageId: entry.message_id, chatId: entry.chat_id, text: expected, updatedAtMs: 1 })
+    expect((await transport.getMessageDetail(entry.message_id))?.text).toBe(expected)
+  })
+
+  it.each([
+    ['`', '`', '`workmate-page'], ['``', '`', 'workmate-page'], ['`', '`workmate-pa', 'ge'],
+  ])('keeps the public suffix after a split marker in a cached card %#', async (...head) => {
+    const entry = item('public-suffix')
+    const { store, transport } = fixture([entry])
+    const text = ['结论', ...head, 'privateSource', '```', '补充'].join('\n\n')
+    store.record({ messageId: entry.message_id, chatId: entry.chat_id, text, updatedAtMs: 1 })
+    expect((await transport.getMessageDetail(entry.message_id))?.text).toBe('结论\n\n补充')
+  })
+
+  it('does not promote initial indented examples or a lone backtick ahead of other prose', async () => {
+    const example = '    ```workmate-page\n    合法示例\n    ```'
+    const outer = '````md\n```workmate-page\n合法示例\n```\n````'
+    const entry = item('public-example')
+    const { store, transport } = fixture([entry])
+    for (const text of [example, outer]) {
+      const cached = extractInteractiveCardMarkdown(JSON.stringify(card(text)))
+      expect(cached).toBe(text)
+      store.record({ messageId: entry.message_id, chatId: entry.chat_id, text: cached, updatedAtMs: 1 })
+      expect((await transport.getMessageDetail(entry.message_id))?.text).toBe(text)
+    }
+    const text = ['公开结论', '`', 'w', '普通文本', '```workmate-page', 'privateSource'].join('\n\n')
+    store.record({ messageId: entry.message_id, chatId: entry.chat_id, text, updatedAtMs: 1 })
+    const detail = await transport.getMessageDetail(entry.message_id)
+    expect(detail?.text).toContain('普通文本')
+    expect(detail?.text).not.toContain('privateSource')
+  })
+
+  it('projects cached and native fields as a single message before storing new cards', () => {
+    const extract = (...blocks: string[]) => extractInteractiveCardMarkdown(JSON.stringify({
+      body: { elements: blocks.map(content => ({ tag: 'markdown', content })) },
+    }))
+    for (const boundary of ['\n\n', '\r\n\r\n']) {
+      const split = ['```workmate-pa', 'ge'].join(boundary)
+      expect(extract('公开结论', split, 'privateSource', '```')).toBe('公开结论')
+      expect(extract('````markdown', '示例' + boundary + '```workmate-page\n可见代码\n```', '````')).toContain('可见代码')
+    }
+  })
+
   it('keeps public links but strips page, follow and session grants from post history, raw replies, cache and logs', async () => {
     const page = 'https://example.org/workmate-live#grantMarker~followMarker'
     const viewer = 'https://example.org/api/workmate/open?session=grantMarker&ticket=grantMarker'

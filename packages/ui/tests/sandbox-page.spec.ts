@@ -1,0 +1,244 @@
+import { createWindow } from '@mixmark-io/domino'
+import { act, createElement } from 'react'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { LiveResponse } from '@workmate/live'
+import { frameDocument } from '../src/live/frame-document.js'
+import { Program } from '../src/live/Program.js'
+import { Sidebar } from '../src/live/Sidebar.js'
+
+vi.mock('../src/live/frame-document.js', async importOriginal => {
+  const lib = await importOriginal<typeof import('../src/live/frame-document.js')>()
+  return { ...lib, frameDocument: vi.fn(lib.frameDocument) }
+})
+
+const build = vi.mocked(frameDocument)
+const page = (expires = Date.now() + 60_000): LiveResponse => ({
+  page: { format: 'html-sandbox-v1', html: '<button>合成样板</button>', expires },
+})
+
+let dispose: (() => void) | undefined
+afterEach(async () => {
+  if (dispose) await act(dispose)
+  dispose = undefined
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  build.mockClear()
+})
+
+async function mount(options: { sidebar?: boolean; initial?: LiveResponse } = {}) {
+  vi.useFakeTimers()
+  const win = createWindow('<html><body><main></main></body></html>')
+  vi.stubGlobal('window', win)
+  vi.stubGlobal('document', win.document)
+  vi.stubGlobal('navigator', { userAgent: 'test', onLine: true })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  Object.defineProperty(win, 'innerHeight', { value: 800 })
+  const dark = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }
+  const motion = { ...dark }
+  Object.defineProperty(win, 'matchMedia', { value: (query: string) => query.includes('dark') ? dark : motion })
+  let changed!: () => void
+  const disconnect = vi.fn()
+  vi.stubGlobal('MutationObserver', class {
+    constructor(callback: () => void) { changed = callback }
+    observe() {}
+    disconnect = disconnect
+  })
+  const tokens = new Map([['--dsw-alias-label-primary', 'CanvasText'], ['--dsw-alias-accent-primary', 'Highlight']])
+  vi.spyOn(win, 'getComputedStyle').mockReturnValue({
+    getPropertyValue: (key: string) => tokens.get(key) ?? '',
+  } as CSSStyleDeclaration)
+  const create = document.createElement.bind(document)
+  vi.spyOn(document, 'createElement').mockImplementation((name: string) => {
+    const el = create(name)
+    Object.defineProperty(el, 'getBoundingClientRect', { value: () => ({ top: 10, bottom: 420 }) })
+    if (name === 'iframe') Object.defineProperty(el, 'contentWindow', { value: { postMessage: vi.fn() } })
+    return el
+  })
+  const request = vi.fn(async (body: object, _signal: AbortSignal): Promise<LiveResponse> =>
+    'op' in body && body.op === 'read' ? options.initial ?? page() : { expires: Date.now() + 60_000 })
+  if (options.sidebar) vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const { id, ...body } = JSON.parse(String(init.body))
+    expect(id).toBe('single')
+    return Response.json(await request(body, init.signal!))
+  })
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.querySelector('main')!)
+  dispose = () => root.unmount()
+  await act(async () => root.render(options.sidebar
+    ? createElement(Sidebar, { id: 'single' }) : createElement(Program, { request })))
+  const frame = () => document.querySelector('iframe')!
+  const nonce = () => build.mock.calls.at(-1)![1]
+  const send = (data: object, source = frame().contentWindow, origin = 'null') => {
+    const event = Object.assign(new win.Event('message'), { source, data: { nonce: nonce(), ...data }, origin })
+    win.dispatchEvent(event)
+  }
+  const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const signal = (name: string) => act(async () => { win.dispatchEvent(new win.Event(name)) })
+  const click = (label: string) => act(async () => {
+    const node = Array.from(document.querySelectorAll('button')).find(el => el.textContent === label)
+    node!.click()
+  })
+  return { request, frame, nonce, send, click, changed: () => changed(), tokens, dark, motion, tick, signal, disconnect }
+}
+
+it.each([true, false])('posts only local theme changes and remounts privately on reset (sidebar=%s)', async sidebar => {
+  const { frame, send, nonce, click, changed, tokens, dark, motion, request } = await mount({ sidebar })
+  const first = frame()
+  const original = first.getAttribute('srcdoc')
+  const key = nonce()
+  expect(first.getAttribute('sandbox')).toBe('allow-scripts')
+  expect(first.getAttribute('referrerpolicy')).toBe('no-referrer')
+  expect(first.title).toBe('WorkMate 交互页')
+  expect(original).toContain('合成样板')
+  expect(build.mock.calls[0]![2]).toMatchObject({ colorScheme: 'light', accent: 'Highlight' })
+  expect(first.hasAttribute('inert')).toBe(true)
+  send({ type: 'ready', nonce: 'untrusted' })
+  expect(first.hasAttribute('inert')).toBe(true)
+  send({ type: 'ready' })
+  expect(first.hasAttribute('inert')).toBe(false)
+  dark.matches = motion.matches = true
+  tokens.set('--dsw-alias-accent-primary', 'LinkText')
+  changed()
+  expect(first.contentWindow!.postMessage).toHaveBeenCalledWith({
+    type: 'theme', nonce: key, theme: expect.objectContaining({
+      accent: 'LinkText', colorScheme: 'dark', reducedMotion: true,
+    }),
+  }, '*')
+  expect(frame()).toBe(first)
+  expect(first.getAttribute('srcdoc')).toBe(original)
+  await click('•••')
+  if (!sidebar) {
+    await click('导出当前结果')
+    expect(document.body.textContent).toContain('系统截图')
+  }
+  await click('重置页面')
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(frame()).not.toBe(first)
+  expect(nonce()).not.toBe(key)
+  expect(build.mock.calls[1]![2].colorScheme).toBe('dark')
+  expect(request.mock.calls.map(([body]) => body)).toEqual([{ op: 'read' }])
+})
+
+it('ignores forged peers and malformed sizes, clamps the height and discards the previous generation', async () => {
+  const { frame, send, click, nonce } = await mount()
+  const before = frame()
+  const key = nonce()
+  send({ type: 'resize', height: 365.1 })
+  expect(before.style.height).toBe('366px')
+  send({ type: 'resize', height: 660 }, {} as Window)
+  send({ type: 'resize', height: 660 }, before.contentWindow, 'https://example.org')
+  send({ type: 'resize', height: 660, nonce: 'wrong' })
+  send({ type: 'other', height: 660 })
+  for (const height of [0, -10, NaN, Infinity, '900']) send({ type: 'resize', height })
+  expect(before.style.height).toBe('366px')
+  send({ type: 'resize', height: 5 })
+  expect(before.style.height).toBe('180px')
+  send({ type: 'resize', height: 100000 })
+  expect(before.style.height).toBe('2400px')
+  await click('•••')
+  await click('重置页面')
+  send({ type: 'resize', height: 490 }, before.contentWindow)
+  send({ type: 'resize', height: 490, nonce: key })
+  expect(frame().style.height).not.toBe('490px')
+})
+
+it.each(['startup', 'running'])('breaks the watchdog on %s timeout and reloads without an action request', async mode => {
+  const { send, frame, tick, click, request } = await mount()
+  const first = frame()
+  if (mode === 'running') send({ type: 'ready' })
+  await tick(1000)
+  if (mode === 'running') expect(first.contentWindow!.postMessage).toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'ping' }), '*')
+  send({ type: 'pong', nonce: 'incorrect' })
+  send({ type: 'pong' }, {} as Window)
+  await tick(2000)
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(document.body.textContent).toContain('交互脚本响应超时')
+  await click('重新加载')
+  expect(frame()).toBeTruthy()
+  expect(frame()).not.toBe(first)
+  expect(request).toHaveBeenCalledTimes(1)
+})
+
+it.each(['denied', 'expired', 'offline', 'disconnected', 'invalid'])('clears the frame immediately when %s', async reason => {
+  const { frame, request, signal, disconnect } = await mount()
+  const first = frame()
+  if (reason === 'offline') await signal('offline')
+  else {
+    if (reason === 'disconnected') request.mockRejectedValueOnce(Error('offline'))
+    else if (reason === 'expired') request.mockResolvedValueOnce({ expires: Date.now() - 1 })
+    else request.mockResolvedValueOnce(reason === 'invalid' ? {} : { unavailable: true })
+    await signal('focus')
+  }
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(document.querySelectorAll('.wm-page-tools')).toHaveLength(0)
+  expect(disconnect).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('checks without reloading, enforces shortened expiry and ignores a late grant', async () => {
+  const { frame, send, request, tick, signal } = await mount({ sidebar: true })
+  const first = frame()
+  send({ type: 'ready' })
+  await tick(2000)
+  send({ type: 'pong' })
+  request.mockResolvedValueOnce({ expires: Date.now() + 2500 })
+  await tick(2000)
+  expect(frame()).toBe(first)
+  expect(request.mock.calls.map(([body]) => body)).toEqual([{ op: 'read' }, { op: 'check' }])
+  const late = Promise.withResolvers<LiveResponse>()
+  request.mockReturnValueOnce(late.promise)
+  await signal('focus')
+  await tick(500)
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(request.mock.calls.at(-1)![1].aborted).toBe(true)
+  await act(async () => late.resolve(page()))
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('times out a stalled focus check, even if the server ignores cancellation', async () => {
+  const { frame, request, send, tick, signal } = await mount()
+  const first = frame()
+  send({ type: 'ready' })
+  const late = Promise.withResolvers<LiveResponse>()
+  request.mockReturnValueOnce(late.promise)
+  await signal('focus')
+  for (let n = 0; n < 4; ++n) {
+    send({ type: 'pong' })
+    await tick(2000)
+  }
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(request.mock.calls.at(-1)![1].aborted).toBe(true)
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  await act(async () => late.resolve({ expires: Date.now() + 60_000 }))
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('distinguishes returning to the menu from returning to the tab', async () => {
+  const { frame, request, tick, signal } = await mount()
+  Object.defineProperty(document, 'hasFocus', { value: () => true })
+  Object.defineProperty(document, 'activeElement', { value: frame() })
+  await signal('pointerdown')
+  await signal('focus')
+  expect(request).toHaveBeenCalledTimes(1)
+  await tick(1)
+  await signal('focus')
+  expect(request.mock.calls.map(([body]) => body)).toEqual([{ op: 'read' }, { op: 'check' }])
+})
+
+it.each([
+  { page: { format: 'future', html: '<p>拒绝</p>', expires: Date.now() + 60_000 } },
+  { ...page(), snapshot: { tree: '拒绝', summary: '' } },
+  page(1),
+  { snapshot: { tree: '拒绝', summary: '' } },
+])('never executes unrecognized, mixed or expired responses %#', async initial => {
+  const { frame } = await mount({ initial: initial as LiveResponse })
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(document.body.textContent).not.toContain('拒绝')
+  expect(build).not.toHaveBeenCalled()
+})

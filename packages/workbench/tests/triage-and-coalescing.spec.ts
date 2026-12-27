@@ -370,8 +370,8 @@ function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkM
 
 describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () => {
   it.each([false, true])('delivers an admitted page before quick-reply triage (card=%s)', async useCard => {
-    const answer = ['试试旋转。', '```workmate-live-jsx',
-      'function view(s){s.n??=0;return <section><p>角度 {s.n}</p><button id="go" onClick={()=>s.n+=90}>旋转</button></section>}',
+    const answer = ['试试旋转。', '```workmate-page',
+      '<button>旋转</button><script>let n = 0; document.querySelector("button").addEventListener("click", e => { n += 90; e.target.textContent = n })</script>',
       '```'].join('\n')
     const h = createHarness({
       triageStream: () => makeToolCallStream({ action: 'quick_reply', reason: '快回', reply_text: '普通内容' }),
@@ -402,7 +402,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
         const payload = JSON.stringify(useCard ? reply.card : reply.post)
         expect(payload).toContain('打开交互页')
         expect(payload).toContain('试试旋转。')
-        expect(payload).not.toMatch(/function view|workmate\/open|ticket=/)
+        expect(payload).not.toMatch(/<script>|workmate-page|workmate\/open|ticket=/)
       }
       await send({ ...thread, messageId: 'live-empty', text: '/page' })
       expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('想用交互页探索什么？请在 /page 后写下问题。')
@@ -434,9 +434,13 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     }
   })
 
-  it('keeps a rejected automatic page on the text path without granting session access', async () => {
+  it.each([
+    'workmate-live-jsx v=2\nprivate-source',
+    'workmate-live-jsx\nfunction view(){return <button>private-source</button>}\n```',
+    'workmate-page\n<button>private-source</button><script>fetch("/unsafe")</script>\n```',
+  ])('keeps a rejected automatic page on the text path without granting session access (%s)', async proposal => {
     const h = createHarness({
-      workerReply: () => '公开答案\n```workmate-live-jsx v=2\nprivate-source',
+      workerReply: () => '公开答案\n```' + proposal,
       publicBaseUrl: 'https://example.org',
     })
     const msg = makeGroupMsg({ text: '@DevBot 解释角度变化',
@@ -910,12 +914,12 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
         const prompt = h.submittedWorkerPrompts[1]
         expect(prompt).toContain('每分钟 5 升')
         expect(prompt).toContain('持续 8 分钟')
-        expect(prompt).toContain('workmate-live-jsx')
+        expect(prompt).toContain('workmate-page')
 
         sessionUrl.mockClear()
         const answer = '预计用水 40 升。'
-        h.finishNextTurn(page ? [answer, '```workmate-live-jsx',
-          'function view(s){s.n??=8;return <button id="go" onClick={()=>s.n++}>{5*s.n} 升</button>}',
+        h.finishNextTurn(page ? [answer, '```workmate-page',
+          '<button>40 升</button><script>let n = 8; document.querySelector("button").addEventListener("click", e => { n++; e.target.textContent = 5*n })</script>',
           '```'].join('\n') : answer)
         await Promise.all([rate, duration])
         expect(h.submittedWorkerPrompts).toHaveLength(2)
@@ -925,7 +929,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
         const payload = JSON.stringify(card ? reply.card : reply.post)
         expect(payload).toContain(answer)
         expect(payload).toContain('测试署名')
-        expect(payload).not.toMatch(/打开交互页|workmate-live|function view/)
+        expect(payload).not.toMatch(/打开交互页|workmate-page|<script>|<button>/)
         expect(sessionUrl).toHaveBeenCalledTimes(page ? 0 : 1)
         expect(payload.includes('接管会话')).toBe(!page)
         expect(payload.includes('https://example.org/sessions/demo')).toBe(!page)

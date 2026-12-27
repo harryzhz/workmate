@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { encodeBase64Url, singleHeader } from './http-navigation-guard.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveEffectiveGuestReadOnly } from '@workmate/channel-lark'
+import { viewerFrames, viewerHistory } from './live/viewer-projection.js'
 import { LARK_SESSION_OPEN_PATH } from './session-handoff.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -939,12 +940,19 @@ export class LarkSessionViewerService {
     if (abort.signal.aborted || res.destroyed || res.writableEnded) return
     const bytes = Buffer.from(await upstream.arrayBuffer())
     const contentType = upstream.headers.get('content-type') || 'application/json; charset=utf-8'
+    let visible: Buffer
+    try {
+      visible = viewerHistory(bytes, contentType)
+    } catch {
+      sendViewerJson(res, 502, { ok: false, error: 'invalid_viewer_history' })
+      return
+    }
     res.writeHead(upstream.status, {
       'content-type': contentType,
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
     })
-    res.end(bytes)
+    res.end(visible)
   }
 
   async handleViewerStream(
@@ -1040,7 +1048,7 @@ export class LarkSessionViewerService {
 
     try {
       const iterable = await wireStream.open(endpoint, rec?.payload, emptyUplink(), auth.peer, signal)
-      for await (const value of iterable) {
+      for await (const value of viewerFrames(iterable)) {
         if (!(await writeFrame({ type: 'value', value }))) break
       }
       if (!signal.aborted && !res.destroyed && !res.writableEnded) {
@@ -1259,7 +1267,7 @@ export class LarkSessionViewerService {
     void (async () => {
       try {
         const iterable = await wireStream.open(endpoint, rec?.payload, emptyUplink(), auth.peer, signal)
-        for await (const value of iterable) {
+        for await (const value of viewerFrames(iterable)) {
           if (!(await mux.writeFrame({ type: 'value', streamId, value }))) break
         }
         if (!signal.aborted && !mux.closed) {

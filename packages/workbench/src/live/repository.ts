@@ -1,8 +1,9 @@
 import { recalledMessageIds } from '../storage/outbound-card-repo.js'
-import type { LiveSnapshot } from '@workmate/live'
+import { PAGE_FORMAT, type LiveNode, type LiveResponse } from '@workmate/live'
+import { legacySnapshot } from './view.js'
 import type { BridgeDatabase } from '../storage/database.js'
 
-export interface Answer extends LiveSnapshot {
+interface Audience {
   id: string
   bot: string
   app: string
@@ -11,8 +12,6 @@ export interface Answer extends LiveSnapshot {
   source: string
   session: string
   seq: number
-  program: string
-  state: object
   message: string
   preceding?: string[]
   /** Additional messages actually used as reply targets, excluding the source itself. */
@@ -20,7 +19,15 @@ export interface Answer extends LiveSnapshot {
   expires: number
 }
 
-export function answerMessages(answer: Answer) {
+export type PageAnswer = Audience & NonNullable<LiveResponse['page']>
+type LegacyAnswer = Audience & { format?: 'legacy-jsx'; tree: LiveNode }
+export type Answer = PageAnswer | LegacyAnswer
+
+export function isLegacyAnswer(answer: Answer): answer is LegacyAnswer {
+  return answer.format === undefined || answer.format === 'legacy-jsx'
+}
+
+export function answerMessages(answer: Audience) {
   return [answer.source, ...(answer.anchors ?? []), ...(answer.preceding ?? []), answer.message].filter(Boolean)
 }
 
@@ -36,7 +43,7 @@ export class AnswerRepository {
     return this.hasRecalled(answer.chat, answer.group, answer.bot, answerMessages(answer))
   }
 
-  insert(answer: Answer) {
+  insert(answer: PageAnswer) {
     const { id, bot, source, message, session, seq, expires } = answer
     return this.db.transaction(() => {
       // The transport records recalls durably, including those received before an ACK.
@@ -52,13 +59,27 @@ export class AnswerRepository {
   }
 
   read(id: string): Answer | undefined {
-    const row = this.db.prepare('SELECT payload FROM live_answers WHERE id=? AND expires>?')
-      .get(id, Date.now())
+    const row = this.db.prepare(`SELECT bot, source, message, session, seq, expires, payload FROM live_answers
+      WHERE id=? AND expires>? AND json_valid(payload)`).get(id, Date.now())
     if (!row) return
     const answer: Answer = JSON.parse(String(row.payload))
-    if (!this.revoked(answer)) return answer
-    // The recall can precede the workbench callback, or the process can restart before it runs.
-    this.db.prepare('DELETE FROM live_answers WHERE id = ?').run(id)
+    if (!answer || answer.id !== id || answer.bot !== row.bot || answer.source !== row.source ||
+        answer.message !== row.message || answer.session !== row.session || answer.seq !== row.seq ||
+        answer.expires !== row.expires || typeof answer.group !== 'boolean' || !answer.app || !answer.chat) return
+    for (const ids of [answer.anchors, answer.preceding]) {
+      if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id))) return
+    }
+    if (this.revoked(answer)) {
+      // The recall can precede the workbench callback, or the process can restart before it runs.
+      this.db.prepare('DELETE FROM live_answers WHERE id = ?').run(id)
+      return
+    }
+    if (answer.format === PAGE_FORMAT) {
+      return typeof answer.html === 'string' && answer.html.length ? answer : undefined
+    }
+    if (!isLegacyAnswer(answer)) return
+    const tree = legacySnapshot(answer.tree)
+    if (tree !== undefined) return { ...answer, tree }
   }
 
   highestSeq(session: string) {
@@ -77,7 +98,7 @@ export class AnswerRepository {
       WHERE message_id = ? AND text = ''`).get(message)
     const chat = chatId || marker?.chat_id || null
     return this.db.prepare(`DELETE FROM live_answers
-      WHERE (? IS NULL OR json_extract(payload, '$.chat') = ?)
+      WHERE json_valid(payload) AND (? IS NULL OR json_extract(payload, '$.chat') = ?)
         AND (bot = ? OR (json_extract(payload, '$.group') = 1 AND json_extract(payload, '$.chat') = ?))
         AND (source = ? OR message = ?
           OR EXISTS (SELECT 1 FROM json_each(payload, '$.preceding') WHERE value = ?)

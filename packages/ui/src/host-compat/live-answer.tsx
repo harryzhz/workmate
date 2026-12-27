@@ -2,10 +2,9 @@ import { useCallback, type ComponentType } from 'react'
 import { Program } from '../live/Program.js'
 import { bridgeApi } from '../api.js'
 import {
-  HISTORY_FENCE, LIVE_FENCE, PROGRAM_FENCE, escapeXmlAttr, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer, type LiveAnswer,
+  LIVE_FENCE, RESERVED_FENCES, escapeXmlAttr, readPage, readProgram, MAX_PROGRAM_ANSWER, readLiveAnswer,
 } from '@workmate/live'
 import { liveAccessForSession, useLiveAccess, type LiveAccess } from '../live/access.js'
-import { selectionIdentity } from '../live/selection.js'
 import { LivePanel } from '../live/LivePanel.js'
 
 interface Block { kind: string; text?: string }
@@ -13,7 +12,6 @@ interface Step {
   turn: number
   step: number
   status: string
-  blocks: Block[]
   finalNode?: {
     kind: string; turn: number; step: number; seq: number; messageId?: string
     interrupted?: boolean; blocks: Block[]
@@ -23,8 +21,7 @@ interface Turn {
   turn: number
   status: string
   end?: { data?: { reason?: { kind?: string } } }
-  data?: { get?: (key: string) => { closing?: Step; attempt?: number } | undefined }
-  steps?: { step: number; data?: { get?: (key: string) => Step | undefined } }[]
+  data?: { get?: (key: string) => { closing?: Step } | undefined }
 }
 interface ChatSnapshot {
   locations: { getTurn(turn: number): readonly string[] }
@@ -91,15 +88,6 @@ interface Face {
   access: ReturnType<ReturnType<typeof liveAccessForSession>>
   useChat?: (select: (snapshot: ChatSnapshot) => string) => string
   useAccess?: (key: string) => boolean
-  inputActions?: { insertQuote?: (text: string) => boolean }
-}
-interface Proposal {
-  answer: LiveAnswer
-  raw: string
-  turn: number
-  step: number
-  attempt: number
-  revision?: string
 }
 
 function blockText(blocks: Block[] | undefined) {
@@ -113,13 +101,6 @@ function blockText(blocks: Block[] | undefined) {
   return raw
 }
 
-function fromBlocks(blocks: Block[] | undefined) {
-  const raw = blockText(blocks)
-  if (!raw) return undefined
-  const answer = readLiveAnswer(raw)
-  return answer && { answer, raw }
-}
-
 function completedNode(turn: Turn, seq: number) {
   if (turn?.status !== 'closed' || turn.end?.data?.reason?.kind !== 'completed') return undefined
   const closing = turn.data?.get?.('turn-tail')?.closing
@@ -130,30 +111,14 @@ function completedNode(turn: Turn, seq: number) {
   return node
 }
 
-export function completedProposal(turn: Turn, seq: number): Proposal | undefined {
-  const node = completedNode(turn, seq)
-  if (!node) return undefined
-  const parsed = fromBlocks(node.blocks)
-  const attempt = turn.data?.get?.(STREAM)?.attempt ?? node.seq
-  return parsed && { ...parsed, turn: node.turn, step: node.step, attempt, revision: node.messageId }
-}
-
-function GrantedAnswer({ face, proposal }: { face: Face; proposal: Proposal }) {
-  const prompt = face.useChat!(snapshot => questionForTurn(snapshot, proposal.turn, true))
+function LegacyForecast({ face, raw, turn }: { face: Face; raw: string; turn: number }) {
+  const prompt = face.useChat!(snapshot => questionForTurn(snapshot, turn, true))
   const allowed = face.useAccess!('session/prompt')
   const access = useLiveAccess(face.access)
-  if (allowed !== true || !matchesPlan(access, proposal.answer.plan.scope, face.sessionId, prompt)) return null
-  const { revision } = proposal
-  const answer = readLiveAnswer(proposal.raw, questionText(prompt))
-  if (!answer) return null
-  const key = selectionIdentity(face.sessionId, proposal)
-  return <LivePanel key={key + (revision ?? '')} answer={answer} identity={key} revision={revision}
-    quote={text => face.inputActions?.insertQuote?.(text) === true} />
-}
-
-function renderProposal(face: Face, proposal: Proposal | undefined) {
-  if (!proposal || !face.sessionId || !face.access || typeof face.useAccess !== 'function' || typeof face.useChat !== 'function') return null
-  return <GrantedAnswer face={face} proposal={proposal} />
+  if (allowed !== true || !access?.scope) return null
+  const answer = readLiveAnswer(raw, questionText(prompt))
+  if (!answer || !matchesPlan(access, answer.plan.scope, face.sessionId, prompt)) return null
+  return <LivePanel answer={answer} />
 }
 
 function LiveProgram({ face, seq }: { face: Face; seq: number }) {
@@ -166,71 +131,16 @@ function LiveProgram({ face, seq }: { face: Face; seq: number }) {
 
 function LiveTail(props: Face & { turn: Turn; seq: number }) {
   const node = completedNode(props.turn, props.seq)
-  if (node && props.useAccess && props.access && readProgram(blockText(node.blocks) ?? '')) {
+  if (!node || !props.sessionId || !props.useAccess || !props.access) return null
+  const raw = blockText(node.blocks)
+  if (!raw) return null
+  // Page and JSX fences only identify the authorized server snapshot.
+  if (readPage(raw) || readProgram(raw)) {
     return <LiveProgram face={props} seq={node.seq} key={props.sessionId + ':' + node.seq} />
   }
-  return renderProposal(props, completedProposal(props.turn, props.seq))
-}
-
-const STREAM = 'workmate-live-preview'
-interface Match {
-  location?: { turn?: Turn }
-  event: { type: string; seq: number; data: { turn: number; step?: number } }
-}
-interface Projection {
-  start?: Match
-  matches: Match[]
-  key: string
-  id: string
-  state?: { attempt: number }
-  current?: ReadonlyMap<string, Preview | null>
-}
-interface Preview {
-  kind: string
-  key: string
-  id: string
-  target: string
-  visibility: 'visible' | 'hidden'
-  location: Match['location']
-  groupTree: string
-  anchorSeq: number
-  data: Proposal
-}
-
-// Only durable boundaries survive settleAssistant's replay. Publish the same generation to the
-// closing tail, even if the next attempt produces a final message without any live chunks.
-const boundaries = new Set(['turn/start', 'step/start', 'assistant/attempt', 'llm/retry', 'llm/retry-started'])
-export function attemptAfter(state: { attempt: number }, { event }: Match) {
-  return boundaries.has(event.type) ? { attempt: event.seq } : state
-}
-
-function locationData(context: Projection, scope: string, previous?: { value?: { attempt?: number } }) {
-  if (scope !== 'turn' || !context.start || !context.state) return null
-  if (previous?.value?.attempt === context.state.attempt) return previous
-  return { kind: 'turn', turn: context.start.event.data.turn, key: STREAM, value: context.state }
-}
-
-// A published chat key cannot be withdrawn. Keep its place, but never render the old data
-// after a retry, a step change, an interruption, or the handoff to the closing tail.
-export function streamingNode(context: Projection): Preview | null {
-  const current = context.current?.get('chat')
-  const hidden = current ? { ...current, visibility: 'hidden' as const } : null
-  const location = context.start?.location
-  const turn = location?.turn
-  const last = context.matches.at(-1)?.event
-  if (turn?.status !== 'open' || turn.end || !last || (last.type !== 'turn/start' && boundaries.has(last.type))) return hidden
-  const step = turn.steps?.at(-1)
-  const data = step?.data?.get?.('assistant-step')
-  if (!data || data.turn !== turn.turn || data.step !== step?.step ||
-      (data.status !== 'running' && data.status !== 'settled')) return hidden
-  const parsed = fromBlocks(data.blocks)
-  if (!parsed || data.finalNode?.interrupted) return hidden
-  return {
-    kind: STREAM, key: context.key, id: context.id, target: 'chat', visibility: 'visible',
-    location, groupTree: 'turn', anchorSeq: last.seq + 0.05,
-    data: { ...parsed, turn: data.turn, step: data.step, attempt: context.state?.attempt ?? context.start!.event.seq,
-      revision: data.finalNode?.messageId },
-  }
+  // v1 forecasts predate stored pages. Only the completed answer has a fixed plan.
+  if (!raw.includes(LIVE_FENCE) || !props.useChat) return null
+  return <LegacyForecast face={props} raw={raw} turn={node.turn} />
 }
 
 // Transform only the bridge's full prompt envelope. Never interpret quoted markup in the question.
@@ -257,7 +167,7 @@ interface Host {
 
 export function installLiveAnswers(ctx: Host, readOnly: boolean) {
   const fence = 'conversation.chat.markdown.fence'
-  for (const key of [LIVE_FENCE, HISTORY_FENCE, PROGRAM_FENCE]) {
+  for (const key of RESERVED_FENCES) {
     ctx.slots.inject(fence, () => ctx.slots.register({ name: fence, key, id: 'workmate.' + key }, () => null))
   }
   ctx.inject?.(['uiConversation'], ({ uiConversation }) => {
@@ -268,23 +178,4 @@ export function installLiveAnswers(ctx: Host, readOnly: boolean) {
   const inject = (sessionId: string) => ({ sessionId, access: accessFor(sessionId) })
   const tail = 'conversation.chat.turnTail'
   ctx.slots.inject(tail, () => ctx.slots.register({ name: tail, id: 'workmate.live', inject }, LiveTail))
-  ctx.inject?.(['uiConversation'], ({ uiConversation }) => {
-    if (typeof uiConversation?.events?.register !== 'function') return
-    const name = 'conversation.chat.node'
-    ctx.slots.inject(name, () => ctx.slots.register({ name, key: STREAM, id: STREAM, inject },
-      (props: Face & { node: { data: Proposal } }) => renderProposal(props, props.node.data)))
-    const match = (event: Match['event']) =>
-      ({ id: String(event.data.turn), role: event.type === 'turn/start' ? 'start' : 'update' })
-    uiConversation.events.register({
-      kind: STREAM, target: 'chat',
-      match: { 'turn/start': match, 'assistant/live-chunk': match, 'assistant/message': match,
-        'step/start': match, 'assistant/attempt': match, 'llm/retry': match,
-        'llm/retry-started': match, 'turn/end': match },
-      start: (_context: unknown, { event }: Match) => ({ attempt: event.seq }),
-      update: (context: { state: { attempt: number } }, match: Match) => attemptAfter(context.state, match),
-      buildLocationData: locationData,
-      publication: ({ event }: Match) => event.type === 'assistant/live-chunk' ? 'animation-frame' : 'immediate',
-      buildViewNode: streamingNode,
-    })
-  })
 }

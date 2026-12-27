@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { bridgeApi } from '../api.js'
+import { onWindowReturn } from './window-focus.js'
 
 export interface LiveAccess {
   scope: string | null
@@ -9,6 +10,7 @@ export interface LiveAccess {
 // Only mounted proposals subscribe. One request per visible session, irrespective of answer count.
 function sessionAccess(id: string) {
   let current: LiveAccess | null = null
+  let unwatch: (() => void) | undefined
   let request: AbortController | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   const listeners = new Set<() => void>()
@@ -30,7 +32,13 @@ function sessionAccess(id: string) {
     }
     const controller = new AbortController()
     request = controller
-    timer = setTimeout(() => controller.abort(), 8000)
+    timer = setTimeout(() => {
+      if (request !== controller) return
+      request = undefined
+      controller.abort()
+      timer = setTimeout(refresh, 15000)
+      publish(null)
+    }, 8000)
     try {
       const value = await bridgeApi.liveScope(id, controller.signal)
       if (request === controller) publish(controller.signal.aborted || !value?.scope ? null : value)
@@ -50,7 +58,7 @@ function sessionAccess(id: string) {
       listeners.add(listener)
       if (listeners.size === 1) {
         document.addEventListener('visibilitychange', refresh)
-        window.addEventListener('focus', refresh)
+        unwatch = onWindowReturn(refresh)
         void refresh()
       }
       return () => {
@@ -58,7 +66,8 @@ function sessionAccess(id: string) {
         if (listeners.size) return
         stop()
         document.removeEventListener('visibilitychange', refresh)
-        window.removeEventListener('focus', refresh)
+        unwatch?.()
+        unwatch = undefined
         current = null
       }
     },

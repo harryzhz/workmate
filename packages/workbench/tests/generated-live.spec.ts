@@ -1,24 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildLarkPostPayload, pageLinks, type InboundLarkMessage, type LarkBotTransport } from '@workmate/channel-lark'
-import { controlsOf, describeLive, liveRequest, publicReply, readProgram } from '@workmate/live'
+import { describeLive, liveRequest, publicReply, readPage } from '@workmate/live'
 import { BridgeDatabase } from '../src/storage/database.js'
-import { evaluateLive } from '../src/live/sandbox.js'
+import { legacyAnswer } from './legacy-live-fixture.js'
 import { TurnStateRegistry } from '../src/inbound/turn-state-registry.js'
 import { deliverLive } from '../src/live/delivery.js'
 import { LiveService } from '../src/live/service.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 import { liveReminder, routeLive } from '../src/live.js'
 
-const program = `function view(s) {
-  s.pos ??= 0
-  s.step ??= 1
-  return <section><h3>位置 {s.pos}</h3>
-    <input id="stride" type="range" label="步长" value={s.step} min={1} max={5} step={1} onChange={v=>s.step=v}/>
-    <button id="next" onClick={()=>s.pos=(s.pos+s.step)%7}>前进</button>
-    <bar value={s.pos*10}/>
-  </section>
-}`
-const raw = ['从起点开始。', '```workmate-live-jsx', program, '```'].join('\n')
+const program = `<button>前进</button><script>
+  let position = 0
+  document.querySelector("button").addEventListener("click", event => {
+    position = (position + 1) % 7
+    event.target.textContent = "位置 " + position
+  })
+</script>`
+const raw = ['从起点开始。', '```workmate-page', program, '```'].join('\n')
 const msg = { botId: 'bot', chatId: 'chat', chatType: 'group', messageId: 'source', larkAppId: 'app',
   senderType: 'user', senderOpenId: 'author' } as InboundLarkMessage
 const bot = { id: 'bot', larkAppId: 'app', enabled: true, groupAccessMode: 'all_joined', experimental: { live: true } }
@@ -34,15 +32,16 @@ async function setup(source = program) {
   const store = { db, getBot, getEffectiveGroup: () => ({ enabled: true }),
     getBindingBySessionId: () => ({ botId: 'bot', sessionId: 'session', chatId: 'chat' }),
     getManagedSession: () => undefined }
-  const host = { store: store as never, signal: new AbortController().signal,
+  const lifetime = new AbortController()
+  const host = { store: store as never, signal: lifetime.signal,
     origin: () => 'https://example.org' }
   const service = new LiveService(host)
   const ready = (await service.prepare(msg, 'session', 5, source, 'reply'))!
   expect(ready.delivered(receiptFor('message'))).toBe(true)
-  return { service, id: ready.entry.id, getBot, host }
+  return { service, id: ready.entry.id, getBot, host, lifetime }
 }
 
-describe('generated Live answers', () => {
+describe('published sandbox pages', () => {
   it('recognizes direct prefixes only and strips complete and truncated guest programs', () => {
     for (const s of ['/page 调一下', '   /page 试试', '交互页：试试', ' 交互演示：试试', '交互演示:试试']) {
       expect(liveRequest(s)).toBe('explicit')
@@ -53,11 +52,13 @@ describe('generated Live answers', () => {
     const prompt = liveReminder(bot as never, 'session', 'mention', '/page 调一下')
     expect(prompt).toContain('必须生成')
     expect(prompt).toContain('打开交互页')
+    expect(prompt).toContain('workmate-page')
+    expect(prompt).not.toMatch(/workmate-live|workmate-history|JSX/)
     expect(prompt).not.toMatch(/<h3>|<details|打开 Live|\/live\b/)
-    expect(readProgram(raw)).toBe(program)
-    expect(readProgram(raw + '\n' + raw)).toBeUndefined()
-    expect(readProgram('````md\n' + raw + '\n````')).toBeUndefined()
-    expect(readProgram(raw.slice(0, -2))).toBeUndefined()
+    expect(readPage(raw)).toBe(program)
+    expect(readPage(raw + '\n' + raw)).toBeUndefined()
+    expect(readPage('````md\n' + raw + '\n````')).toBeUndefined()
+    expect(readPage(raw.slice(0, -2))).toBeUndefined()
     expect(publicReply(raw.slice(0, -2))).toBe('从起点开始。')
     expect(publicReply(raw + '\n补充')).toBe('从起点开始。\n\n补充')
   })
@@ -80,48 +81,6 @@ describe('generated Live answers', () => {
     expect(route('普通问题').router).toBe(router)
   })
 
-  it('retains safe drawing properties and rejects active paint references', async () => {
-    const paint = '#' + '4b82ce'
-    const draw = (fill: string) => 'function view(){return <section><svg viewBox="0 0 100 100">' +
-      '<circle fill="' + fill + '" opacity="0.25" strokeDasharray="4 3" />' +
-      '<text textAnchor="middle">位置</text></svg><button id="a" onClick={()=>0}>试试</button></section>}'
-    const { tree } = await evaluateLive(draw(paint), {})
-    expect(tree).toMatchObject({ children: [{ children: [
-      { attrs: { fill: paint, opacity: .25, strokeDasharray: '4 3' } }, { attrs: { textAnchor: 'middle' } },
-    ] }, { tag: 'button' }] })
-    await expect(evaluateLive(draw('url(https://example.org)'), {})).rejects.toThrow()
-  })
-
-  it('projects labeled results and bounded equal columns without guest CSS or duplicate readouts', async () => {
-    const tone = '#' + '239aba'
-    const source = `function view(){return <section>
-      <div style={{display:'grid',gridTemplateColumns:'repeat(5, 1fr)', gap:8}}>
-        <div style={{backgroundColor:'${tone}',padding:12,borderRadius:8}}>当前</div>
-        <div style={{display:'none',gridTemplateColumns:'repeat(999, 1fr)',backgroundColor:'url(https://example.org)',color:'var(--x)',position:'fixed',padding:1000}}>安全</div>
-      </div>
-      <metric label="总长" value={12} unit="米"/>
-      <swatch label="标记 ${tone}" value="${tone}"/>
-      <bar label="完成" value={75}/>
-      <input id="range" type="range" label="距离 · 6" value={6} min={0} max={10} step={1} onChange={v=>v}/>
-      <details label="依据"><p>按比例计算</p></details>
-      <button id="pick" selected={true} variant="primary" onClick={()=>0}>等分</button>
-    </section>}`
-    const { tree } = await evaluateLive(source, {})
-    expect(tree).toMatchObject({ children: expect.arrayContaining([
-      { tag: 'div', attrs: {}, style: { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 8 },
-        children: [expect.objectContaining({ style: { backgroundColor: tone, padding: 12, borderRadius: 8 } }),
-          expect.objectContaining({ style: {} })] },
-    ]) })
-    const result = describeLive(tree)
-    for (const item of ['总长 12米', '标记 ' + tone.toUpperCase(), '完成 75%', '距离 6', '已选 · 等分']) {
-      expect(result).toContain(item)
-    }
-    expect(result.split(tone.toUpperCase())).toHaveLength(2)
-    expect(controlsOf(tree)[1]).toMatchObject({ selected: true, primary: true })
-    await expect(evaluateLive(source.replace('value="' + tone + '"', 'value="url(https://example.org)"'), {}))
-      .rejects.toThrow()
-  })
-
   it('keeps the public conclusion separate and drops superseded/interrupted proposals', () => {
     const t = new TurnFinalReplyTracker()
     const emit = (text: string, interrupted = false) => t.onEvent({ type: 'assistant/message', seq: 4,
@@ -135,19 +94,42 @@ describe('generated Live answers', () => {
     expect(t.liveProposal()).toBeUndefined()
   })
 
-  it('executes different generated rules with no host globals, untrusted DOM, or unbounded loops', async () => {
-    const check = 'function view(s){return <button id="a" onClick={()=>s.out=[typeof process,typeof require,typeof fetch,typeof document]}>试试</button>}'
-    expect((await evaluateLive(check, {}, { id: 'a' })).state).toEqual({ out: Array(4).fill('undefined') })
-    expect((await evaluateLive(program.replace('%7','%3'), { pos: 2 }, { id: 'next' })).state).toMatchObject({ pos: 0 })
-    for (const src of ['while(true){}', 'return <script/>', 'return <iframe/>', 'return <div/>',
-      'return <button id="a" onClick={()=>0}>{"A".repeat(70000)}</button>']) {
-      await expect(evaluateLive('function view(){' + src + '}', {})).rejects.toThrow()
+  it.each([
+    ['``', '`workmate-page'], ['`', '``workmate-page'], ['`', '`', '`workmate-page'], ['``', '`workmate-pa', 'ge'],
+  ])('protects a split page following a public code block in progress and final delivery %#', async (...header) => {
+    const example = '公开结论\n```js\nconst n=1\n```'
+    const parts = [example, ...header.slice(0, -1), header.at(-1) + '\n<div>privateSource</div>\n```']
+    const content = parts.map(text => ({ type: 'text', text }))
+    const progress = vi.fn()
+    const tracker = new TurnFinalReplyTracker({ onIntermediate: progress })
+    const emit = (seq: number, blocks: object[]) => tracker.onEvent({
+      type: 'assistant/message', seq, data: { turn: 1, message: { content: blocks } },
+    } as never)
+    emit(5, [...content, { type: 'text', text: '公开补充' }, { type: 'tool-call' }])
+    emit(6, content)
+    await tracker.flush()
+    expect(progress.mock.calls).toEqual([[example + '\n\n公开补充']])
+    expect(tracker.result()).toBe(example)
+    expect(tracker.hasPageOutput).toBe(true)
+    expect(tracker.liveProposal()).toEqual({ seq: 6 })
+
+    const { service } = await setup()
+    const prepare = vi.spyOn(service, 'prepare')
+    for (const useCard of [false, true]) {
+      const sendReply = vi.fn<LarkBotTransport['sendReply']>().mockResolvedValue(receiptFor('reply')[0]!)
+      await deliverLive({ service, msg, session: 'session', proposal: tracker.liveProposal(), transport: { sendReply },
+        signal: new AbortController().signal, cancelled: () => false, record: vi.fn(), warn: vi.fn(),
+        empty: false, useCard, footer: { ...footer, sessionUrl: 'https://example.org/privateSession' },
+        replyMode: 'reply', text: tracker.result() })
+      expect(sendReply).toHaveBeenCalledOnce()
+      const sent = sendReply.mock.calls[0]![0]
+      const payload = JSON.stringify(useCard ? sent.card : sent.post)
+      expect(payload).toContain('const n=1')
+      expect(payload).toContain('公开结论')
+      expect(payload).not.toMatch(/privateSource|workmate-page|打开交互页|privateSession/)
     }
-    const stop = new AbortController()
-    const pending = evaluateLive('while(true){}', {}, undefined, stop.signal)
-    stop.abort()
-    await expect(pending).rejects.toThrow()
-  }, 15000)
+    expect(prepare).not.toHaveBeenCalled()
+  })
 
   it('keeps full text and sends one native link with no session, credentials or navigation parameters', () => {
     const id = 'a'.repeat(32)
@@ -167,50 +149,68 @@ describe('generated Live answers', () => {
     }
   })
 
-  it('keeps page actions private across tabs and Web, even after 24 steps, and supports reset', async () => {
+  it('stores a single validated page and returns only it or the lease after restart', async () => {
     const { service, id, host } = await setup()
-    const read = (cursor?: string) => service.sidebar({ id, op: 'read', cursor })
-    const initial = (await read()).snapshot!
-    const action = { id, op: 'act', action: 'next' }
-    const first = await service.sidebar(action)
-    expect(first.cursor).toBeTruthy()
-    const other = await service.sidebar({ ...action, action: 'stride', value: 4 })
-    expect(other.cursor).not.toEqual(first.cursor)
-    let cursor = first.cursor
-    for (let i = 1; i < 26; i++) {
-      const result = await service.sidebar({ ...action, cursor })
-      expect(result.error).toBeUndefined()
-      expect(result.cursor).toBeTruthy()
-      cursor = result.cursor
+    const stored = () => String(db.prepare('SELECT payload FROM live_answers WHERE id=?').get(id)!.payload)
+    const original = stored()
+    const { expires } = JSON.parse(original)
+    expect(expires).toBeGreaterThan(Date.now())
+    const page = { format: 'html-sandbox-v1', html: program, expires }
+    expect(JSON.parse(original)).toMatchObject(page)
+    expect(original).not.toMatch(/"program"|"tree"|"state"/)
+    for (const active of [service, new LiveService(host)]) {
+      const owner = (op: string) => active.owner('session', 5, { op })
+      const sidebar = (op: string) => active.sidebar({ id, op })
+      for (const read of [owner, sidebar]) {
+        expect(await read('read')).toEqual({ page })
+        expect(await read('check')).toEqual({ expires })
+      }
+      expect((await active.owner('different', 5, { op: 'read' })).unavailable).toBe(true)
+      expect((await active.owner('session', 6, { op: 'check' })).unavailable).toBe(true)
+      expect((await active.sidebar({ id: id.slice(1), op: 'read' })).unavailable).toBe(true)
     }
-    expect(describeLive((await read(cursor)).snapshot!.tree)).toContain('位置 5')
-    expect(describeLive((await read(other.cursor)).snapshot!.tree)).toContain('步长 4')
-    expect((await service.owner('session', 5, { op: 'read' })).snapshot).toEqual(initial)
-    expect((await new LiveService(host).sidebar({ id, op: 'read' })).snapshot).toEqual(initial)
-    expect((await service.sidebar({ id, op: 'reset', cursor })).snapshot).toEqual(initial)
-    expect((await read(cursor)).error).toBeTruthy()
-    expect((await read(other.cursor)).error).toBeUndefined()
-  }, 20000)
+    expect(stored()).toBe(original)
+  })
 
-  it('checks state, answer identity and expiry, and cannot write the source answer', async () => {
+  it.each(['act', 'reset', 'submit', 'preview', 'share', 'unknown'])(
+    'rejects the unsupported operation %s on either route without exposing or changing the page', async op => {
+      const { service, id } = await setup()
+      const before = await service.sidebar({ id, op: 'read' })
+      const body = { op, action: 'next', value: 0, cursor: 'previous', html: '<button>替换</button>' }
+      for (const result of [await service.sidebar({ ...body, id }), await service.owner('session', 5, body)]) {
+        expect(result).toEqual({ error: expect.any(String) })
+      }
+      expect(await service.sidebar({ id, op: 'read' })).toEqual(before)
+    })
+
+  it.each(['expired', 'shutdown', 'app', 'disabled', 'recall'])(
+    'rechecks authorization for reads and heartbeats after %s', async reason => {
+      const { service, id, getBot, lifetime } = await setup()
+      const { page } = await service.sidebar({ id, op: 'read' })
+      expect(page).toBeDefined()
+      if (reason === 'expired') vi.spyOn(Date, 'now').mockReturnValue(page!.expires)
+      if (reason === 'shutdown') lifetime.abort()
+      if (reason === 'app') getBot.mockReturnValue({ ...bot, larkAppId: 'another-app' })
+      if (reason === 'disabled') getBot.mockReturnValue({ ...bot, enabled: false })
+      if (reason === 'recall') service.revoke(bot.id, 'message')
+      for (const op of ['read', 'check']) {
+        const denied = { error: expect.any(String), unavailable: true }
+        expect(await service.sidebar({ id, op })).toEqual(denied)
+        expect(await service.owner('session', 5, { op })).toEqual(denied)
+      }
+    })
+
+  it('rejects invalid or aborted proposals before issuing a capability and rechecks stored HTML on reads', async () => {
     const { service, id } = await setup()
-    const next = { id, op: 'act', action: 'next' }
-    const first = await service.sidebar(next)
-    expect(JSON.stringify(first)).not.toMatch(/function view|author|session|messageId|state|program/)
-    for (const input of [{ op: 'submit' }, { op: 'preview' }, { op: 'act', action: 'stride', value: 1.5 },
-      { op: 'act', action: 'next', value: 3 }, { op: 'act', action: 'missing' }]) {
-      expect((await service.sidebar({ id, ...input })).snapshot).toBeUndefined()
+    const unsafe = '<button>试试</button><script>fetch("/private")</script>'
+    for (const invalid of [unsafe, '', 'function view(){return <button>旧版</button>}', '<iframe></iframe>']) {
+      expect(await service.prepare(msg, 'session', 6, invalid, 'reply')).toBeUndefined()
     }
-    const second = (await service.prepare({ ...msg, messageId: 'other' }, 'session', 6, program, 'reply'))!
-    second.delivered(receiptFor('another'))
-    expect((await service.sidebar({ ...next, id: second.entry.id, cursor: first.cursor })).error).toBeTruthy()
-    const pending = service.sidebar({ ...next, cursor: first.cursor })
-    service.revoke(msg.botId, 'message')
-    expect((await pending).unavailable).toBe(true)
-    expect((await service.sidebar(next)).unavailable).toBe(true)
-    expect((await service.owner('session', 6, { op: 'read' })).snapshot).toBeDefined()
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 8 * 86400000)
-    expect((await service.owner('session', 6, { op: 'read' })).unavailable).toBe(true)
+    expect(await service.prepare(msg, 'session', 6, program, 'reply', AbortSignal.abort())).toBeUndefined()
+    expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(1)
+    db.prepare("UPDATE live_answers SET payload=json_set(payload, '$.html', ?) WHERE id=?").run(unsafe, id)
+    expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+    expect((await service.owner('session', 5, { op: 'read' })).unavailable).toBe(true)
   })
 
   it('drops a late receipt after cancellation and refuses recalled sources', async () => {
@@ -224,49 +224,89 @@ describe('generated Live answers', () => {
     expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
   })
 
-  it('recovers legacy layouts from the sandbox once, retaining saved input without writing to the original', async () => {
-    const source = `function view(s){ s.n??=0;return <div style={{display:'grid',gridTemplateColumns:'repeat(5, 1fr)'}}>
-      <button id="next" onClick={()=>s.n++}>下一步</button><p>第 {s.n} 步</p>
-    </div> }`
-    const { service, id } = await setup(source)
-    const load = () => String(db.prepare('SELECT payload FROM live_answers WHERE id=?').get(id)!.payload)
-    const saved = JSON.parse(load())
-    saved.tree.style = {}
-    saved.revision = 1
-    saved.state = { n: 3 }
-    const old = JSON.stringify(saved)
-    db.prepare('UPDATE live_answers SET payload=? WHERE id=?').run(old, id)
-    const read = () => service.sidebar({ id, op: 'read' })
-    const [before, again] = await Promise.all([read(), read()])
-    expect(before.snapshot!.tree).toMatchObject({ style: { gridTemplateColumns: 'repeat(5, 1fr)' } })
-    expect(describeLive(before.snapshot!.tree)).toContain('第 3 步')
-    expect(again.snapshot).toEqual(before.snapshot)
-    const step = await service.sidebar({ id, op: 'act', action: 'next' })
-    expect(describeLive(step.snapshot!.tree)).toContain('第 4 步')
-    expect(load()).toEqual(old)
+  it.each([undefined, 'legacy-jsx'])(
+    'reads a legacy snapshot with format %s without evaluating its program or changing the saved result', async format => {
+      const { service, id, host } = await setup()
+      const original = legacyAnswer(db, id, { format })
+      const first = await service.sidebar({ id, op: 'read' })
+      expect(first.snapshot?.tree).toMatchObject({ tag: 'button', children: ['第5题'], control: { disabled: true } })
+      expect(first.snapshot?.summary).toBe('')
+      expect(JSON.stringify(first)).not.toMatch(/function view|state|revision|私有摘要|program|session|html/)
+      expect(await new LiveService(host).owner('session', 5, { op: 'read' })).toEqual(first)
+      expect(await service.sidebar({ id, op: 'check' })).toEqual({ expires: first.expires })
+      for (const op of ['act', 'reset']) {
+        expect((await service.sidebar({ id, op, action: 'go' })).error).toBeTruthy()
+        expect((await service.owner('session', 5, { op, action: 'go' })).error).toBeTruthy()
+      }
+      expect(db.prepare('SELECT payload FROM live_answers WHERE id=?').get(id)?.payload).toBe(original)
+      service.revoke(bot.id, 'message')
+      expect((await service.sidebar({ id, op: 'check' })).unavailable).toBe(true)
+    })
+
+  it('preserves saved legacy layout, paint and terminal results without restoring active styles or guest state', async () => {
+    const { service, id } = await setup()
+    const tone = '#' + '239aba'
+    legacyAnswer(db, id, { tree: {
+      tag: 'section', attrs: {}, style: { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 8 },
+      children: [
+        { tag: 'svg', attrs: { viewBox: '0 0 100 100' }, style: {}, children: [
+          { tag: 'circle', attrs: { fill: tone, opacity: 0.25, strokeDasharray: '4 3' }, children: [], style: {} },
+        ] },
+        { tag: 'div', attrs: {}, style: { display: 'none', gridTemplateColumns: 'repeat(999, 1fr)',
+          backgroundColor: 'url(https://example.org)', color: 'var(--x)', position: 'fixed', padding: 1000 }, children: ['安全'] },
+        { tag: 'metric', attrs: { label: '总长', value: 12, unit: '米' }, children: [] },
+        { tag: 'swatch', attrs: { label: '标记 ' + tone, value: tone }, children: [] },
+        { tag: 'bar', attrs: { label: '完成', value: 75 }, children: [] },
+        { tag: 'input', attrs: {}, children: [], control: { id: 'range', kind: 'range', label: '距离 · 6',
+          value: 6, min: 0, max: 10, step: 1, disabled: false } },
+        { tag: 'button', attrs: {}, children: ['等分'], control: {
+          id: 'pick', kind: 'button', selected: true, primary: true, disabled: false } },
+      ],
+    } })
+    const { tree } = (await service.sidebar({ id, op: 'read' })).snapshot!
+    expect(tree).toMatchObject({
+      style: { display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 8 },
+      children: expect.arrayContaining([
+        expect.objectContaining({ style: {}, children: ['安全'] }),
+        expect.objectContaining({ children: [expect.objectContaining({
+          attrs: { fill: tone, opacity: 0.25, strokeDasharray: '4 3' },
+        })] }),
+        expect.objectContaining({ control: expect.objectContaining({ selected: true, primary: true, disabled: true }) }),
+      ]),
+    })
+    const result = describeLive(tree)
+    for (const text of ['总长 12米', '标记 ' + tone.toUpperCase(), '完成 75%', '距离 6', '已选 · 等分']) {
+      expect(result).toContain(text)
+    }
+    expect(result.split(tone.toUpperCase())).toHaveLength(2)
   })
 
-  it('restores saved terminal results without allowing inert or unsafe initial programs', async () => {
-    const source = `function view(s) {
-      if(s.total) return <section><h3>已完成</h3><metric label="结果" value={s.total}/></section>
-      return <button id="finish" onClick={()=>s.total=81}>完成</button>
-    }`
-    const { service, id } = await setup(source)
-    const final = await evaluateLive(source, {}, { id: 'finish' })
-    expect(controlsOf(final.tree)).toEqual([])
-    const stored = () => String(db.prepare('SELECT payload FROM live_answers WHERE id=?').get(id)!.payload)
-    const old = JSON.stringify({ ...JSON.parse(stored()), ...final, revision: 1 })
-    db.prepare('UPDATE live_answers SET payload=?, revision=1 WHERE id=?').run(old, id)
-    const restored = (await service.sidebar({ id, op: 'read' })).snapshot!
-    expect(restored.tree).toEqual(final.tree)
-    expect(describeLive(restored.tree)).toContain('结果 81')
-    expect((await service.owner('session', 5, { op: 'read' })).snapshot).toEqual(restored)
-    expect((await service.sidebar({ id, op: 'act', action: 'finish' })).error).toBeTruthy()
-    expect(stored()).toBe(old)
-    await expect(service.prepare(msg, 'session', 6, 'function view(){return <p>纯文本</p>}', 'reply')).rejects.toThrow()
-    await expect(evaluateLive('function view(){return <script/>}', {}, undefined, undefined, 'restore')).rejects.toThrow()
-    service.revoke(bot.id, 'message')
-    expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+  it.each([
+    { format: 'future-v2', html: program }, { format: null }, { format: 'html-sandbox-v1' },
+    { tree: undefined }, { tree: { tag: 'script', attrs: {}, children: ['unsafe'] } },
+    { tree: { tag: 'svg', attrs: { fill: 'url(https://example.org)' }, children: [] } },
+    { tree: { tag: 'swatch', attrs: { value: 'url(https://example.org)' }, children: [] } },
+    { session: 'not-this-session' }, { anchors: 'wrong type' },
+  ])('fails closed on an unsupported or corrupt stored answer %#', async change => {
+    const { service, id } = await setup()
+    legacyAnswer(db, id, change)
+    for (const op of ['read', 'check']) {
+      expect((await service.sidebar({ id, op })).unavailable).toBe(true)
+      expect((await service.owner('session', 5, { op })).unavailable).toBe(true)
+    }
+  })
+
+  it('never reuses a cached legacy view when the stored format or snapshot is no longer readable', async () => {
+    const { service, id } = await setup()
+    legacyAnswer(db, id, { tree: { tag: 'metric', attrs: { label: '结果', value: 81 }, children: [] } })
+    const read = () => service.sidebar({ id, op: 'read' })
+    expect(describeLive((await read()).snapshot!.tree)).toBe('结果 81')
+    db.prepare("UPDATE live_answers SET payload=json_set(payload, '$.format', 'future-v2') WHERE id=?").run(id)
+    expect((await read()).unavailable).toBe(true)
+    db.prepare('UPDATE live_answers SET payload=? WHERE id=?').run('{', id)
+    expect((await read()).unavailable).toBe(true)
+    expect((await service.owner('session', 5, { op: 'check' })).unavailable).toBe(true)
+    expect(() => service.revoke(msg.botId, 'message')).not.toThrow()
   })
 
   it.each(['reply first', 'receipt first', 'source', 'other bot', 'normal'])(
@@ -304,7 +344,7 @@ describe('generated Live answers', () => {
       if (order === 'receipt first') recall(bot.id, 'late')
       const visible = !retired && order !== 'receipt first'
       expect(registry.isMessageRecalled(bot.id, 'late')).toBe(order.includes('first'))
-      expect(!!(await service.sidebar({ id, op: 'read' })).snapshot).toBe(visible)
-      expect(!!(await service.owner('session', 6, { op: 'read' })).snapshot).toBe(visible)
+      expect(!!(await service.sidebar({ id, op: 'read' })).page).toBe(visible)
+      expect(!!(await service.owner('session', 6, { op: 'read' })).page).toBe(visible)
     })
 })

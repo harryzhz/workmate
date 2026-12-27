@@ -1,4 +1,5 @@
 export const PROGRAM_FENCE = 'workmate-live-jsx'
+export const PAGE_FORMAT = 'html-sandbox-v1'
 
 export function liveRequest(text: string) {
   const prefix = /^(?:[ \t]*[\r\n])* {0,3}(?:\/page(?=\s|$)|(?:交互页|交互演示)[：:])/iu.exec(text)
@@ -17,7 +18,6 @@ export type Control = { id: string; label: string; disabled: boolean } & (
   { kind: 'button'; primary?: boolean; selected?: boolean } |
   { kind: 'number' | 'range'; min: number; max: number; step: number; value: number; unit?: string }
 )
-export interface LiveAction { id: string; value?: number }
 export interface LiveSnapshot { tree: LiveNode; summary: string }
 export interface LiveResponse {
   watch?: string
@@ -26,21 +26,15 @@ export interface LiveResponse {
   share?: string
   ended?: boolean
   snapshot?: LiveSnapshot
-  cursor?: string
+  page?: { format: typeof PAGE_FORMAT; html: string; expires: number }
   unavailable?: boolean
   error?: string
-  retryAfterMs?: number
 }
 
 export function validInput(c: Control, value: unknown): value is number {
   if (c.kind === 'button' || typeof value !== 'number' || !Number.isFinite(value)) return false
   const steps = (value - c.min) / c.step
   return value >= c.min && value <= c.max && Math.abs(steps - Math.round(steps)) < 1e-7
-}
-
-export function controlsOf(tree: LiveNode): Control[] {
-  if (typeof tree === 'string') return []
-  return tree.control ? [tree.control] : tree.children.flatMap(controlsOf)
 }
 
 // Previously published programs sometimes include the current readout in the label.

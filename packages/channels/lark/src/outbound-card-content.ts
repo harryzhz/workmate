@@ -1,3 +1,4 @@
+import { publicReplyBlocks, trimReplyEdges, type ReplyBlockOptions } from '@workmate/live'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 
@@ -9,6 +10,8 @@ export interface OutboundMessageContentRecord {
   readonly botId?: string
   readonly chatId?: string
   readonly text: string
+  /** Absent on legacy records whose adjacent fields were deduplicated before projection. */
+  readonly sanitizedV?: number
   readonly updatedAtMs: number
 }
 
@@ -17,7 +20,11 @@ export interface OutboundMessageContentStore {
   recall(messageId: string, botId: string, chatId: string): void
   isRecalled(messageId: string): boolean
   recalledIds(messageIds: readonly string[]): ReadonlySet<string>
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string>
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string>
 }
 
 const PLACEHOLDER_LINE_PATTERNS: readonly RegExp[] = [
@@ -69,25 +76,61 @@ export function isFeishuCardPlaceholderText(text: string): boolean {
 }
 
 function extractTextObject(value: unknown): string {
-  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'string') return value
   const rec = asRecord(value)
   if (!rec) return ''
-  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content.trim()
-  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text.trim()
+  if (typeof rec.content === 'string' && rec.content.trim()) return rec.content
+  if (typeof rec.text === 'string' && rec.text.trim()) return rec.text
   return ''
 }
 
-function pushFragment(chunks: string[], raw: string): void {
-  const normalized = raw.replace(/\r\n/g, '\n').trim()
-  if (!normalized) return
-  if (PURE_SEPARATOR_PATTERN.test(normalized)) return
-  if (isPlaceholderLine(normalized)) return
-  if (normalized === '(空回复)') return
-  if (chunks[chunks.length - 1] === normalized) return
-  chunks.push(normalized)
+// A caller projecting raw JSON must be able to leave all fields untouched if
+// the only fences were public examples (including four-space code blocks).
+function projectHistoryBlocks(blocks: string[], options?: ReplyBlockOptions): string[] {
+  const visible = publicReplyBlocks(blocks, options)
+  return visible === blocks || visible[0] === blocks.join('\n') ? blocks : visible
 }
 
-function collectElementFragments(node: unknown, chunks: string[]): void {
+// Only the shared scanner knows whether a marker is inside an example or
+// follows its closing line. Allow it to recover old, deduplicated fields here.
+export function cleanHistoryText(text: string, deduplicatedMarkers = true): string {
+  if (!/[`~]/.test(text)) return text
+  const blocks = text.split(/\r?\n\r?\n/)
+  const visible = projectHistoryBlocks(blocks, { deduplicatedMarkers })
+  return visible === blocks ? text : visible.join('\n\n')
+}
+
+// Keep native boundaries distinct from double newlines inside a single field.
+// Only the latter can be evidence of an embedded, previously deduplicated cache.
+export function cleanHistoryBlocks(blocks: string[]): string[] {
+  if (!blocks.some(text => /[`~]/.test(text))) return blocks
+  if (!blocks.some(text => /\r?\n\r?\n/.test(text))) return projectHistoryBlocks(blocks)
+  const parts: string[] = []
+  const embeddedBreaks = new Set<number>()
+  for (const block of blocks) {
+    const fields = block.split(/\r?\n\r?\n/)
+    for (const [index, field] of fields.entries()) {
+      if (index > 0) embeddedBreaks.add(parts.length - 1)
+      parts.push(field)
+    }
+  }
+  const visible = projectHistoryBlocks(parts, { embeddedBreaks })
+  return visible === parts ? blocks : visible
+}
+
+type CardPart = string | string[]
+
+function readableParts(parts: string[]): string[] {
+  const result: string[] = []
+  for (const raw of parts) {
+    const text = trimReplyEdges(raw.replace(/\r\n/g, '\n'))
+    if (!text || PURE_SEPARATOR_PATTERN.test(text) || isPlaceholderLine(text) || text === '(空回复)') continue
+    if (result.at(-1) !== text) result.push(text)
+  }
+  return result
+}
+
+function collectElementFragments(node: unknown, chunks: CardPart[]): void {
   if (!node) return
   if (Array.isArray(node)) {
     for (const item of node) {
@@ -120,23 +163,23 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   if (tag === 'markdown') {
     if (typeof rec.content === 'string') {
-      pushFragment(chunks, rec.content)
+      chunks.push(rec.content)
     }
     return
   }
 
   if (tag === 'plain_text' || tag === 'lark_md') {
-    pushFragment(chunks, extractTextObject(rec))
+    chunks.push(extractTextObject(rec))
     return
   }
 
   if (tag === 'div') {
-    pushFragment(chunks, extractTextObject(rec.text))
+    chunks.push(extractTextObject(rec.text))
     if (Array.isArray(rec.fields)) {
       for (const field of rec.fields) {
         const fieldRec = asRecord(field)
         if (fieldRec) {
-          pushFragment(chunks, extractTextObject(fieldRec.text))
+          chunks.push(extractTextObject(fieldRec.text))
         }
       }
     }
@@ -145,10 +188,10 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   if (tag === 'note') {
     if (Array.isArray(rec.elements)) {
-      const noteParts: string[] = []
+      const noteParts: CardPart[] = []
       collectElementFragments(rec.elements, noteParts)
       if (noteParts.length > 0) {
-        pushFragment(chunks, noteParts.join(' '))
+        chunks.push(noteParts.flat())
       }
     }
     return
@@ -171,7 +214,7 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
     if (headerRec) {
       const panelTitle = extractTextObject(headerRec.title)
       if (panelTitle) {
-        pushFragment(chunks, panelTitle)
+        chunks.push(panelTitle)
       }
     }
     if (Array.isArray(rec.elements)) {
@@ -189,11 +232,11 @@ function collectElementFragments(node: unknown, chunks: string[]): void {
 
   // Fallback for Schema 1.0 or custom nested containers
   if (typeof rec.content === 'string') {
-    pushFragment(chunks, rec.content)
+    chunks.push(rec.content)
   } else if (typeof rec.text === 'string') {
-    pushFragment(chunks, rec.text)
+    chunks.push(rec.text)
   } else if (rec.text && typeof rec.text === 'object') {
-    pushFragment(chunks, extractTextObject(rec.text))
+    chunks.push(extractTextObject(rec.text))
   }
   if (Array.isArray(rec.elements)) {
     collectElementFragments(rec.elements, chunks)
@@ -216,14 +259,14 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
   const card = asRecord(parsed)
   if (!card) return ''
 
-  const chunks: string[] = []
+  const chunks: CardPart[] = []
 
   const header = asRecord(card.header)
   if (header) {
     const title = extractTextObject(header.title)
-    if (title) pushFragment(chunks, title)
+    if (title) chunks.push(title)
     const subtitle = extractTextObject(header.subtitle)
-    if (subtitle) pushFragment(chunks, subtitle)
+    if (subtitle) chunks.push(subtitle)
   }
 
   const body = asRecord(card.body)
@@ -234,9 +277,14 @@ export function extractInteractiveCardMarkdown(rawCardContent: string): string {
     collectElementFragments(card.elements, chunks)
   }
 
-  const joined = stripCapabilityLinks(chunks.join('\n\n'))
+  // Do not merge notes, trim or deduplicate identical backticks before scanning.
+  const blocks = chunks.flat()
+  const visible = cleanHistoryBlocks(blocks)
+  const parts = visible === blocks
+    ? chunks.map(part => typeof part === 'string' ? part : readableParts(part).join(' '))
+    : visible
+  const joined = stripCapabilityLinks(readableParts(parts).join('\n\n'))
     .replace(/\n{3,}/g, '\n\n')
-    .trim()
 
   if (!joined) return ''
   if (joined.length <= OUTBOUND_CARD_TEXT_MAX_CHARS) return joined
@@ -257,7 +305,7 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
 
   record(entry: OutboundMessageContentRecord): void {
     const messageId = entry.messageId?.trim()
-    const rawText = stripCapabilityLinks(entry.text.trim())
+    const rawText = stripCapabilityLinks(trimReplyEdges(entry.text))
     if (!messageId || !rawText) return
     const previous = this.entries.get(messageId)
     if (previous && (!previous.text || previous.botId !== entry.botId ||
@@ -293,7 +341,11 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
     }
   }
 
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     for (const rawId of messageIds) {
       const id = rawId?.trim()
@@ -304,6 +356,7 @@ export class InMemoryOutboundMessageContentStore implements OutboundMessageConte
         this.entries.delete(id)
         this.entries.set(id, cached)
         result.set(id, cached.text)
+        if ((cached.sanitizedV ?? 0) >= 1) onSanitized?.(id)
       }
     }
     return result
@@ -334,6 +387,7 @@ export function recordOutboundCardMessage(
       botId: input.botId,
       ...(input.chatId ? { chatId: input.chatId } : {}),
       text,
+      sanitizedV: 1,
       updatedAtMs: Date.now(),
     })
   } catch (err) {
@@ -369,9 +423,10 @@ export function backfillInteractiveHistoryMessages<
     }
   }
   if (missingIds.length === 0) return [...messages]
+  const sanitized = new Set<string>()
   let cached: ReadonlyMap<string, string>
   try {
-    cached = store.getMany(missingIds, chatId)
+    cached = store.getMany(missingIds, chatId, id => sanitized.add(id))
   } catch (err) {
     // Non-critical cache lookup: degrade gracefully to Feishu's original text.
     onWarn?.(
@@ -386,6 +441,8 @@ export function backfillInteractiveHistoryMessages<
       return msg
     }
     const resolved = cached.get(msg.messageId)
-    return resolved ? { ...msg, text: stripCapabilityLinks(resolved) } : msg
+    if (!resolved) return msg
+    const text = cleanHistoryText(resolved, !sanitized.has(msg.messageId))
+    return { ...msg, text: stripCapabilityLinks(text) }
   })
 }

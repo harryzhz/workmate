@@ -4,7 +4,7 @@ import type { LiveResponse, LiveSnapshot } from '@workmate/live'
 import { isLoopbackOrigin } from '../session-handoff.js'
 import { parseViewerTicketV2ExpiryMs, signScopedViewerTicketV2, verifyScopedViewerTicketV2 } from '../session-viewer.js'
 import { resolveCanonicalTopicAnchor } from '../topics/topic-service.js'
-import type { Answer, AnswerRepository } from './repository.js'
+import { isLegacyAnswer, type Answer, type AnswerRepository } from './repository.js'
 
 const DOMAIN = 'workmate-live-follow:v1:'
 const TTL = 30 * 60_000
@@ -66,7 +66,7 @@ export class LiveFollow {
   }
 
   offer(msg: InboundLarkMessage, a: Answer, route?: LiveRoute) {
-    if (!this.host.policy || !a.group || !msg.senderOpenId || msg.localBusSynthetic ||
+    if (!isLegacyAnswer(a) || !this.host.policy || !a.group || !msg.senderOpenId || msg.localBusSynthetic ||
         route?.sessionMode !== 'thread' || route.replyMode === 'chat') return
     if (msg.threadId ? !msg.rootId || !/^omt_.+/.test(msg.threadId) : route.replyMode !== 'new-topic') return
     const root = resolveCanonicalTopicAnchor({ ...msg, replyMode: route.replyMode })?.rootMessageId
@@ -76,7 +76,7 @@ export class LiveFollow {
     if (!audience) return
     const subject = JSON.stringify([a.id, audience])
     const ticket = signScopedViewerTicketV2(this.host.policy.secret(), DOMAIN, subject, { ttlMs: TTL })
-    const expires = parseViewerTicketV2ExpiryMs(ticket)!
+    const expires = Math.min(a.expires, parseViewerTicketV2ExpiryMs(ticket)!)
     return {
       ticket,
       publish: (receipts: SendLarkReplyResult[]) => {
@@ -91,7 +91,7 @@ export class LiveFollow {
 
   private valid(entry: Scope, a = this.host.repo.read(entry.id), ticket = entry.ticket) {
     const policy = this.host.policy
-    if (!policy || !a || !a.group || Date.now() >= entry.expires) return false
+    if (!policy || !a || !isLegacyAnswer(a) || !a.group || Date.now() >= entry.expires) return false
     return this.audience(a, entry.root, entry.author) === entry.audience &&
       verifyScopedViewerTicketV2(policy.secret(), DOMAIN, JSON.stringify([entry.id, entry.audience]), ticket)
   }
@@ -182,20 +182,23 @@ export class LiveFollow {
     const entry = this.entries.get(target.id)
     const answer = this.host.repo.read(target.id)
     if (!entry || !answer || !this.valid(entry, answer)) return
+    const expires = Math.min(page.anchor.expires, entry.expires)
     const candidateView = (candidate: unknown, op: 'preview' | 'read'): LiveResponse => {
       const choice = page.next
       if (!choice || choice.key !== candidate) return { next: choice?.key }
       if (op === 'read' && choice !== page.preview) return { next: choice.key }
       const next = this.host.repo.read(choice.id)
-      if (!next || !this.host.admitted(next)) return {}
+      const targetEntry = this.entries.get(choice.id)
+      if (!targetEntry || !next || !isLegacyAnswer(next) || !this.valid(targetEntry, next)) return {}
+      const lease = Math.min(page.anchor.expires, targetEntry.expires)
       const snapshot = { tree: next.tree, summary: '' }
       if (op === 'preview') {
         page.preview = choice
-        return { snapshot }
+        return { snapshot, expires: lease }
       }
-      return this.openChoice(page, choice, snapshot)
+      const result = this.openChoice(page, choice, snapshot)
+      return result.snapshot ? { ...result, expires: lease } : result
     }
-    return { answer, next: page.next?.key, candidateView, valid: () => this.pages.get(key) === page &&
-      this.valid(page.anchor) && this.valid(entry) && (body.view === undefined || body.view === page.current?.key) }
+    return { answer, next: page.next?.key, candidateView, expires }
   }
 }

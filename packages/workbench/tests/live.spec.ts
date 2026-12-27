@@ -12,9 +12,16 @@ const bot = { id: 'test', enabled: true, groupAccessMode: 'all_joined', experime
 const id = 'test-session'
 
 describe('Live admission and delivery', () => {
-  it('only offers the data contract on enabled direct turns and scopes it to the bound session', () => {
+  it('offers only the sandbox contract on admitted turns without exposing legacy scope', () => {
     const hint = liveReminder(bot, id, 'mention')
-    expect(hint).toContain(liveScope(bot, id))
+    expect(hint?.match(/```workmate-page/g)).toHaveLength(1)
+    expect(hint).toMatch(/<style>.*主体.*顶层.*<script>/)
+    expect(hint).toMatch(/省略 xmlns 和注释.*模块、动态加载/)
+    for (const token of ['完整解答问题', '--wm-accent', 'wm:themechange', '320px', '48 KiB', '禁止外链']) {
+      expect(hint).toContain(token)
+    }
+    expect(hint).not.toMatch(/workmate-live|workmate-history|JSX/)
+    expect(hint).not.toContain(liveScope(bot, id))
     expect(hint).not.toContain(id)
     expect(liveReminder(bot, id, 'peer-collab')).toEqual(hint)
     expect(liveScope(bot, id)).not.toBe(liveScope(bot, 'other'))
@@ -77,10 +84,12 @@ describe('Live admission and delivery', () => {
   })
 
   it.each([
+    { parts: ['```workmate-pa', 'ge v=2\nprivate'], protected: true },
+    { parts: ['```workmate-page\n<button>private</button>\n```'], protected: true },
     { parts: ['```workmate-live-j', 'sx v=2\nprivate'], protected: true },
     { parts: ['```workmate-live', '-jsx\nprivate'], protected: true },
     { parts: ['```workmate-live-jsx\nprivate'], protected: true },
-    { parts: ['```workmate-live\nprivate\n```'], protected: false },
+    { parts: ['```workmate-live\nprivate\n```'], protected: true },
     { parts: ['````md', '```workmate-live-j', 'sx v=2', '```', '````'], protected: false },
   ])('tracks the page boundary during completed recovery for $parts', async ({ parts, protected: protectedReply }) => {
     const events = [

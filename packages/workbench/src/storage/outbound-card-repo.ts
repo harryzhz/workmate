@@ -5,7 +5,9 @@ import {
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,
 } from '@workmate/channel-lark'
-import type { BridgeDatabase } from './database.js'
+import { trimReplyEdges } from '@workmate/live'
+import { sha256, type BridgeDatabase } from './database.js'
+import { ensureOutboundCardHash } from './migrations/043-outbound-card-sanitization.js'
 
 export const OUTBOUND_CARD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 export const OUTBOUND_CARD_MAX_ROWS = 5_000
@@ -22,6 +24,8 @@ export interface OutboundCardRepoOptions {
 interface OutboundCardRow {
   readonly message_id: string
   readonly text: string
+  readonly sanitized_v: number
+  readonly sanitized_hash: string | null
 }
 
 interface RecallScope { chatId: string; botId?: string }
@@ -70,14 +74,17 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
         ? Math.floor(options.pruneEveryWrites)
         : OUTBOUND_CARD_PRUNE_EVERY_WRITES
 
+    ensureOutboundCardHash(this.db)
     this.upsertStmt = this.db.prepare(
       `INSERT INTO outbound_card_contents (
-         message_id, bot_id, chat_id, text, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?)
+         message_id, bot_id, chat_id, text, updated_at_ms, sanitized_v, sanitized_hash
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(message_id) DO UPDATE SET
          bot_id = excluded.bot_id,
          chat_id = COALESCE(excluded.chat_id, outbound_card_contents.chat_id),
          text = excluded.text,
+         sanitized_v = excluded.sanitized_v,
+         sanitized_hash = excluded.sanitized_hash,
          updated_at_ms = excluded.updated_at_ms
        WHERE outbound_card_contents.text <> ''
          AND outbound_card_contents.bot_id = excluded.bot_id
@@ -90,7 +97,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       `INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
        VALUES (?, ?, ?, '', ?)
        ON CONFLICT(message_id) DO UPDATE SET
-         text = '', bot_id = excluded.bot_id, chat_id = excluded.chat_id, updated_at_ms = excluded.updated_at_ms
+         text = '', sanitized_v = 0, sanitized_hash = NULL, bot_id = excluded.bot_id, chat_id = excluded.chat_id,
+         updated_at_ms = excluded.updated_at_ms
        WHERE outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id`,
     )
     this.isRecalledStmt = this.db.prepare(
@@ -116,7 +124,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void {
     if (!this.db.isOpen) return
     const messageId = entry.messageId?.trim()
-    const rawText = stripCapabilityLinks(entry.text.trim())
+    const rawText = stripCapabilityLinks(trimReplyEdges(entry.text))
     if (!messageId || !rawText) return
 
     const botId = entry.botId?.trim() || 'unknown'
@@ -129,7 +137,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       ? Math.floor(entry.updatedAtMs)
       : Date.now()
 
-    this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs)
+    const version = entry.sanitizedV ?? 0
+    this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs, version, version >= 1 ? sha256(text) : null)
     this.afterWrite(updatedAtMs)
   }
 
@@ -157,7 +166,11 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     }
   }
 
-  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
+  getMany(
+    messageIds: readonly string[],
+    chatId?: string,
+    onSanitized?: (messageId: string) => void,
+  ): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     if (!this.db.isOpen || messageIds.length === 0) return result
 
@@ -176,7 +189,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       const placeholders = batch.map(() => '?').join(', ')
       const rows = this.db
         .prepare(
-          `SELECT message_id, text
+          `SELECT message_id, text, sanitized_v, sanitized_hash
              FROM outbound_card_contents
             WHERE message_id IN (${placeholders}) AND (? IS NULL OR chat_id = ?)`,
         )
@@ -184,6 +197,10 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       for (const row of rows) {
         if (row.message_id && row.text) {
           result.set(row.message_id, stripCapabilityLinks(row.text))
+          // A legacy PATCH can replace text without touching the newer columns.
+          if (onSanitized && row.sanitized_v >= 1 && row.sanitized_hash === sha256(row.text)) {
+            onSanitized(row.message_id)
+          }
         }
       }
     }

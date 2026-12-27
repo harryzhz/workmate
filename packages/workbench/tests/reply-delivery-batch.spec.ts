@@ -10,7 +10,7 @@ import type {
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
 import { LiveService } from '../src/live/service.js'
-import * as pageSandbox from '../src/live/sandbox.js'
+import * as pageSandbox from '../src/live/page-sandbox.js'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
@@ -256,8 +256,8 @@ function pageMessage(seq: number, text: string, interrupted = false) {
 }
 
 const pageConclusion = pageMessage(2, [
-  '公开结论', '```workmate-live-jsx',
-  'function view(s){return <button id="go" onClick={()=>s.n++}>点我</button>}', '```',
+  '公开结论', '```workmate-page',
+  '<button>点我</button><script>document.querySelector("button").addEventListener("click", e => { e.target.textContent = "已点" })</script>', '```',
 ].join('\n'))
 
 function pageEventStream(events: SessionEvent[] = []) {
@@ -335,7 +335,7 @@ async function collectAutomaticReply(
   })
   const content = await h.hydrator.buildBatchPrompt(bot, transport, batchItems, effectiveDecision, false, undefined, sessionId)
   const prompt = JSON.stringify(content)
-  expect(prompt).toContain('workmate-live-jsx')
+  expect(prompt).toContain('workmate-page')
   for (const item of batchItems) expect(prompt).toContain(item.decision.userText)
   const replyText = path === 'submit'
     ? await runTurnAndCollectReply(ctx, agent, content, hooks)
@@ -391,7 +391,7 @@ describe.each(replyPaths)('automatic page reply via %s', path => {
     const sent = JSON.stringify(send.mock.calls)
     expect(sent).toContain(ordinary ? '新结论' : '公开结论')
     expect(sent.includes('接管会话')).toBe(ordinary)
-    expect(sent).not.toMatch(/workmate-live-jsx|function view|打开交互页/)
+    expect(sent).not.toMatch(/workmate-page|<script>|<button>|打开交互页/)
   })
 })
 
@@ -402,7 +402,7 @@ function mergedQuestions(useCard: boolean) {
 function expectProtectedBatch(h: ReturnType<typeof mergedQuestions>, useCard: boolean, target = h.latestItem) {
   expect(h.prepare).not.toHaveBeenCalled()
   expect(h.url).not.toHaveBeenCalled()
-  expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/接管会话|sessions\/|ticket=|workmate-live-jsx|function view|打开交互页/)
+  expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/接管会话|sessions\/|ticket=|workmate-page|<script>|<button>|打开交互页/)
   const payload = h.send.mock.calls.at(-1)![0]
   expect(payload).toMatchObject({ chatId: target.msg.chatId, replyToMessageId: target.msg.messageId,
     replyMode: target.decision.replyMode })
@@ -436,7 +436,7 @@ async function persistedMergedPage(h: ReturnType<typeof mergedQuestions>) {
   await collectAutomaticReply(h, 'submit', pageSession())
   const saved = new Map(vi.mocked(h.host.store.upsertPendingTurn).mock.calls.map(([turn]) => [turn.id, turn]))
   const turns = h.batchItems.map(item => saved.get(item.activeTurn.id)!)
-  expect(JSON.stringify(turns)).not.toMatch(/workmate-live-jsx|function view/)
+  expect(JSON.stringify(turns)).not.toMatch(/workmate-page|<script>|<button>/)
   return turns
 }
 
@@ -485,9 +485,9 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
   const { host, acquired, effectiveDecision, latestItem, bot, transport } = h
   const dir = mkdtempSync(join(tmpdir(), 'wm-page-reload-'))
   const store = new LarkBridgeStore(dir)
-  const evaluate = vi.spyOn(pageSandbox, 'evaluateLive')
+  const validate = vi.spyOn(pageSandbox, 'validatePage')
   onTestFinished(() => {
-    evaluate.mockRestore()
+    validate.mockRestore()
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -519,7 +519,7 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
   })
   const routing = { resolveDecisionForMessage: () => effectiveDecision }
   const recover = new TurnRecoveryCoordinator(host, h.registry, h.hydrator, h.delivery, routing as never, vi.fn())
-  return { ...h, store, recover, liveAnswers, evaluate, preparePage, started, emit, runtime: { agent, ctx, listeners } }
+  return { ...h, store, recover, liveAnswers, validate, preparePage, started, emit, runtime: { agent, ctx, listeners } }
 }
 
 type ReloadFixture = ReturnType<typeof reloadFixture>
@@ -659,19 +659,19 @@ describe.each([true, false])('hot reload before page detection (card %s)', useCa
       const body = JSON.stringify(useCard ? payload.card : payload.post)
       expect(body).toContain(ordinary ? '普通结论' : '公开结论')
       expect(body).toContain('合成署名')
-      expect(body).not.toMatch(/workmate-live-jsx|function view/)
+      expect(body).not.toMatch(/workmate-page|<script>|<button>/)
       expect(h.url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
       expect(body.includes('接管会话')).toBe(ordinary)
       if (!ordinary) expect(JSON.stringify(payload)).not.toMatch(/sessions\/|ticket=/)
       expect.soft(h.preparePage).toHaveBeenCalledTimes(single ? 1 : 0)
-      expect.soft(h.evaluate).toHaveBeenCalledTimes(single ? 1 : 0)
+      expect.soft(h.validate).toHaveBeenCalledTimes(single ? 1 : 0)
       expect.soft(body.includes('打开交互页')).toBe(single)
       const rows = h.store.db.prepare('SELECT id FROM live_answers').all()
       expect(rows).toHaveLength(single ? 1 : 0)
       if (single) {
         const id = String(rows[0]!.id)
         expect(body).toContain(id)
-        expect((await h.liveAnswers.sidebar({ op: 'read', id })).snapshot).toBeDefined()
+        expect((await h.liveAnswers.sidebar({ op: 'read', id })).page?.html).toContain('<button>点我</button>')
       }
     })
 })

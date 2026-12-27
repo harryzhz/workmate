@@ -172,7 +172,7 @@ export interface BridgeDatabaseOptions {
   readonly migrations?: readonly SqlMigration[]
 }
 
-function sha256(text: string): string {
+export function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 

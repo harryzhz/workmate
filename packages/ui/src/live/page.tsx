@@ -15,14 +15,18 @@ function mount() {
         --dsw-alias-bg-base: Canvas;
         --dsw-alias-label-primary: CanvasText;
         --dsw-alias-state-success-primary: AccentColor;
-        --dsw-alias-border-focus: Highlight;
+        --dsw-alias-state-business-primary: color-mix(in srgb, LinkText 65%, CanvasText);
+        --dsw-alias-border-focus: var(--dsw-alias-state-business-primary);
         --dsw-alias-label-secondary: color-mix(in srgb, CanvasText 68%, Canvas);
         --dsw-alias-border-l2: color-mix(in srgb, CanvasText 16%, Canvas);
         --dsw-font-family: system-ui, sans-serif;
       }
       body { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
         font: 14px/1.55 var(--dsw-font-family); margin: 0; }
-      main { padding: clamp(12px, 3vw, 40px); max-width: 800px; margin-inline: auto; }
+      main { --page-inset: clamp(12px, 2vw, 32px); padding: var(--page-inset); }
+      main .wm-sandbox iframe {
+        min-height: clamp(180px, calc(100dvh - 2 * var(--page-inset) - 40px), 2400px);
+      }
       ${LIVE_CSS}
     `}</style>
     <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />

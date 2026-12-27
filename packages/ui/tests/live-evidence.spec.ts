@@ -5,7 +5,6 @@ import { expect, it, vi } from 'vitest'
 import { LivePanel } from '../src/live/LivePanel.js'
 
 vi.mock('../src/live/ForecastChart.js', () => ({ ForecastChart: () => null }))
-vi.mock('../src/components/fields.js', () => ({ CountSegmentedSwitch: () => null }))
 
 const plan = { v: 1, scope: 'ab12ab12ab12ab12', at: '11:35', backlog: 60000, perGroup: 100,
   inflow: 30, minutes: 10, groups: 2, cap: null }
@@ -54,86 +53,38 @@ const cases = [
   { question: pair + measured(24) + measured(26) + '前两组作废。', times: ['11:24', '11:26'] },
 ]
 
-it('uses only surviving evidence in playback, handover, clipboard and PNG', async () => {
+it('shows only surviving user evidence in the read-only history', async () => {
   const win = createWindow('<html><body><main></main></body></html>')
-  const writeText = vi.fn(async (_text: string) => {})
-  const painted: string[] = []
-  const download = vi.fn()
   vi.stubGlobal('window', win)
   vi.stubGlobal('document', win.document)
-  vi.stubGlobal('navigator', { userAgent: 'test', clipboard: { writeText } })
-  vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }))
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  // Observe actual drawing calls and browser destinations, without replacing the exporter.
-  const create = document.createElement.bind(document)
-  vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
-    const node = create(tag)
-    if (tag === 'canvas') Object.defineProperties(node, {
-      getContext: { value: () => ({
-        fillRect() {}, measureText: (s: string) => ({ width: s.length * 25 }),
-        fillText: (s: string) => painted.push(s),
-      }) },
-      toDataURL: { value: () => 'data:image/png,' },
-    })
-    if (tag === 'a') Object.defineProperty(node, 'click', { value: download })
-    return node
-  })
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.querySelector('main')!)
-  async function click(label: string) {
-    const button = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.trim() === label)
-    expect(button, label).toBeDefined()
-    await act(async () => button!.click())
-  }
-  async function checkExport(at?: string) {
-    await click('用这版做交接单')
-    const handover = document.querySelector('.wm-live-paper')!.textContent!
-    painted.length = 0
-    writeText.mockClear()
-    download.mockClear()
-    await click('复制文字')
-    await click('保存图片')
-    expect(writeText).toHaveBeenCalledTimes(1)
-    expect(download).toHaveBeenCalledTimes(1)
-    expect(painted[0]).toBe('WorkMate 交互页')
-    for (const output of [handover, writeText.mock.calls[0]![0], painted.join('')]) {
-      for (const point of points) {
-        expect(output.includes(point.at)).toBe(point.at === at)
-        expect(output.includes(point.backlog.toLocaleString('en-US'))).toBe(point.at === at)
-      }
-      expect(output).not.toContain('37,000')
-      expect(output.includes('用户提供')).toBe(!!at)
-      if (!at) expect(output).toContain('没有可用的历史采样')
-    }
-  }
   try {
     for (const { question, times } of cases) {
       const answer = readLiveAnswer(raw, question)!
       expect(answer.plan).toEqual(plan)
       expect(answer.history.map(p => p.at), question).toEqual(times)
-      await act(async () => root.render(createElement(LivePanel, {
-        key: question, answer, identity: question, quote: () => false,
-      })))
+      await act(async () => root.render(createElement(LivePanel, { answer })))
+      const panel = document.querySelector('.wm-live')!
+      expect(panel.querySelectorAll('button, input, select, textarea, [contenteditable]')).toHaveLength(0)
+      const history = panel.querySelector('.wm-forecast-history')
       if (!times.length) {
-        expect(document.querySelector('.wm-live')!.textContent).not.toContain('回看历史')
-        expect(document.querySelector('.wm-replay')).toBeFalsy()
-        await checkExport()
+        expect(history).toBeFalsy()
         continue
       }
-      for (const at of times) {
-        await click('回看历史')
-        if (times.length > 1) await click(at)
-        const replay = document.querySelector('.wm-replay')!
-        expect(replay.querySelector('strong')!.textContent).toContain(at)
-        expect(replay.textContent).toContain('用户提供')
-        expect(replay.textContent).toContain(points.find(point => point.at === at)!.backlog.toLocaleString('en-US'))
-        for (const point of points) expect(replay.textContent!.includes(point.at)).toBe(times.includes(point.at))
-        await checkExport(at)
-      }
+      expect(history!.textContent).toContain('用户提供')
+      const rows = Array.from(history!.querySelectorAll('li'))
+      expect(rows).toHaveLength(times.length)
+      times.forEach((at, index) => {
+        const text = rows[index]!.textContent
+        expect(text).toContain(at)
+        expect(text).toContain(points.find(point => point.at === at)!.backlog.toLocaleString('en-US'))
+        expect(text).not.toContain('37,000')
+      })
     }
   } finally {
     await act(async () => root.unmount())
-    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }
 })

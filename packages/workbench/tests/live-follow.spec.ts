@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { legacyAnswer } from './legacy-live-fixture.js'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import { BridgeDatabase } from '../src/storage/database.js'
@@ -10,7 +11,9 @@ import { verifyScopedViewerTicketV2 } from '../src/session-viewer.js'
 
 const threadId = 'omt_demo'
 const rootId = 'root'
-const code = (seq: number) => `function view(s){s.n??=${seq}; return <button id="go" onClick={()=>s.n++}>第{s.n}题</button>}`
+const code = (seq: number) => `<button>第${seq}题</button><script>
+  const go = document.querySelector("button"); go.addEventListener("click", () => { go.textContent = "下一题" })
+</script>`
 
 const footer = {
   bot: { replyFooterEnabled: true, replyFooterSignature: true, replyFooterModel: true,
@@ -60,6 +63,7 @@ function fixture(legacy = false) {
     expect(ticket).toBeUndefined()
     // Exercise existing in-process subscriptions separately from the new delivery policy.
     if (legacy && id) {
+      legacyAnswer(db, id)
       const answer = new AnswerRepository(db).read(id)!
       const offer = service.follow.offer(msg, answer, { replyMode: seq === 1 ? 'new-topic' : 'reply', sessionMode: 'thread' })
       offer?.publish([delivery.sent])
@@ -79,12 +83,11 @@ it.each([rootId, 'result-1-0'])('honors a partner recall of %s for every page re
   const request = { id: first.id, op: 'read' }
   const { watch } = await open(first)
   expect(watch).toBeTruthy()
-  const { cursor } = await service.sidebar({ id: first.id, op: 'act', action: 'go' })
-  expect(cursor).toBeTruthy()
+  expect((await service.sidebar({ id: first.id, op: 'check' })).expires).toBeGreaterThan(Date.now())
   const cards = new OutboundCardRepo(db)
   cards.recall(id, 'second-partner', 'room')
   service.revoke('second-partner', id)
-  expect((await service.sidebar({ ...request, cursor })).unavailable).toBe(true)
+  expect((await service.sidebar({ ...request, op: 'check' })).unavailable).toBe(true)
   expect((await service.sidebar({ op: 'read', watch })).ended).toBe(true)
   expect((await service.sidebar({ op: 'share', watch })).share).toBeUndefined()
   expect((await open(first)).watch).toBeUndefined()
@@ -97,16 +100,17 @@ it.each([rootId, 'result-1-0'])('honors a partner recall of %s for every page re
   expect((await fresh.sidebar(request)).unavailable).toBe(true)
 })
 
-it.each(['anchor', rootId, 'result-1-1'])('rechecks %s during a pending action even without a recall callback', async id => {
+it.each(['anchor', rootId, 'result-1-1'])('rechecks %s on a heartbeat even without a recall callback', async id => {
   const { service, publish, db, host } = fixture()
   const page = await publish(1, { text: '正文'.repeat(3800),
     source: { messageId: 'question', replyAnchorMessageId: 'anchor', threadId, rootId } })
   expect(page.calls.map(part => part.replyToMessageId)).toEqual(['anchor', rootId, rootId])
-  const pending = service.sidebar({ id: page.id, op: 'act', action: 'go' })
+  const check = () => service.sidebar({ id: page.id, op: 'check' })
+  expect(await check()).toEqual({ expires: expect.any(Number) })
   new OutboundCardRepo(db).recall(id, 'second-partner', 'room')
-  expect((await pending).unavailable).toBe(true)
+  expect((await check()).unavailable).toBe(true)
   expect((await new LiveService(host).owner('session', 1, { op: 'read' })).unavailable).toBe(true)
-  expect((await service.sidebar({ id: page.id, op: 'read' })).snapshot).toBeUndefined()
+  expect((await service.sidebar({ id: page.id, op: 'read' })).page).toBeUndefined()
 })
 
 it.each(['anchor', 'question', 'result-1-0', 'result-1-1', 'result-1-2'])(
@@ -165,7 +169,7 @@ it.each(['other group', 'other private partner'])('ignores a recall from another
     text: '已送达', updatedAtMs: Date.now() })
   cards.recall('result-2-0', partner, chat)
   service.revoke(partner, 'result-2-0', chat)
-  expect((await service.sidebar({ id: page.id, op: 'read' })).snapshot).toBeDefined()
+  expect((await service.sidebar({ id: page.id, op: 'read' })).page).toBeDefined()
 })
 
 it('follows only future confirmed demos in the original conversation, never prior text or credentials', async () => {
@@ -206,8 +210,9 @@ it('follows only future confirmed demos in the original conversation, never prio
   expect(shared).toEqual({ share: next.id })
   expect((await open({ id: shared.share })).watch).toBeUndefined()
   const act = await service.sidebar({ op: 'act', action: 'go', watch, view: preview.next })
-  expect(JSON.stringify(act)).toContain('第11题')
-  expect(act.snapshot?.summary).toBe('')
+  expect(act.error).toBeTruthy()
+  expect(act.snapshot).toBeUndefined()
+  expect((await poll(preview.next)).snapshot).toEqual(active.snapshot)
   expect(JSON.stringify(await service.owner('session', 10, { op: 'read' }))).toContain('第10题')
   const reopen = await open(first)
   expect((await service.sidebar({ op: 'read', watch: reopen.watch })).next).toBeUndefined()
@@ -216,7 +221,7 @@ it('follows only future confirmed demos in the original conversation, never prio
 }, 15000)
 
 it.each(['disabled', 'guest', 'rotation', 'rebound', 'app', 'expired', 'revoked', 'restart'])(
-  'denies a stale subscription and pending operations after %s', async reason => {
+  'denies a stale subscription and heartbeats after %s', async reason => {
     const { service, publish, open, bot, binding, config, host } = fixture(true)
     const first = await publish(1)
     const { watch, expires } = await open(first)
@@ -226,7 +231,8 @@ it.each(['disabled', 'guest', 'rotation', 'rebound', 'app', 'expired', 'revoked'
     const view = (await read()).next
     expect(view).toBeTruthy()
     await service.sidebar({ op: 'read', watch, view })
-    const pending = service.sidebar({ op: 'act', action: 'go', watch, view })
+    const heartbeat = () => service.sidebar({ op: 'check', watch, view })
+    expect(await heartbeat()).toEqual({ expires })
     if (reason === 'disabled') bot.experimental.live = false
     if (reason === 'guest') config.guest = false
     if (reason === 'rotation') config.secret = randomBytes(32).toString('hex')
@@ -240,7 +246,7 @@ it.each(['disabled', 'guest', 'rotation', 'rebound', 'app', 'expired', 'revoked'
       expect((await fresh.sidebar({ op: 'read', watch })).ended).toBe(true)
       service.follow.invalidate(true)
     }
-    expect((await pending).snapshot).toBeUndefined()
+    expect(await heartbeat()).toMatchObject({ unavailable: true, ended: true })
     expect((await read()).ended).toBe(true)
     expect((await service.sidebar({ op: 'share', watch, view })).share).toBeUndefined()
     config.guest = bot.experimental.live = true
@@ -282,7 +288,7 @@ it('delivers complete Markdown in bounded posts, with one styled final link and 
   expect(posts.join('')).toContain('const n = 1')
   expect(posts.join('').match(/🌕/gu)).toHaveLength(5000)
   expect(posts.join('')).not.toMatch(/private|secret-body|launchToken|workmate-live-jsx|�/)
-  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('')
+  expect((await service.sidebar({ id, op: 'read' })).page?.html).toBe(code(1))
   service.revoke('partner', 'result-1-0')
   expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
 })
@@ -317,16 +323,16 @@ it.each(['rejected', 'unknown', 'cancel', 'recall'])(
     expect((await service.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
   }, 10000)
 
-it('retains the current cursor when a pending suggestion is replaced or recalled before viewing', async () => {
+it('retains the current snapshot when a pending suggestion is replaced or recalled before viewing', async () => {
   const { service, publish, open } = fixture(true)
   const first = await publish(1)
   const { watch } = await open(first)
   const other = await open(first)
   await publish(6)
   const view = (await service.sidebar({ op: 'read', watch })).next
-  await service.sidebar({ op: 'read', watch, view })
-  const { cursor } = await service.sidebar({ op: 'act', action: 'go', watch, view })
-  const read = () => service.sidebar({ op: 'read', watch, view, cursor })
+  const read = () => service.sidebar({ op: 'read', watch, view })
+  const { snapshot } = await read()
+  expect(snapshot).toBeDefined()
   const preview = (candidate?: string) => service.sidebar({ op: 'preview', watch, view, candidate })
   await publish(7)
   const seventh = (await read()).next
@@ -336,14 +342,14 @@ it('retains the current cursor when a pending suggestion is replaced or recalled
   expect(stale.ended).toBeUndefined()
   expect(stale.next).toBeTruthy()
   expect(stale.next).not.toBe(seventh)
-  expect((await read()).cursor).toBe(cursor)
+  expect((await read()).snapshot).toEqual(snapshot)
   service.revoke('partner', 'source-8')
   expect(await preview(stale.next)).toEqual({})
-  expect((await read()).cursor).toBe(cursor)
+  expect((await read()).snapshot).toEqual(snapshot)
   await publish(9)
   const ninth = (await read()).next
   expect(JSON.stringify((await preview(ninth)).snapshot)).toContain('第9题')
-  expect((await read()).cursor).toBe(cursor)
+  expect((await read()).snapshot).toEqual(snapshot)
   await publish(10)
   const selected = await service.sidebar({ op: 'read', watch, view: ninth })
   expect(JSON.stringify(selected.snapshot)).toContain('第9题')
@@ -355,14 +361,14 @@ it('retains the current cursor when a pending suggestion is replaced or recalled
   expect((await service.sidebar({ op: 'read', watch: other.watch })).snapshot).toBeDefined()
 }, 12000)
 
-it('rechecks an in-flight preview without consuming the current view or cursor on a lost reply', async () => {
+it('rechecks an in-flight preview without consuming the current view on a lost reply', async () => {
   const { service, publish, open } = fixture(true)
   const { watch } = await open(await publish(1))
   await publish(2)
   const view = (await service.sidebar({ op: 'read', watch })).next
-  await service.sidebar({ op: 'read', watch, view })
-  const { cursor } = await service.sidebar({ op: 'act', action: 'go', watch, view })
-  const read = () => service.sidebar({ op: 'read', watch, view, cursor })
+  const read = () => service.sidebar({ op: 'read', watch, view })
+  const { snapshot } = await read()
+  expect(snapshot).toBeDefined()
   const preview = (candidate?: string) => service.sidebar({ op: 'preview', watch, view, candidate })
   const select = (candidate?: string) => service.sidebar({ op: 'read', watch, view, candidate })
 
@@ -372,7 +378,7 @@ it('rechecks an in-flight preview without consuming the current view or cursor o
   expect((await preview(third)).snapshot).toBeDefined()
   service.revoke('partner', 'source-3')
   expect(await select(third)).toEqual({})
-  expect((await read()).cursor).toBe(cursor)
+  expect((await read()).snapshot).toEqual(snapshot)
 
   await publish(4)
   const fourth = (await read()).next
@@ -385,11 +391,10 @@ it('rechecks an in-flight preview without consuming the current view or cursor o
   const selected = await select(fifth)
   expect(selected.watch).toBeTruthy()
   expect(selected.watch).not.toBe(watch)
-  // No new view mounted yet. A lost confirmation can be retried after another edit.
-  const edit = await service.sidebar({ op: 'act', action: 'go', watch, view, cursor })
-  expect(JSON.stringify(edit.snapshot)).toContain('第4题')
+  // No new view mounted yet. Retrying a lost confirmation leaves the source intact.
+  expect((await read()).snapshot).toEqual(snapshot)
   expect((await select(fifth)).watch).toBe(selected.watch)
-  expect((await service.sidebar({ op: 'read', watch, view, cursor: edit.cursor })).cursor).toBe(edit.cursor)
+  expect((await read()).snapshot).toEqual(snapshot)
   await service.sidebar({ op: 'leave', watch })
   expect((await read()).ended).toBe(true)
   const active = () => service.sidebar({ op: 'read', watch: selected.watch, view: fifth })
@@ -406,8 +411,9 @@ it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s b
   async reason => {
     const { service, publish, open } = fixture(true)
     const { watch } = await open(await publish(1))
-    const { cursor } = await service.sidebar({ op: 'act', watch, action: 'go' })
-    const read = () => service.sidebar({ op: 'read', watch, cursor })
+    const read = () => service.sidebar({ op: 'read', watch })
+    const { snapshot } = await read()
+    expect(snapshot).toBeDefined()
     await publish(2)
     const candidate = (await read()).next
     await service.sidebar({ op: 'preview', watch, candidate })
@@ -418,7 +424,7 @@ it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s b
     expect(stale.watch).toBeUndefined()
     expect(stale.ended).toBeUndefined()
     expect(stale.next).toBe((await read()).next)
-    expect((await read()).cursor).toBe(cursor)
+    expect((await read()).snapshot).toEqual(snapshot)
     await publish(4)
     expect((await read()).next).toBeTruthy()
   })
@@ -488,7 +494,7 @@ it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
     if (mode === 'stop' || mode === 'offline') expect(calls[1]!.signal?.aborted).toBe(true)
     if (mode === 'rejected') expect(JSON.stringify(calls[2]!.post)).toContain('交互页链接发送失败')
     const saved = await service.owner('session', 1, { op: 'read' })
-    expect(!!saved.snapshot).toBe(mode === 'success')
+    expect(!!saved.page).toBe(mode === 'success')
   })
 
 it('strips nested application links, local paths and loose viewer credentials before any part is sent', async () => {
@@ -503,7 +509,7 @@ it('strips nested application links, local paths and loose viewer credentials be
   expect(visible).not.toContain(loose)
   expect(visible).not.toContain('private')
   expect(visible).toContain('https://example.org/guide')
-  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('')
+  expect((await service.sidebar({ id, op: 'read' })).page?.html).toBe(code(1))
 })
 
 it('keeps new answers off existing watches and never issues a follow ticket for them', async () => {
@@ -513,17 +519,22 @@ it('keeps new answers off existing watches and never issues a follow ticket for 
   expect(answer.ticket).toBeUndefined()
   expect((await open(answer)).watch).toBeUndefined()
   const repo = new AnswerRepository(db)
-  const scope = repo.read(answer.id!)!
-  const legacy = service.follow.offer({ ...scope, messageId: rootId, senderOpenId: 'author' } as never,
-    scope, { sessionMode: 'thread', replyMode: 'new-topic' })!
+  const offer = (id: string) => {
+    const scope = repo.read(id)!
+    return service.follow.offer({ ...scope, messageId: rootId, senderOpenId: 'author' } as never,
+      scope, { sessionMode: 'thread', replyMode: 'new-topic' })
+  }
+  expect(offer(answer.id!)).toBeUndefined()
+  legacyAnswer(db, answer.id!)
+  const legacy = offer(answer.id!)!
   legacy.publish([answer.delivery.sent])
   const { watch } = await open({ id: answer.id, ticket: legacy.ticket })
   expect(watch).toBeTruthy()
   const next = await publish(2)
   expect(next.ticket).toBeUndefined()
   expect((await service.sidebar({ op: 'read', watch })).next).toBeUndefined()
-  expect((await service.sidebar({ op: 'read', id: next.id })).snapshot?.summary).toBe('')
-  expect((await service.sidebar({ op: 'preview', id: next.id })).snapshot).toBeUndefined()
+  expect((await service.sidebar({ op: 'read', id: next.id })).page?.html).toBe(code(2))
+  expect((await service.sidebar({ op: 'preview', id: next.id })).page).toBeUndefined()
 })
 
 it.each([
@@ -585,7 +596,7 @@ it('anchors a new topic at the main-stream quote, with one native button before 
   expect(sidebar.searchParams.get('mode')).toBe('sidebar-semi')
   expect(sidebar.searchParams.get('url')).toBe(url)
   expect(body.elements[3]!.content).toContain('📌 测试话题 · 测试署名 · 测试模型')
-  expect((await service.sidebar({ id, op: 'read' })).snapshot).toBeTruthy()
+  expect((await service.sidebar({ id, op: 'read' })).page?.html).toBe(code(1))
   service.revoke('partner', 'result-1-1')
   expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
 })
@@ -642,7 +653,7 @@ it.each([
   if (part === undefined) {
     const { id } = await pending
     expect(send).toHaveBeenCalledTimes(3)
-    expect((await service.sidebar({ id, op: 'read' })).snapshot).toBeDefined()
+    expect((await service.sidebar({ id, op: 'read' })).page?.html).toBe(code(2))
   } else {
     await expect(pending).rejects.toThrow()
     expect(send).toHaveBeenCalledTimes(part)
@@ -660,5 +671,46 @@ it.each(['group', 'p2p'])('allows unthreaded %s direct sends without a root rece
   const receipt = { chatId: msg.chatId, larkAppId: msg.larkAppId, messageId: 'reply' }
   expect(ready.delivered([{ ...receipt, rootId: 'quoted' }])).toBe(false)
   expect(ready.delivered([receipt])).toBe(true)
-  expect((await service.sidebar({ id: ready.entry.id, op: 'read' })).snapshot).toBeDefined()
+  expect((await service.sidebar({ id: ready.entry.id, op: 'read' })).page).toBeDefined()
+})
+
+it.each(['html-sandbox-v1', 'future-format'])(
+  'does not let a legacy watch cross a persisted format change to %s', async format => {
+    const { service, publish, open, db } = fixture(true)
+    const first = await publish(1)
+    const { watch } = await open(first)
+    const next = await publish(2)
+    const { next: candidate } = await service.sidebar({ watch, op: 'check' })
+    const preview = await service.sidebar({ watch, candidate, op: 'preview' })
+    expect(preview.snapshot).toBeDefined()
+    expect(preview.expires).toBeGreaterThan(Date.now())
+    const replace = (id: string) => db.prepare(
+      "UPDATE live_answers SET payload=json_set(payload, '$.format', ?, '$.html', ?) WHERE id=?",
+    ).run(format, code(2), id)
+    replace(next.id!)
+    expect(await service.sidebar({ watch, candidate, op: 'read' })).toEqual({})
+    expect(await service.sidebar({ watch, op: 'check' })).toEqual({ expires: expect.any(Number) })
+    expect((await open(next)).watch).toBeUndefined()
+    replace(first.id!)
+    expect((await service.sidebar({ watch, op: 'check' })).ended).toBe(true)
+    expect((await service.sidebar({ watch, op: 'share' })).share).toBeUndefined()
+    expect((await open(first)).watch).toBeUndefined()
+  })
+
+it('caps a legacy lease at the answer expiry and refuses a later heartbeat', async () => {
+  const { service, publish, open, db } = fixture()
+  const page = await publish(1)
+  const expires = Date.now() + 60_000
+  legacyAnswer(db, page.id!, { expires })
+  db.prepare('UPDATE live_answers SET expires=? WHERE id=?').run(expires, page.id!)
+  const scope = new AnswerRepository(db).read(page.id!)!
+  const offer = service.follow.offer({ ...scope, messageId: rootId, senderOpenId: 'author' } as never,
+    scope, { sessionMode: 'thread', replyMode: 'new-topic' })!
+  offer.publish([page.delivery.sent])
+  const grant = await open({ id: page.id, ticket: offer.ticket })
+  expect(grant).toEqual({ watch: expect.any(String), expires })
+  const check = () => service.sidebar({ watch: grant.watch, op: 'check' })
+  expect(await check()).toEqual({ expires })
+  vi.spyOn(Date, 'now').mockReturnValue(expires)
+  expect(await check()).toMatchObject({ ended: true, unavailable: true })
 })

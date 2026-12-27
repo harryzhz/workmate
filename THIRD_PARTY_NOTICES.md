@@ -8,8 +8,8 @@ WorkMate is built on top of open-source software, including:
 - Usage: Runtime kernel providing session persistence, plugin container (Cordis), Web/Desktop host transport, and base workspace shell.
 
 ## WorkMate Pages
-- Sucrase (MIT) compiles JSX in the isolated worker.
-- QuickJS, quickjs-emscripten-core and the single-file WebAssembly build (MIT) run generated programs.
+- parse5 and entities (MIT) parse page markup and HTML character references.
+- Acorn and acorn-walk (MIT) check JavaScript syntax and identify loop and function boundaries.
 - React and React DOM (MIT) render the standalone answer page.
 
 ## Feishu / Lark Node SDK (`@larksuiteoapi/node-sdk`)
