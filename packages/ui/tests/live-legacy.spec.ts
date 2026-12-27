@@ -44,7 +44,6 @@ it.each([
   installLiveAnswers({ inject: (_, install) => install({ uiConversation: { events: { register: events } } }), slots: {
     inject: (_, register) => { register() },
     register: (slot, component) => {
-      expect(slot.name).not.toBe('conversation.chat.node')
       if (slot.name !== 'conversation.chat.turnTail') return
       Tail = component
       face = (slot.inject as (id: string) => object)(sessionId)
@@ -76,7 +75,12 @@ it.each([
   }
   const refresh = () => act(async () => { win.dispatchEvent(new win.Event('focus')) })
   try {
-    expect(events).not.toHaveBeenCalled()
+    expect(events).toHaveBeenCalledTimes(1)
+    const preview = events.mock.calls[0]![0]
+    const step = { step: 1, turn: 1, status: 'running', blocks: [{ kind: 'text', text: '```workmate-live\n{}' }] }
+    const turn = { turn: 1, status: 'open', steps: [{ step: 1, data: new Map([['assistant-step', step]]) }] }
+    expect(preview.buildViewNode({ current: new Map(), start: { location: { turn } }, state: { attempt: 1 },
+      matches: [{ event: { type: 'assistant/live-chunk', data: { turn: 1, step: 1 } } }] })).toBeNull()
     for (const scope of [prior, current]) {
       const visible = await render(scope)
       expect(visible).toContain('历史推演')

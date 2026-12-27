@@ -714,3 +714,37 @@ it('caps a legacy lease at the answer expiry and refuses a later heartbeat', asy
   vi.spyOn(Date, 'now').mockReturnValue(expires)
   expect(await check()).toMatchObject({ ended: true, unavailable: true })
 })
+
+it('hands a pending Owner preview only the exact published answer after the final receipt', async () => {
+  const { service, publish } = fixture()
+  const body = { op: 'read', awaitPublication: true }
+  const delivered = vi.fn()
+  const pending = service.owner('session', 2, body).then(delivered)
+  expect((await service.owner('session', 2, { op: 'read' })).unavailable).toBe(true)
+  expect((await service.owner('session', 2, { ...body, op: 'check' })).unavailable).toBe(true)
+  await publish(1)
+  expect(delivered).not.toHaveBeenCalled()
+  await publish(2)
+  await pending
+  expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ page: expect.objectContaining({ html: code(2) }) }))
+})
+
+it('bounds publication waits, cancels them on disconnect, and rechecks permission at handoff', async () => {
+  const { service, publish, bot } = fixture()
+  const body = { op: 'read', awaitPublication: true }
+  const controller = new AbortController()
+  const aborted = service.owner('session', 1, body, controller.signal)
+  controller.abort()
+  expect((await aborted).unavailable).toBe(true)
+  const revoked = service.owner('session', 2, body)
+  await publish(2, { record: () => { bot.enabled = false } })
+  expect((await revoked).unavailable).toBe(true)
+  vi.useFakeTimers()
+  try {
+    const pending = Array.from({ length: 32 }, (_, i) => service.owner('session', 30 + i, body))
+    expect((await service.owner('session', 70, body)).unavailable).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect((await Promise.all(pending)).every(item => item.unavailable)).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  } finally { vi.useRealTimers() }
+})

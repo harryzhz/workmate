@@ -1,4 +1,4 @@
-import { parse, type AnyNode, type Expression } from 'acorn'
+import { parse, tokenizer, type AnyNode, type Expression } from 'acorn'
 import { fullAncestor } from 'acorn-walk'
 
 // No ambient browser globals. All other free identifiers are shadowed outside the
@@ -44,6 +44,31 @@ function permittedCall(name: string, call: AnyNode | undefined, member: AnyNode)
 
 function propertyName(key: AnyNode) {
   return key.type === 'Identifier' ? key.name : literal(key)
+}
+
+// Never run an unfinished script. Lexing can still reject a forbidden API
+// as soon as its identifier is delimited, even inside an unfinished expression.
+export function safeScriptPrefix(source: string, inspect: (value: string) => boolean) {
+  try {
+    let previous: string | undefined
+    for (const token of tokenizer(source, { ecmaVersion: 2022 })) {
+      if (token.type.label === '[' && (previous === 'window' || previous === 'document')) return false
+      previous = token.type.label === 'name' && 'value' in token && typeof token.value === 'string' ? token.value : undefined
+      if (token.type.keyword === 'import') return false
+      if (!('value' in token) || typeof token.value !== 'string') continue
+      if (!inspect(token.value)) return false
+      if (token.type.label === 'name' && token.end < source.length &&
+          token.value !== 'top' && forbidden(token.value)) return false
+    }
+    // Validate complete expression fragments too, e.g. a forbidden DOM call.
+    // A bare method may still become a permitted call in the next chunk.
+    if (/[);\]}]\s*$/.test(source) && !pageScript(source, inspect)) return false
+  } catch (error) {
+    // A cut in a string literal or escape is normal. The complete script
+    // still goes through the full AST validator before it can be activated.
+    if (!(error instanceof SyntaxError)) throw error
+  }
+  return true
 }
 
 // WebKit can run srcdoc on the host's event loop. Insert checks at syntax-tree

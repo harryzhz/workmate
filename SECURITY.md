@@ -11,6 +11,7 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
   - 全局状态与敏感凭据统一存储在 `$WORKMATE_HOME/workmate/`（默认 `~/.workmate/workmate/`），包括 `workmate.db`（SQLite WAL 主库）、`config.snapshot.json`、`bridge.lock`、`operator-token`、`open-platform-session.json`、`user-oauth-tokens.json`、`cli-endpoint.json`，以及宿主根目录下 `.credentials.yaml`、`workmate-daemon.json`。
   - 数据目录以 `0o700` 创建，凭据与状态文件均以 `0o600` 权限原子写入（POSIX 平台）。
   - 工作区级附件下载与临时文件隔离写入 `<workingDir>/.workmate/`，主动代码修改隔离在 `<workingDir>/.worktrees/`，均自动加入目标仓库 `.gitignore`。
+- **交互页实时预览**：仅会话 Owner 在具备提问权限且交互页授权有效时可见。浏览器按终稿相同的隐私与安全规则检查片段，只把静态样式和节点推入断网沙箱。终稿由服务器在确认投递后重新鉴权并下发，脚本只在此后激活。预览输入不回传，草稿不写入交互页存储，也不通过飞书或只读链接共享。
 - **飞书交互页历史**：机器人卡片先按原始字段清除交互页源码，再写入缓存并标记 `sanitized_v=1`。持久化缓存同时保存正文的 SHA-256 摘要。仅当标记有效且摘要匹配时，回填才跳过旧版去重补偿。旧缓存曾合并相邻的相同字段，若无法区分公开示例的结束符和下一段私有内容的开头，保留安全前文和公开示例，隐藏有歧义的后缀。恢复出的片段只用于清洗，不能执行。
 - **密钥与控制台管理 CLI 分层隔离边界**：
   - 面向前端控制台返回的视图经 `toPublicBotView()` 脱敏，不回传 `larkAppSecret` 明文，且从不向 CLI 输出渠道应用密钥或用户 OAuth Token 明文。

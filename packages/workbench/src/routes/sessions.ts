@@ -31,7 +31,7 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
     handler: async ({ manager, params, request }) => {
       const seq = Number(params.seq)
       if (!Number.isSafeInteger(seq) || seq < 0) return ok({ error: '无效回答' }, 400)
-      return ok(await manager.liveAnswers.owner(params.sessionId ?? '', seq, bodyRecord(request.body)))
+      return ok(await manager.liveAnswers.owner(params.sessionId ?? '', seq, bodyRecord(request.body), request.signal))
     },
   },
   {

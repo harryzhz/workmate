@@ -96,13 +96,13 @@ function observePage(
   return stop
 }
 
-export function usePageAccess(request: PageRequest, initial?: LiveResponse) {
+export function usePageAccess(request: PageRequest | undefined, initial?: LiveResponse) {
   const [state, update] = useState<Access>()
   const [attempt, retry] = useState(0)
   const container = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     update(undefined)
-    return observePage(container.current!, request, attempt === 0 ? initial : undefined, update)
+    if (request) return observePage(container.current!, request, attempt === 0 ? initial : undefined, update)
   }, [request, initial, attempt])
   return { state, container, retry: () => retry(attempt => attempt + 1) }
 }

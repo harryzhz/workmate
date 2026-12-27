@@ -14,6 +14,14 @@
     "./sandbox": {
       "types": "./dist/sandbox.d.ts",
       "import": "./dist/sandbox.js"
+    },
+    "./page-privacy": {
+      "types": "./dist/page-privacy.d.ts",
+      "import": "./dist/page-privacy.js"
+    },
+    "./stream-page": {
+      "types": "./dist/stream-page.d.ts",
+      "import": "./dist/stream-page.js"
     }
   },
   "scripts": {

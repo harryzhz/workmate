@@ -1,10 +1,11 @@
 import { createWindow } from '@mixmark-io/domino'
-import { act, createElement } from 'react'
+import { act, createElement, type ComponentProps } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LiveResponse } from '@workmate/live'
 import { frameDocument } from '../src/live/frame-document.js'
 import { Program } from '../src/live/Program.js'
 import { Sidebar } from '../src/live/Sidebar.js'
+import { SandboxPage } from '../src/live/SandboxPage.js'
 
 vi.mock('../src/live/frame-document.js', async importOriginal => {
   const lib = await importOriginal<typeof import('../src/live/frame-document.js')>()
@@ -26,7 +27,8 @@ afterEach(async () => {
   build.mockClear()
 })
 
-async function mount(options: { sidebar?: boolean; initial?: LiveResponse } = {}) {
+type SandboxContent = ComponentProps<typeof SandboxPage>
+async function mount(options: { sidebar?: boolean; initial?: LiveResponse; content?: SandboxContent } = {}) {
   vi.useFakeTimers()
   const win = createWindow('<html><body><main></main></body></html>')
   vi.stubGlobal('window', win)
@@ -65,7 +67,13 @@ async function mount(options: { sidebar?: boolean; initial?: LiveResponse } = {}
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.querySelector('main')!)
   dispose = () => root.unmount()
-  await act(async () => root.render(options.sidebar
+  const draw = (content: SandboxContent | null) =>
+    act(async () => root.render(content && createElement(SandboxPage, content)))
+  if (options.content) {
+    Object.defineProperty(win, 'requestAnimationFrame', { value: (callback: () => void) => setTimeout(callback, 16) })
+    Object.defineProperty(win, 'cancelAnimationFrame', { value: clearTimeout })
+    await draw(options.content)
+  } else await act(async () => root.render(options.sidebar
     ? createElement(Sidebar, { id: 'single' }) : createElement(Program, { request })))
   const frame = () => document.querySelector('iframe')!
   const nonce = () => build.mock.calls.at(-1)![1]
@@ -79,7 +87,7 @@ async function mount(options: { sidebar?: boolean; initial?: LiveResponse } = {}
     const node = Array.from(document.querySelectorAll('button')).find(el => el.textContent === label)
     node!.click()
   })
-  return { request, frame, nonce, send, click, changed: () => changed(), tokens, dark, motion, tick, signal, disconnect }
+  return { draw, request, frame, nonce, send, click, changed: () => changed(), tokens, dark, motion, tick, signal, disconnect }
 }
 
 it.each([true, false])('posts only local theme changes and remounts privately on reset (sidebar=%s)', async sidebar => {
@@ -241,4 +249,65 @@ it.each([
   expect(document.querySelectorAll('iframe')).toHaveLength(0)
   expect(document.body.textContent).not.toContain('拒绝')
   expect(build).not.toHaveBeenCalled()
+})
+
+function preview(label: string): SandboxContent {
+  return { frame: { kind: 'streaming', markup: '<p>' + label + '</p>', styles: 'p{margin:0}', hasScriptPending: true } }
+}
+
+it('coalesces verified frames on one channel and commits only the final compiled script once', async () => {
+  const { frame, nonce, send, draw, tick } = await mount({ content: preview('一') })
+  const first = frame()
+  const srcdoc = first.getAttribute('srcdoc')
+  const post = vi.mocked(first.contentWindow!.postMessage)
+  expect(document.querySelector('.wm-stream-pulse')).toBeTruthy()
+  send({ type: 'ready' }, {} as Window)
+  send({ type: 'ready', nonce: 'wrong' })
+  await draw(preview('二'))
+  await tick(16)
+  expect(post).not.toHaveBeenCalled()
+  send({ type: 'ready' })
+  await draw(preview('三'))
+  await tick(16)
+  expect(post).toHaveBeenCalledExactlyOnceWith({
+    type: 'stream-frame', nonce: nonce(), markup: '<p>三</p>', styles: 'p{margin:0}',
+  }, '*')
+  await draw(preview('四'))
+  const html = '<button>终稿</button><script>let i=0; while (i<2) i++</script>'
+  await draw({ html })
+  await tick(16)
+  await draw({ html })
+  await tick(16)
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(post).toHaveBeenLastCalledWith(expect.objectContaining({
+    type: 'stream-commit', nonce: nonce(), markup: '<button>终稿</button>', entry: expect.stringContaining('__wmStep()'),
+  }), '*')
+  expect(frame()).toBe(first)
+  expect(frame().getAttribute('srcdoc')).toBe(srcdoc)
+  expect(build).toHaveBeenCalledOnce()
+  expect(document.querySelectorAll('.wm-stream-pulse')).toHaveLength(0)
+})
+
+it('wipes a pending stream on removal, cancels scheduled work and ignores late acknowledgements', async () => {
+  const { frame, draw, send, tick } = await mount({ content: preview('预览') })
+  const first = frame()
+  const old = first.contentWindow!
+  send({ type: 'ready' })
+  await draw(null)
+  send({ type: 'ready' }, old)
+  await tick(4000)
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(old.postMessage).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('does not submit an invalid terminal script to a running preview', async () => {
+  const { frame, draw, send, tick } = await mount({ content: preview('预览') })
+  const first = frame()
+  send({ type: 'ready' })
+  await draw({ html: '<p>终稿</p><script>fetch("/private")</script>' })
+  await tick(16)
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(document.querySelectorAll('iframe')).toHaveLength(0)
+  expect(first.contentWindow!.postMessage).not.toHaveBeenCalled()
 })

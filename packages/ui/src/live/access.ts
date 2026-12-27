@@ -24,9 +24,13 @@ function sessionAccess(id: string) {
     request?.abort()
     request = undefined
   }
+  function offline() {
+    stop()
+    publish(null)
+  }
   async function refresh() {
     stop()
-    if (document.hidden) {
+    if (document.hidden || globalThis.navigator?.onLine === false) {
       publish(null)
       return
     }
@@ -41,7 +45,9 @@ function sessionAccess(id: string) {
     }, 8000)
     try {
       const value = await bridgeApi.liveScope(id, controller.signal)
-      if (request === controller) publish(controller.signal.aborted || !value?.scope ? null : value)
+      if (request === controller) {
+        publish(!controller.signal.aborted && typeof value?.scope === 'string' && value.scope.trim() ? value : null)
+      }
     } catch {
       // A denied, disconnected or older host only supports the text answer.
       if (request === controller) publish(null)
@@ -58,6 +64,8 @@ function sessionAccess(id: string) {
       listeners.add(listener)
       if (listeners.size === 1) {
         document.addEventListener('visibilitychange', refresh)
+        window.addEventListener('offline', offline)
+        window.addEventListener('online', refresh)
         unwatch = onWindowReturn(refresh)
         void refresh()
       }
@@ -66,6 +74,8 @@ function sessionAccess(id: string) {
         if (listeners.size) return
         stop()
         document.removeEventListener('visibilitychange', refresh)
+        window.removeEventListener('offline', offline)
+        window.removeEventListener('online', refresh)
         unwatch?.()
         unwatch = undefined
         current = null
