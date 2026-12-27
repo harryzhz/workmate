@@ -464,7 +464,7 @@ describe('PeerHopTracker & InboundPipeline peer-collab guard', () => {
     expect(snap.originHuman).toEqual({ openId: 'ou_human', name: 'Alex' })
   })
 
-  it.each([2, 30])('enforces %i peer hops and resets on human input', async (maxHops) => {
+  it.each([2, 30, 200])('enforces %i peer hops and resets on human input', async (maxHops) => {
     const bot = makeBot()
     let group = makeGroup({ enabled: false })
     const events: Array<{ kind: string; summary: string }> = []

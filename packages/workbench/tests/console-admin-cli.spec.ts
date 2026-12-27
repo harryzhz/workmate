@@ -1089,13 +1089,20 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
 
       // 1. Offline help works for all new domains without requiring a server
       await Promise.all(
-        ['bot', 'group', 'auth', 'runtime', 'session', 'ops', 'template', 'prompt', 'fs'].map(
+        ['bot', 'group', 'team', 'auth', 'runtime', 'session', 'ops', 'template', 'prompt', 'fs'].map(
           async (domain) => {
             const helpOut = await runCli([domain, '--help'], {
               WORKMATE_API_URL: '',
               WORKMATE_CLI_TOKEN: '',
             })
             expect(helpOut).toContain(`workmate ${domain}`)
+            if (domain === 'group') {
+              expect(helpOut).toMatch(/--collab-max-hops <1-200>.*默认 4 轮/)
+            }
+            if (domain === 'team') {
+              expect(helpOut).toMatch(/--max-hops <1-200>.*新建默认 30 轮/)
+              expect(helpOut).toContain('--max-hops <0|1-200>')
+            }
           },
         ),
       )
@@ -1221,7 +1228,7 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
           'Listen for tasks',
           '--collab-on',
           '--collab-max-hops',
-          '30',
+          '200',
           '--collab-coordinator',
           'self',
           '--collab-peer',
@@ -1251,7 +1258,7 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
       })
       expect(groupUpdated.group.collab).toMatchObject({
         enabled: true,
-        maxHops: 30,
+        maxHops: 200,
         coordinatorOpenId: 'ou_bot_ops',
       })
       expect(groupUpdated.group.collab.peers).toEqual([
@@ -1262,6 +1269,9 @@ describe('full console CLI & tiered Admin CLI Guard', () => {
         }),
       ])
       expect(groupUpdated.syncedLocalBotIds).toEqual(['regular-bot'])
+      await expect(
+        runCli(['group', 'update', 'ops-bot', 'oc_squad', '--collab-max-hops', '201', '--dry-run']),
+      ).rejects.toThrow(/--collab-max-hops 不能大于 200/)
 
       // 4. Auth job QR PNG export + bot set-avatar CLI round trip
       const qrPath = join(h.workDir, 'test-qr.png')

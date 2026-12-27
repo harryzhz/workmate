@@ -35,10 +35,13 @@ describe('GroupCollabSection helpers', () => {
       autoLocalPeers: false,
       excludedLocalBotIds: ['bot-b'],
       coordinatorOpenId: 'ou_alpha',
-      maxHops: 30,
+      maxHops: 99,
       multiMentionWaitSec: 3,
       peers: [],
     })
+    const config = normalizeGroupCollabConfig(undefined)
+    expect(normalizeGroupCollabConfig({ ...config, maxHops: 250 }).maxHops).toBe(200)
+    expect(normalizeGroupCollabConfig({ ...config, maxHops: NaN }).maxHops).toBe(4)
   })
 
   it('auto-selects eligible local candidates by default while leaving cross-host and ineligible candidates unchecked', () => {

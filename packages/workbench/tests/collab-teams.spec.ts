@@ -105,8 +105,8 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
       })
       expect(preview.inspection.maxHops).toBe(29)
       expect(effective()).toBe(7)
-      await bind(30)
-      expect(effective()).toBe(30)
+      await bind(200)
+      expect(effective()).toBe(200)
       await bind(0)
       expect(effective()).toBe(10)
       await bind(1)
@@ -382,7 +382,7 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
     const createdTeamId = (createdRes.payload as { team: { id: string } }).team.id
     expect(createdRes.payload).toMatchObject({ team: { maxHops: 30 } })
     const bindingPath = `/collab-teams/${createdTeamId}/bindings/chat_cli`
-    for (const maxHops of [31, 1.5, '30']) {
+    for (const maxHops of [201, 1.5, '200']) {
       const rejected = await dispatchLarkApiRequest(ctx, managerStub, {
         method: 'PUT', path: bindingPath, principalKind: 'owner', body: { maxHops },
       })
@@ -391,9 +391,9 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
     expect(store.getCollabTeamBinding('chat_cli')).toBeUndefined()
     const draft = await dispatchLarkApiRequest(ctx, managerStub, {
       method: 'POST', path: `${bindingPath}/preview`, principalKind: 'owner',
-      body: { draftTeam: { maxHops: 23 }, draftBinding: { maxHops: 0 } },
+      body: { draftTeam: { maxHops: 200 }, draftBinding: { maxHops: 0 } },
     })
-    expect(draft.payload).toMatchObject({ preview: { inspection: { maxHops: 23 } } })
+    expect(draft.payload).toMatchObject({ preview: { inspection: { maxHops: 200 } } })
 
     // Spin up real loopback HTTP server to exercise `workmate team` CLI commands against live routes!
     const connection = { admit: () => ({ rejection: 401 as const }) }
@@ -430,14 +430,17 @@ describe('CollabTeamRepo, CollabTeamService, routes & workmate team CLI', () => 
         return JSON.parse(stdout)
       }
       expect(await runTeam('create', '--name', 'Demo', '--dry-run')).toMatchObject({ payload: { maxHops: 30 } })
-      expect(await runTeam('update', createdTeamId, '--max-hops', '29', '--dry-run'))
-        .toMatchObject({ payload: { maxHops: 29 } })
-      expect(await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', '30', '--dry-run'))
-        .toMatchObject({ payload: { maxHops: 30 } })
+      expect(await runTeam('update', createdTeamId, '--max-hops', '200', '--dry-run'))
+        .toMatchObject({ payload: { maxHops: 200 } })
+      expect(await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', '200'))
+        .toMatchObject({ binding: { maxHops: 200 } })
+      expect(store.getEffectiveGroup('bot_nova', 'chat_cli')?.collab?.maxHops).toBe(200)
       expect(await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', '0', '--dry-run'))
         .toMatchObject({ payload: { maxHops: null } })
-      await expect(runTeam('create', '--name', 'Demo', '--max-hops', '31', '--dry-run'))
-        .rejects.toThrow(/不能大于 30/)
+      await runTeam('bind', createdTeamId, 'chat_cli', '--max-hops', 'inherit')
+      expect(store.getCollabTeamBinding('chat_cli')?.maxHops).toBeUndefined()
+      await expect(runTeam('create', '--name', 'Demo', '--max-hops', '201', '--dry-run'))
+        .rejects.toThrow(/不能大于 200/)
 
       const previewOut = await execFileAsync(
         process.execPath,

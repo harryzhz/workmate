@@ -23,7 +23,10 @@ function makeTempDir(): string {
 }
 
 describe('CollabTeamBuilderService', () => {
-  it('creates a persistent mixed team without mutating existing bot.role and binds target chat via CollabTeamService', async () => {
+  it.each([
+    { maxHops: undefined, expectedHops: 30 },
+    { maxHops: 200, expectedHops: 200 },
+  ])('creates and binds a mixed team with $expectedHops hops without changing existing roles', async ({ maxHops, expectedHops }) => {
     const dataDir = makeTempDir()
     const workDir = makeTempDir()
     const store = new LarkBridgeStore(dataDir)
@@ -129,17 +132,18 @@ describe('CollabTeamBuilderService', () => {
 
     await expect(builder.startCreateTeam({
       teamName: 'Invalid',
-      maxHops: 31,
+      maxHops: 201,
       members: ['first', 'second'].map((name) => ({
         roleKey: name, mode: 'auto_create', name, roleSummary: name,
       })),
-    })).rejects.toThrow(/30/)
+    })).rejects.toThrow(/200/)
     expect(platform.inspectOpenPlatformSession).not.toHaveBeenCalled()
     expect(startAutoCreateBot).not.toHaveBeenCalled()
 
     const initial = await builder.startCreateTeam({
       templateId: 'dev-trio',
       teamName: 'Core',
+      maxHops,
       defaultWorkingDir: workDir,
       agentPreset: 'codex',
       bindChatId: 'chat_team_demo',
@@ -172,7 +176,7 @@ describe('CollabTeamBuilderService', () => {
     // Persistent team & group binding exist without fan-out writing raw group.collab.
     const team = store.getCollabTeam(latest!.teamId!)
     expect(team?.name).toBe('Core')
-    expect(team?.maxHops).toBe(30)
+    expect(team?.maxHops).toBe(expectedHops)
     expect(team?.members).toHaveLength(3)
     const verifierMember = team?.members.find((m) => m.botId === 'existing-verifier')
     expect(verifierMember?.roleInheritanceMode).toBe('append')
@@ -207,7 +211,7 @@ describe('CollabTeamBuilderService', () => {
       isGroupEnabled(verifierBot, store.getEffectiveGroup('existing-verifier', 'chat_team_demo')),
     ).toBe(true)
     expect(effectiveLeader?.collab?.enabled).toBe(true)
-    expect(effectiveLeader?.collab?.maxHops).toBe(30)
+    expect(effectiveLeader?.collab?.maxHops).toBe(expectedHops)
     expect(
       effectiveLeader?.collab?.peers.map((p) => ({ botId: p.localBotId, openId: p.openId })),
     ).toEqual([

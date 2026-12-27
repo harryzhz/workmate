@@ -17,7 +17,8 @@ import type {
   GroupView,
 } from '../types.js'
 import { extractShortRoleName } from '../views/groups-grouping-model.js'
-import { applyCollabTeamTemplateToDraft, MAX_COLLAB_HOPS } from './collab-team-model.js'
+import { applyCollabTeamTemplateToDraft, clampCollabMaxHops } from './collab-team-model.js'
+import { CollabHopLimitRow } from './TeamHopLimitRow.js'
 import { Avatar, GroupTitle, NumberField, SelectMenu, SettingRow } from './fields.js'
 
 export const DEFAULT_GROUP_COLLAB: GroupCollabConfig = {
@@ -55,10 +56,7 @@ export function normalizeGroupCollabConfig(
     autoLocalPeers: raw.autoLocalPeers !== false,
     excludedLocalBotIds: normalizeExcludedLocalBotIds(raw.excludedLocalBotIds),
     ...(raw.coordinatorOpenId?.trim() ? { coordinatorOpenId: raw.coordinatorOpenId.trim() } : {}),
-    maxHops: Math.min(
-      MAX_COLLAB_HOPS,
-      Math.max(1, Math.floor(raw.maxHops || DEFAULT_GROUP_COLLAB.maxHops)),
-    ),
+    maxHops: clampCollabMaxHops(raw.maxHops, DEFAULT_GROUP_COLLAB.maxHops),
     multiMentionWaitSec: Math.min(20, Math.max(3, Math.floor(raw.multiMentionWaitSec || 8))),
     peers: Array.isArray(raw.peers) ? raw.peers.map((p) => ({ ...p })) : [],
   }
@@ -679,18 +677,11 @@ export function GroupCollabSection({
             />
           </SettingRow>
 
-          <SettingRow
-            title="连续协作上限"
-            desc="同一话题无人插话时的最大连续接力轮次，末轮自动汇总请发起人拍板"
-          >
-            <NumberField
-              value={collab.maxHops}
-              min={1}
-              max={MAX_COLLAB_HOPS}
-              onChange={(maxHops) => patchCollab({ maxHops: Math.floor(maxHops) })}
-              suffix="轮"
-            />
-          </SettingRow>
+          <CollabHopLimitRow
+            value={collab.maxHops}
+            fallback={DEFAULT_GROUP_COLLAB.maxHops}
+            onChange={(maxHops) => patchCollab({ maxHops })}
+          />
 
           {selectedHasCrossHostPeer && (
             <SettingRow
