@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto'
-import { liveReplyParts, type InboundLarkMessage, type SendLarkReplyResult } from '@workmate/channel-lark'
+import { pageLinks, type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import { controlsOf, validInput, type LiveNode, type LiveResponse } from '@workmate/live'
 import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { liveEnabled } from './policy.js'
-import { AnswerRepository, type Answer } from './repository.js'
-import { LiveFollow, type FollowPolicy, type LiveRoute } from './follow.js'
+import { answerMessages, AnswerRepository, type Answer } from './repository.js'
+import { LiveFollow, type FollowPolicy } from './follow.js'
+import { confirmedParts, pageReplyAnchor } from './audience.js'
 import { evaluateLive } from './sandbox.js'
 
 interface Host {
@@ -21,7 +22,7 @@ interface PageState extends Pick<Answer, 'state' | 'tree'> {
 }
 
 const key = () => randomBytes(24).toString('base64url')
-const expired = { error: '交互已失效，请重新发起 /live。', unavailable: true }
+const expired = { error: '交互页已失效，请重新发起 /page。', unavailable: true }
 
 export class LiveService {
   readonly recalls = new MessageRecalls()
@@ -43,9 +44,14 @@ export class LiveService {
     })
   }
 
-  revoke(bot: string, message: string) {
-    const firstSeen = this.recalls.mark(bot, message)
-    for (const { id } of this.repo.revoke(bot, message.trim())) {
+  hasRecalled(msg: InboundLarkMessage, ids: readonly string[]) {
+    return ids.some(id => this.recalls.has(msg.botId, id, Date.now(), msg.chatId)) ||
+      this.repo.hasRecalled(msg.chatId, msg.chatType === 'group', msg.botId, ids)
+  }
+
+  revoke(bot: string, message: string, chatId?: string) {
+    const firstSeen = this.recalls.mark(bot, message, Date.now(), chatId)
+    for (const { id } of this.repo.revoke(bot, message.trim(), chatId)) {
       this.follow.remove(String(id))
       this.limits.delete(String(id))
       this.restored.delete(String(id))
@@ -67,35 +73,39 @@ export class LiveService {
         (b.botId === answer.bot && b.sessionId === answer.session && b.chatId === answer.chat))
   }
 
-  async prepare(msg: InboundLarkMessage, session: string, seq: number, program: string, text: string,
-    signal?: AbortSignal, route?: LiveRoute) {
+  async prepare(msg: InboundLarkMessage, session: string, seq: number, program: string,
+    replyMode: SendLarkReplyOptions['replyMode'], signal?: AbortSignal) {
     if (msg.senderType !== 'user' || !msg.senderOpenId || !msg.chatId || !msg.messageId ||
         !msg.larkAppId || !session || !Number.isSafeInteger(seq) || seq < 0) return
     if (!liveEnabled(this.host.store.getBot(msg.botId), msg, this.host.store)) return
+    const anchor = pageReplyAnchor(msg, replyMode)
+    const initialIds = anchor === msg.messageId ? [msg.messageId] : [msg.messageId, anchor]
+    if (this.hasRecalled(msg, initialIds)) return
     const result = await evaluateLive(program, {}, undefined, signal
       ? AbortSignal.any([signal, this.host.signal]) : this.host.signal)
-    // A shared page must never become a second copy of a long or linked conversation.
-    const intro = text.split(/\n\s*\n/, 1)[0] ?? ''
-    const summary = intro.length <= 140 && !/https?:|\[.*?\]\(|```/i.test(intro) ? intro : ''
     const answer: Answer = {
       ...result, id: key(), bot: msg.botId, app: msg.larkAppId, chat: msg.chatId, group: msg.chatType === 'group',
-      source: msg.messageId, session, seq, summary, message: '', program, expires: Date.now() + 7 * 86400000,
+      source: msg.messageId, session, seq, summary: '', message: '', program, expires: Date.now() + 7 * 86400000,
     }
-    const available = () => !signal?.aborted && !this.recalls.has(answer.bot, answer.source) && this.active(answer)
+    const available = (associated = initialIds) =>
+      !signal?.aborted && !this.hasRecalled(msg, associated) && this.active(answer)
     if (!available()) return
-    const offer = this.follow.offer(msg, answer, route)
+    // New links grant only this answer. They never enter the legacy follow candidate set.
+    const entry = { origin: this.host.origin(), id: answer.id }
+    pageLinks(entry)
     return {
-      id: answer.id,
-      parts: liveReplyParts(text, { origin: this.host.origin(), id: answer.id, ticket: offer?.ticket }),
-      available,
-      delivered: (message: string, receipts: SendLarkReplyResult[] = []) => {
-        const preceding = receipts.slice(0, -1).map(r => r.messageId!.trim())
-        const reply = message.trim()
-        if (!reply || !available() || this.recalls.has(answer.bot, reply)) return false
-        if (preceding.some(id => this.recalls.has(answer.bot, id))) return false
-        this.repo.insert({ ...answer, message: reply, ...(preceding.length && { preceding }) })
-        if (receipts.at(-1)?.messageId === reply) offer?.publish(receipts)
-        return true
+      entry, available,
+      delivered: (receipts: readonly SendLarkReplyResult[]) => {
+        const ids = confirmedParts(msg, replyMode, receipts)
+        if (!ids || !available()) return false
+        const targets = new Set(initialIds)
+        if (ids.length > 1) targets.add(pageReplyAnchor(msg, replyMode, receipts[0]))
+        targets.delete(msg.messageId)
+        const message = ids.pop()!
+        const published = { ...answer, message, ...(ids.length && { preceding: ids }),
+          ...(targets.size && { anchors: [...targets] }) }
+        if (answerMessages(published).some(id => this.recalls.has(answer.bot, id, Date.now(), answer.chat))) return false
+        return this.repo.insert(published)
       },
     }
   }
@@ -119,7 +129,6 @@ export class LiveService {
       if (body.op === 'share') return { share: selected.answer.id }
       const result = await this.request(selected.answer, body, selected.valid)
       if (!selected.valid()) return { ...expired, ended: true }
-      if (body.view && result.snapshot) result.snapshot.summary = ''
       if (body.op === 'read') result.next = selected.next
       return result
     }
@@ -163,7 +172,8 @@ export class LiveService {
       try {
         a.tree = await this.restore(a)
       } catch {
-        return { error: '无法加载旧交互，请稍后重试。', unavailable: true }
+        if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
+        return { error: '无法加载旧交互页。' }
       }
       if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
     }
@@ -171,7 +181,7 @@ export class LiveService {
     for (const [key, page] of this.pages) if (page.expires <= now) this.pages.delete(key)
     const cursor = typeof body.cursor === 'string' ? body.cursor : undefined
     const page = cursor ? this.pages.get(cursor) : undefined
-    const { summary } = a
+    const summary = ''
     const initial = { snapshot: { tree: a.tree, summary } }
     if (body.cursor !== undefined && page?.answer !== a.id) {
       return { ...initial, error: '本页操作已过期，已恢复初始状态。' }
@@ -204,6 +214,7 @@ export class LiveService {
       this.pages.set(next, { ...result, answer: a.id, expires: Math.min(a.expires, Date.now() + 30 * 60000) })
       return { snapshot: { tree: result.tree, summary }, cursor: next }
     } catch {
+      if (!this.active(this.repo.read(a.id)) || (admitted && !admitted())) return expired
       return { error: '交互计算失败，已保留上次结果。' }
     } finally {
       this.computing--

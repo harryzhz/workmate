@@ -451,6 +451,7 @@ sequenceDiagram
      ```
 2. **非计划重启 / 热重载 / 崩溃自动续跑（Durable Pending Turns）**：
    - 每个在途回合在 `pending_turns` 持久化完整可重放的入站消息快照（`inbound_msg_json`）、`sessionId`、`reactionId`、`intermediate_sent_count`、`handoff_turns_json`、事件流活跃心跳（`last_activity_at_ms`，每 15s 节流落盘）、停机冻结时刻与中断类型（`interrupted_at_ms` / `interrupt_kind`）以及分离的崩溃/优雅重启恢复计数（`recovery_attempts` / `graceful_recovery_attempts`）；同时 `lifecycle status / drain` 的 `activeTurns` 实时暴露 `lastActivityAtMs`、`idleSec` 与 `willAutoResume`，便于运维区分活跃长任务与静默卡死任务；
+   - 多条消息合并提交前，每条记录都在入站快照中保存 `mergedInput: true`。重接或重放沿用这个标志，即使撤回后只剩一条。普通回答保留原底栏。合并回答命中交互程序时只发送清洗后的正文和底栏，不执行程序、不发布单题，也不附带会话链接。
    - 发生停机或 HMR 重载时，不再因单轮已运行超过 15 分钟就误杀在途长任务，而是只要未超绝对安全上限（6 小时）与恢复配额，一律将可恢复回合标记为 `interrupted`（`interrupt_kind = 'graceful_shutdown'` + `interrupted_at_ms`）落盘，并在 `2.5s` 并行停机预算内完成句柄释放、SQLite WAL checkpoint 与 `bridge.lock` 释放；
    - 新进程启动并连上飞书后自动按三步恢复：
      1. **先查已完成未送达**：从持久化 DSH 会话**尾部 2000 条事件滑窗**（兼容超长复用会话）核对匹配该 `messageId` 的 turn 是否已 `turn/end (completed)`，若已完成，仅向仍有效的请求补发一次。读取期间停止或撤回的请求不再投递，等待回执期间取消的请求不记成功、不更新看板轮数、不交棒。合批补发过程消息或最终回复时，飞书若明确拒绝目标（`230006`），排除该目标及其交棒，只向同一回复范围内仍有效的成员重试被拒的这一段。已成功或结果未知的部分不重发。飞书明确限流后，整批取消会立即结束等待。每次重试前重新核对同范围有效目标。等待期间撤回当前目标，剩余请求接续该段并共用原有的两次限流重试机会。

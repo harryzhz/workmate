@@ -63,7 +63,7 @@ describe('group Live overrides', () => {
   it.each([false, true])('rechecks group settings and keeps private chat on the partner default (%s)', async enabled => {
     const { bot, msg, group, store, api } = fixture()
     store.upsertBot({ ...bot, experimental: { ...bot.experimental, live: enabled } })
-    const decision = { userText: '/live 变化', trigger: 'mention' } as never
+    const decision = { userText: '/page 变化', trigger: 'mention' } as never
     for (const mode of ['inherit', 'off', 'on'] as const) {
       group(mode)
       const active = mode === 'on' || (mode === 'inherit' && enabled)
@@ -80,13 +80,13 @@ describe('group Live overrides', () => {
       if (active) {
         expect(prompt).toContain('界面设计')
         expect(prompt).toContain(scope)
-        expect(liveReminder(bot, 'session', 'mention', '/live', msg, store)).not.toContain('界面设计')
+        expect(liveReminder(bot, 'session', 'mention', '/page', msg, store)).not.toContain('界面设计')
       } else expect(prompt).toBeUndefined()
       expect(directLive(bot, { ...msg, chatType: 'p2p' }, decision, store)).toBe(enabled ? 'explicit' : undefined)
     }
     store.upsertGroup({ botId: bot.id, chatId: msg.chatId, enabled: false })
     expect(directLive(bot, msg, decision, store)).toBeUndefined()
-    expect(liveReminder(bot, 'session', 'mention', '/live 变化', msg, store)).toBeUndefined()
+    expect(liveReminder(bot, 'session', 'mention', '/page 变化', msg, store)).toBeUndefined()
     expect((await api('GET', '/sessions/session/live')).payload).toMatchObject({ scope: null })
   })
 
@@ -127,9 +127,9 @@ describe('group Live overrides', () => {
     expect((await api('GET', '/sessions/session/live')).payload).toEqual({ ok: true, scope: null })
     binding.larkAppId = bot.larkAppId
     const src = 'function view(s){s.n??=1;return <section><p>值 {s.n}</p><button id="up" onClick={()=>s.n++}>增加</button></section>}'
-    const answer = (await service.prepare(msg, 'session', 9, src, '按步调整'))!
-    answer.delivered('reply')
-    const base = { id: answer.id, action: 'up', op: 'act' }
+    const answer = (await service.prepare(msg, 'session', 9, src, 'reply'))!
+    answer.delivered([{ messageId: 'reply', chatId: msg.chatId, larkAppId: msg.larkAppId }])
+    const base = { id: answer.entry.id, action: 'up', op: 'act' }
     const first = await service.sidebar(base)
     expect(first.cursor).toBeTruthy()
     const pending = service.sidebar({ ...base, cursor: first.cursor })
@@ -138,7 +138,7 @@ describe('group Live overrides', () => {
     expect((await service.sidebar({ ...base, op: 'read' })).snapshot).toBeUndefined()
     expect((await service.sidebar(base)).unavailable).toBe(true)
     expect((await api('POST', '/sessions/session/live/9', { op: 'read' })).payload).toMatchObject({ unavailable: true })
-    expect(await service.prepare(msg, 'session', 10, src, '调整')).toBeUndefined()
+    expect(await service.prepare(msg, 'session', 10, src, 'reply')).toBeUndefined()
     group('on')
     expect((await service.sidebar({ id: base.id, op: 'read' })).snapshot).toBeDefined()
     binding.chatId = 'other-room'

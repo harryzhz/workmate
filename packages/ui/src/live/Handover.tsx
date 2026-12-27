@@ -36,14 +36,14 @@ function exportSnapshot(lines: string[], eta: string, el: HTMLElement) {
   ctx.fillRect(0, 0, canvas.width, canvas.height)
   ctx.fillStyle = css.getPropertyValue('--dsw-alias-state-business-primary')
   ctx.font = 'bold 44px system-ui'
-  ctx.fillText('WorkMate Live', 68, 86)
+  ctx.fillText('WorkMate 交互页', 68, 86)
   ctx.font = 'bold 64px system-ui'
   ctx.fillText(eta, 68, 181, 944)
   ctx.font = font
   ctx.fillStyle = css.color
   rows.forEach((row, i) => ctx.fillText(row, 68, 255 + 44 * i, 970))
   const link = document.createElement('a')
-  link.download = 'workmate-live.png'
+  link.download = 'workmate-pages.png'
   link.href = canvas.toDataURL('image/png')
   link.click()
 }

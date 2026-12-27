@@ -169,3 +169,42 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
     }
   })
 })
+
+it('projects old cache rows and audit summaries safely, and persists recall across a restart or a late send', () => {
+  const dir = makeTempDir()
+  const first = new LarkBridgeStore(dir)
+  const grant = encodeURIComponent(encodeURIComponent('https://example.org/workmate-live#grantMarker'))
+  const entry = { messageId: 'om_existing', chatId: 'oc_source', botId: 'bot-a', text: '公开正文 ' + grant, updatedAtMs: Date.now() }
+  try {
+    const repo = first.outboundCardRepo
+    repo.record(entry)
+    const saved = first.db.prepare('SELECT text FROM outbound_card_contents WHERE message_id = ?').get(entry.messageId)
+    expect(JSON.stringify(saved)).not.toContain('grantMarker')
+    first.db.prepare('UPDATE outbound_card_contents SET text = ?').run(entry.text)
+    expect(repo.getMany([entry.messageId], entry.chatId).get(entry.messageId)).not.toContain('grantMarker')
+    repo.record({ ...entry, chatId: 'oc_other', text: '错误群' })
+    repo.record({ ...entry, botId: 'other', text: '错误伙伴' })
+    expect(repo.getMany([entry.messageId], 'oc_other').size).toBe(0)
+    expect(repo.getMany([entry.messageId], entry.chatId).get(entry.messageId)).toContain('公开正文')
+    repo.recall(entry.messageId, 'other', entry.chatId)
+    repo.recall('om_late', entry.botId, entry.chatId)
+    const event = first.recordEvent({ kind: 'error', botId: entry.botId, summary: entry.text })
+    expect(event.summary).not.toContain('grantMarker')
+    first.db.prepare('UPDATE audit_events SET summary = ? WHERE id = ?').run(entry.text, event.id)
+    expect(first.listEvents()[0]?.summary).not.toContain('grantMarker')
+  } finally {
+    first.close()
+  }
+
+  const second = new LarkBridgeStore(dir)
+  try {
+    const repo = second.outboundCardRepo
+    for (const messageId of [entry.messageId, 'om_late']) {
+      repo.record({ ...entry, messageId, text: '迟到正文' })
+      expect(repo.isRecalled(messageId)).toBe(true)
+      expect(repo.getMany([messageId]).size).toBe(0)
+    }
+  } finally {
+    second.close()
+  }
+})

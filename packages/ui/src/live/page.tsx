@@ -20,8 +20,9 @@ function mount() {
         --dsw-alias-border-l2: color-mix(in srgb, CanvasText 16%, Canvas);
         --dsw-font-family: system-ui, sans-serif;
       }
-      body { background: var(--dsw-alias-bg-base); margin: 0; }
-      main { padding: clamp(16px, 4vw, 44px); max-width: 800px; margin-inline: auto; }
+      body { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+        font: 14px/1.55 var(--dsw-font-family); margin: 0; }
+      main { padding: clamp(12px, 3vw, 40px); max-width: 800px; margin-inline: auto; }
       ${LIVE_CSS}
     `}</style>
     <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />

@@ -1,3 +1,4 @@
+import { stripCapabilityLinks } from './capability-links.js'
 import { formatLarkEmotionToken } from './markdown.js'
 import { trimInvisibleText } from './reply-text.js'
 import type { LarkMention, ParsedSlashCommand } from './types.js'
@@ -54,7 +55,7 @@ function collectPostText(node: unknown, texts: string[], imageKeys: string[]): v
     return
   }
   if (rec.tag === 'a' && typeof rec.text === 'string') {
-    const href = typeof rec.href === 'string' ? ` (${rec.href})` : ''
+    const href = typeof rec.href === 'string' && stripCapabilityLinks(rec.href) === rec.href ? ` (${rec.href})` : ''
     texts.push(`${rec.text}${href}`)
     return
   }
@@ -134,7 +135,9 @@ export function parseLarkMessageContent(msgType: string, rawContent: string): Pa
     const texts: string[] = []
     const imageKeys: string[] = []
     collectPostText(rec, texts, imageKeys)
-    return { text: texts.join('\n').trim(), imageKeys }
+    const body = texts.join('\n').trimEnd()
+    // Preserve code indentation before routing, even when a post starts with a blank line.
+    return { text: /^\s*(?: {4}|\t)/.test(body) ? body : body.trimStart(), imageKeys }
   }
   if (msgType === 'interactive') {
     const texts: string[] = []
@@ -148,33 +151,35 @@ export function stripBotMentions(
   text: string,
   mentions: readonly LarkMention[],
   botOpenId?: string,
+  spacing: 'normalized' | 'original' = 'normalized',
 ): string {
+  const separator = spacing === 'original' ? '' : ' '
   let result = text
   if (botOpenId) {
     const escapedId = botOpenId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     result = result.replace(
       new RegExp(`<at\\s+(?:user_id|id)\\s*=\\s*["']?${escapedId}["']?[^>]*>[\\s\\S]*?<\\/at>`, 'gi'),
-      ' ',
+      separator,
     )
   }
   for (const mention of mentions) {
     if (!botOpenId || mention.openId === botOpenId) {
       if (mention.key) {
-        result = result.split(mention.key).join(' ')
+        result = result.split(mention.key).join(separator)
       }
       if (mention.name) {
-        result = result.split(`@${mention.name}`).join(' ')
+        result = result.split(`@${mention.name}`).join(separator)
       }
       if (!botOpenId && mention.openId) {
         const escapedId = mention.openId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
         result = result.replace(
           new RegExp(`<at\\s+(?:user_id|id)\\s*=\\s*["']?${escapedId}["']?[^>]*>[\\s\\S]*?<\\/at>`, 'gi'),
-          ' ',
+          separator,
         )
       }
     }
   }
-  return result.replace(/\s+/g, ' ').trim()
+  return spacing === 'original' ? result : result.replace(/\s+/g, ' ').trim()
 }
 
 export function replaceMentionKeysWithNames(

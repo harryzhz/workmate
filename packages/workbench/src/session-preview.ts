@@ -1,5 +1,6 @@
+import { stripCapabilityLinks } from '@workmate/channel-lark'
 import type { Context } from '@deepseek-ai/cordis'
-import { publicReply, trimReplyEdges } from '@workmate/live'
+import { publicReplyBlocks, trimReplyEdges } from '@workmate/live'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -125,7 +126,8 @@ function emptyPreview(sessionId: string): SessionPreviewPayload {
   }
 }
 
-function truncateText(text: string, maxChars: number): string {
+function truncateText(raw: string, maxChars: number): string {
+  const text = stripCapabilityLinks(raw)
   if (text.length <= maxChars) return text
   return `${text.slice(0, maxChars).trimEnd()}\n…（已截断，原文共 ${text.length} 字符）`
 }
@@ -343,7 +345,7 @@ function appendAssistantMessageEvent(
   }
 
   const reasoning = reasoningParts.join('\n\n')
-  const text = trimReplyEdges(publicReply(textParts.join('\n\n')))
+  const text = trimReplyEdges(publicReplyBlocks(textParts).join('\n\n'))
   if (text || reasoning || d?.interrupted) {
     pushProjectedItem(acc, {
       id: `asst-${seqKey}`,
@@ -397,7 +399,7 @@ function appendToolResultEvent(
     (typeof d?.message?.source?.callId === 'string' && d.message.source.callId) ||
     ''
   const isError = Boolean(d?.message?.isError || d?.error)
-  const errorMessage = d?.error?.reason?.trim() || d?.error?.code?.trim()
+  const errorMessage = stripCapabilityLinks(d?.error?.reason?.trim() || d?.error?.code?.trim() || '')
   const rawResult = extractBlocksText(d?.message?.content)
   const result = rawResult ? truncateText(rawResult, MAX_TOOL_RESULT_CHARS) : undefined
 
@@ -452,7 +454,7 @@ function processSinglePreviewEvent(
 ): void {
   if (ev.type === 'session/title') {
     const t = (ev.data as { title?: unknown } | undefined)?.title
-    if (typeof t === 'string' && t.trim()) acc.title = t.trim()
+    if (typeof t === 'string' && t.trim()) acc.title = stripCapabilityLinks(t.trim())
     return
   }
   if (ev.type === 'model/selection' || ev.type === 'request/context') {

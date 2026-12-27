@@ -3,7 +3,7 @@ import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
-import { publicReplyBlocks, readProgram } from '@workmate/live'
+import { projectReplyBlocks, publicReplyBlocks } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import {
   TurnSilenceTracker,
@@ -323,7 +323,9 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
   return ''
 }
 
-export interface LiveProposal { program: string; seq: number }
+// A rejected or incomplete page still requires a reply without session access.
+type PageMarker = { program?: never; seq?: number }
+export type LiveProposal = { program: string; seq: number } | PageMarker
 
 /**
  * Separates tool-accompanied commentary from standalone non-tool replies and a
@@ -340,10 +342,27 @@ export interface LiveProposal { program: string; seq: number }
  *   notes never pollute the final reply.
  */
 export class TurnFinalReplyTracker {
-  private proposal?: LiveProposal
+  // A later step invalidates execution even when its text is ignored. The
+  // restriction on session access follows the text retained for delivery.
+  private pendingPage?: PageMarker
+  private retryPage?: PageMarker
+  private pendingProgram?: string
+  private dispatchedPage = false
 
-  liveProposal() {
-    return this.retryTexts.length ? undefined : this.proposal
+  get pageMarker(): PageMarker | undefined {
+    return this.pendingPage ?? this.retryPage
+  }
+
+  // Completed recovery also sends any missed intermediates collected by this tracker.
+  get hasPageOutput(): boolean {
+    return this.dispatchedPage || !!this.pageMarker
+  }
+
+  liveProposal(): LiveProposal | undefined {
+    if (this.pendingProgram && this.pendingPage?.seq !== undefined && !this.retryTexts.length) {
+      return { program: this.pendingProgram, seq: this.pendingPage.seq }
+    }
+    return this.pageMarker
   }
 
   private pendingFinalText = ''
@@ -399,9 +418,11 @@ export class TurnFinalReplyTracker {
     text: string,
     kind: 'none' | 'substantive' | 'wait',
     mirrored: boolean,
+    page?: PageMarker,
   ): void {
     const prevUnsent = this.unsentSubstantiveReply
     this.pendingFinalText = text
+    this.pendingPage = page
     this.pendingFinalKind = kind
     this.pendingFinalMirroredToCot = mirrored
     const nextUnsent = this.unsentSubstantiveReply
@@ -416,7 +437,7 @@ export class TurnFinalReplyTracker {
     this.onMidTurnStandalone?.(trimmed)
   }
 
-  private enqueueDispatched(kind: TurnDispatchedReplyKind, text: string): void {
+  private enqueueDispatched(kind: TurnDispatchedReplyKind, text: string, page?: PageMarker): void {
     const trimmed = trimInvisibleText(text)
     if (!trimmed) return
     if (kind === 'standalone' && isSilentReplySentinel(trimmed)) return
@@ -426,6 +447,7 @@ export class TurnFinalReplyTracker {
 
     this.seenIntermediates += 1
     if (this.seenIntermediates <= this.skipFirstIntermediates) return
+    if (page) this.dispatchedPage = true
     this.sentCount += 1
     if (kind === 'standalone') {
       this.sentStandaloneCount += 1
@@ -440,15 +462,17 @@ export class TurnFinalReplyTracker {
           this.sentCount = Math.max(0, this.sentCount - 1)
           this.sentStandaloneCount = Math.max(0, this.sentStandaloneCount - 1)
         }
-        if (err instanceof PartialReplyError) {
-          if (err.remainingText) this.retryTexts.push(err.remainingText)
-        } else if (kind === 'standalone') this.retryTexts.push(trimmed)
+        const retry = err instanceof PartialReplyError ? err.remainingText : kind === 'standalone' ? trimmed : ''
+        if (retry) {
+          this.retryTexts.push(retry)
+          this.retryPage ??= page
+        }
         this.onDispatchError?.(kind, err)
       })
   }
 
   onEvent(event: SessionEvent): void {
-    if (event.type === 'assistant/message' || event.type === 'tool/call') this.proposal = undefined
+    if (event.type === 'assistant/message' || event.type === 'tool/call') this.pendingProgram = undefined
     if (event.type === 'tool/result') {
       const callId = extractToolCallIdFromEvent(event)
       if (callId) {
@@ -478,7 +502,7 @@ export class TurnFinalReplyTracker {
         this.onStandaloneReply &&
         !isSilentReplySentinel(this.pendingFinalText)
       ) {
-        this.enqueueDispatched('standalone', this.pendingFinalText)
+        this.enqueueDispatched('standalone', this.pendingFinalText, this.pendingPage)
         this.setPendingFinal('', 'none', false)
       }
       return
@@ -496,7 +520,9 @@ export class TurnFinalReplyTracker {
       .map((b) => b.text)
 
     // Some runtimes split the conclusion and private fences across text blocks.
-    const nonEmptyTexts = publicReplyBlocks(texts).map(trimInvisibleText)
+    const projected = projectReplyBlocks(texts)
+    const page = projected.pageDetected ? { seq: eventSeqOf(event) } : undefined
+    const nonEmptyTexts = projected.texts.map(trimInvisibleText)
 
     // Ignore purely invisible/reasoning trailing assistant messages so they neither erase
     // a previously committed visible response nor leak zero-width filler text.
@@ -510,11 +536,11 @@ export class TurnFinalReplyTracker {
         this.onStandaloneReply &&
         !isSilentReplySentinel(this.pendingFinalText)
       ) {
-        this.enqueueDispatched('standalone', this.pendingFinalText)
+        this.enqueueDispatched('standalone', this.pendingFinalText, this.pendingPage)
         this.setPendingFinal('', 'none', false)
       }
       for (const part of nonEmptyTexts) {
-        this.enqueueDispatched('intermediate', part)
+        this.enqueueDispatched('intermediate', part, page)
       }
       return
     }
@@ -540,7 +566,7 @@ export class TurnFinalReplyTracker {
     // dispatch the earlier one when mid-turn delivery is enabled, or mirror it into CoT.
     if (this.pendingFinalText) {
       if (this.onStandaloneReply) {
-        this.enqueueDispatched('standalone', this.pendingFinalText)
+        this.enqueueDispatched('standalone', this.pendingFinalText, this.pendingPage)
       } else if (!this.pendingFinalMirroredToCot) {
         this.mirrorMidTurnStandalone(this.pendingFinalText)
       }
@@ -548,7 +574,7 @@ export class TurnFinalReplyTracker {
     }
 
     for (let i = 0; i < nonEmptyTexts.length - 1; i += 1) {
-      this.enqueueDispatched('intermediate', nonEmptyTexts[i]!)
+      this.enqueueDispatched('intermediate', nonEmptyTexts[i]!, page)
     }
     if (isSentinel) {
       this.setPendingFinal(standaloneText, 'none', false)
@@ -561,7 +587,7 @@ export class TurnFinalReplyTracker {
 
     if (isOpenToolWait && this.onStandaloneReply) {
       // Mid-turn standalone delivery explicitly enabled (`sendIntermediateMessages: true`).
-      this.enqueueDispatched('standalone', standaloneText)
+      this.enqueueDispatched('standalone', standaloneText, page)
       return
     }
     if ((isOpenToolWait || isScheduleWait) && !this.onStandaloneReply) {
@@ -569,13 +595,11 @@ export class TurnFinalReplyTracker {
       // pushing is off: mirror progress into CoT immediately, and mark as provisional wait
       // text so a later `<no_reply/>` cleanly silences without leaking the waiting note.
       this.mirrorMidTurnStandalone(standaloneText)
-      this.setPendingFinal(standaloneText, 'wait', true)
+      this.setPendingFinal(standaloneText, 'wait', true, page)
       return
     }
-    const seq = eventSeqOf(event)
-    const program = readProgram(texts.join('\n'))
-    if (program && seq !== undefined) this.proposal = { program, seq }
-    this.setPendingFinal(standaloneText, this.onStandaloneReply ? 'none' : 'substantive', false)
+    this.pendingProgram = projected.program
+    this.setPendingFinal(standaloneText, this.onStandaloneReply ? 'none' : 'substantive', false, page)
   }
 
   flush(): Promise<void> {
@@ -1259,15 +1283,20 @@ export class TurnStreamCollector {
         }
         this.phase = 'settled'
         this.cleanup()
-        this.options.onComplete({
-          replyText: finalReply,
-          live: reason.kind === 'completed' ? this.tracker.liveProposal() : undefined,
-          turn: completedTurn,
-          silencedByTool: this.silenceTracker.silencedByTool,
-          ...(this.silenceTracker.silenceReason
-            ? { silenceReason: this.silenceTracker.silenceReason }
-            : {}),
-        })
+        try {
+          this.options.onComplete({
+            replyText: finalReply,
+            live: reason.kind === 'completed' ? this.tracker.liveProposal() : this.tracker.pageMarker,
+            turn: completedTurn,
+            silencedByTool: this.silenceTracker.silencedByTool,
+            ...(this.silenceTracker.silenceReason
+              ? { silenceReason: this.silenceTracker.silenceReason }
+              : {}),
+          })
+        } catch (error) {
+          // The collector is already detached, so fail() would ignore a persistence failure.
+          this.options.onError(error instanceof Error ? error : new Error(String(error)))
+        }
       })
     }
   }

@@ -7,7 +7,7 @@ WorkMate is built on top of open-source software, including:
 - License: MIT License
 - Usage: Runtime kernel providing session persistence, plugin container (Cordis), Web/Desktop host transport, and base workspace shell.
 
-## WorkMate Live
+## WorkMate Pages
 - Sucrase (MIT) compiles JSX in the isolated worker.
 - QuickJS, quickjs-emscripten-core and the single-file WebAssembly build (MIT) run generated programs.
 - React and React DOM (MIT) render the standalone answer page.

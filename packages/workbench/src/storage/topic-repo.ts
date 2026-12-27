@@ -1,4 +1,4 @@
-import type { TopicStatus, TopicTitleSource } from '@workmate/channel-lark'
+import { stripCapabilityLinks, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
 import type { BridgeDatabase } from './database.js'
 
 export const DEFAULT_MAX_CHAT_TOPICS = 5_000
@@ -134,7 +134,7 @@ function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
     ...(row.last_actor_bot_id ? { lastActorBotId: row.last_actor_bot_id } : {}),
     ...(row.last_actor_name ? { lastActorName: row.last_actor_name } : {}),
     turnCount: Number(row.turn_count ?? 0),
-    ...(row.summary_text ? { summaryText: row.summary_text } : {}),
+    ...(row.summary_text ? { summaryText: stripCapabilityLinks(row.summary_text) } : {}),
     createdAtMs: Number(row.created_at_ms),
     updatedAtMs: Number(row.updated_at_ms),
     ...(lastClosedAtMs != null ? { lastClosedAtMs: Number(lastClosedAtMs) } : {}),
@@ -631,7 +631,7 @@ export class TopicRepo {
   ): ChatTopicRecord | undefined {
     const chatId = rawChatId.trim()
     const topicAnchor = rawTopicAnchor.trim()
-    const summaryText = rawSummaryText.trim()
+    const summaryText = stripCapabilityLinks(rawSummaryText.trim())
     if (!chatId || !topicAnchor || !summaryText) return undefined
     this.db
       .prepare(

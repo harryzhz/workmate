@@ -1,3 +1,4 @@
+import { liveRequest } from '@workmate/live'
 import {
   FEISHU_PII_COMPLIANCE_NOTE,
   composeLarkContextReminder,
@@ -761,6 +762,11 @@ function resolveInboundUserText(
   isExplicitSteer: boolean,
   isExplicitSwarm: boolean,
 ): string {
+  // A normalized slash command loses Markdown indentation. Only page requests
+  // need the original line start, with no replacement space for the bot mention.
+  if (liveRequest(clean) !== 'auto') {
+    return stripBotMentions(msg.text, msg.mentions, msg.botOpenId, 'original')
+  }
   const rawBody = isExplicitSteer || isExplicitSwarm ? cmd!.args : clean
   return (
     rawBody ||

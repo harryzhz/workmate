@@ -74,10 +74,10 @@ export function LivePanel(props: Props) {
   }
   const undo = state.undo.at(-1)
   const historyOpen = state.pane === 'history' && !!point
-  return <section className="wm-live" aria-label="WorkMate Live">
+  return <section className="wm-live" aria-label="WorkMate 交互页">
     <div className="wm-live-layout">
       <div className="wm-live-main">
-        <div className="wm-live-row"><strong>WorkMate Live</strong><small>本地推演 · 未执行</small></div>
+        <small>本地推演 · 未执行</small>
         <Verdict plan={plan} />
         <div className="wm-live-graph">
           <div className="wm-live-row"><b>推演 {plan.groups} 组</b><small>虚线为原方案 · 从 {initial.at} 起算</small></div>

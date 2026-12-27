@@ -534,7 +534,7 @@ export function GroupConfigDialog({
 
       {section === 'experimental' && <>
         <GroupTitle>交互式回答</GroupTitle>
-        <SettingRow title="WorkMate Live" desc="仅影响这位数字伙伴在本群的交互式回答。关闭后，已有回答保留文字。">
+        <SettingRow title="WorkMate 交互页" desc="仅对这位数字伙伴在本群生效。关闭后，已有回答保留文字。">
           <SelectMenu
             value={draft.liveEnabled ?? 'inherit'}
             options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.live ? 'on' : 'off')}

@@ -1,6 +1,7 @@
 import type { StatementSync } from 'node:sqlite'
 import {
   OUTBOUND_CARD_TEXT_MAX_CHARS,
+  stripCapabilityLinks,
   type OutboundMessageContentRecord,
   type OutboundMessageContentStore,
 } from '@workmate/channel-lark'
@@ -23,6 +24,17 @@ interface OutboundCardRow {
   readonly text: string
 }
 
+interface RecallScope { chatId: string; botId?: string }
+
+export function recalledMessageIds(db: BridgeDatabase, ids: readonly string[], scope?: RecallScope): ReadonlySet<string> {
+  if (!db.isOpen || !ids.length) return new Set()
+  const rows = db.prepare(`SELECT message_id FROM outbound_card_contents
+    WHERE message_id IN (SELECT value FROM json_each(?)) AND text = ''
+      AND (? IS NULL OR chat_id = ?) AND (? IS NULL OR bot_id = ?)`)
+    .all(JSON.stringify(ids), scope?.chatId ?? null, scope?.chatId ?? null, scope?.botId ?? null, scope?.botId ?? null)
+  return new Set(rows.map(row => String(row.message_id)))
+}
+
 /**
  * Cross-bot persistent SQLite repository for outbound Feishu interactive card
  * Markdown bodies (`outbound_card_contents`). Bounded by 30-day TTL and a hard
@@ -35,6 +47,8 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
   private writesSincePrune = 0
 
   private readonly upsertStmt: StatementSync
+  private readonly recallStmt: StatementSync
+  private readonly isRecalledStmt: StatementSync
   private readonly pruneExpiredStmt: StatementSync
   private readonly countStmt: StatementSync
   private readonly pruneOverflowStmt: StatementSync
@@ -64,7 +78,23 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
          bot_id = excluded.bot_id,
          chat_id = COALESCE(excluded.chat_id, outbound_card_contents.chat_id),
          text = excluded.text,
-         updated_at_ms = excluded.updated_at_ms`,
+         updated_at_ms = excluded.updated_at_ms
+       WHERE outbound_card_contents.text <> ''
+         AND outbound_card_contents.bot_id = excluded.bot_id
+         AND (excluded.chat_id IS NULL OR outbound_card_contents.chat_id IS NULL
+              OR outbound_card_contents.chat_id = excluded.chat_id)`,
+    )
+    // An empty body is a bounded recall marker, including for events that beat the send ACK.
+    // A marker identifies the partner receiving the recall, not the author of a cached card.
+    this.recallStmt = this.db.prepare(
+      `INSERT INTO outbound_card_contents (message_id, bot_id, chat_id, text, updated_at_ms)
+       VALUES (?, ?, ?, '', ?)
+       ON CONFLICT(message_id) DO UPDATE SET
+         text = '', bot_id = excluded.bot_id, chat_id = excluded.chat_id, updated_at_ms = excluded.updated_at_ms
+       WHERE outbound_card_contents.chat_id IS NULL OR outbound_card_contents.chat_id = excluded.chat_id`,
+    )
+    this.isRecalledStmt = this.db.prepare(
+      "SELECT 1 FROM outbound_card_contents WHERE message_id = ? AND text = ''",
     )
     this.pruneExpiredStmt = this.db.prepare(
       'DELETE FROM outbound_card_contents WHERE updated_at_ms < ?',
@@ -86,7 +116,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
   record(entry: OutboundMessageContentRecord): void {
     if (!this.db.isOpen) return
     const messageId = entry.messageId?.trim()
-    const rawText = entry.text?.trim()
+    const rawText = stripCapabilityLinks(entry.text.trim())
     if (!messageId || !rawText) return
 
     const botId = entry.botId?.trim() || 'unknown'
@@ -100,6 +130,26 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
       : Date.now()
 
     this.upsertStmt.run(messageId, botId, chatId, text, updatedAtMs)
+    this.afterWrite(updatedAtMs)
+  }
+
+  recall(messageId: string, botId: string, chatId: string): void {
+    if (!this.db.isOpen || !messageId.trim() || !chatId.trim()) return
+    const now = Date.now()
+    this.recallStmt.run(messageId.trim(), botId, chatId.trim(), now)
+    this.afterWrite(now)
+  }
+
+  isRecalled(messageId: string, scope?: RecallScope): boolean {
+    if (scope) return recalledMessageIds(this.db, [messageId.trim()], scope).size > 0
+    return this.db.isOpen && !!this.isRecalledStmt.get(messageId.trim())
+  }
+
+  recalledIds(messageIds: readonly string[]) {
+    return recalledMessageIds(this.db, messageIds)
+  }
+
+  private afterWrite(updatedAtMs: number) {
     this.writesSincePrune += 1
     if (this.writesSincePrune >= this.pruneEveryWrites) {
       this.writesSincePrune = 0
@@ -107,7 +157,7 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
     }
   }
 
-  getMany(messageIds: readonly string[]): ReadonlyMap<string, string> {
+  getMany(messageIds: readonly string[], chatId?: string): ReadonlyMap<string, string> {
     const result = new Map<string, string>()
     if (!this.db.isOpen || messageIds.length === 0) return result
 
@@ -128,12 +178,12 @@ export class OutboundCardRepo implements OutboundMessageContentStore {
         .prepare(
           `SELECT message_id, text
              FROM outbound_card_contents
-            WHERE message_id IN (${placeholders})`,
+            WHERE message_id IN (${placeholders}) AND (? IS NULL OR chat_id = ?)`,
         )
-        .all(...batch) as unknown as OutboundCardRow[]
+        .all(...batch, chatId ?? null, chatId ?? null) as unknown as OutboundCardRow[]
       for (const row of rows) {
         if (row.message_id && row.text) {
-          result.set(row.message_id, row.text)
+          result.set(row.message_id, stripCapabilityLinks(row.text))
         }
       }
     }

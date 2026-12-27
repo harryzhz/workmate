@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { liveReminder, liveScope } from '../src/live.js'
+import { inspectPersistedTurnCompletion } from '../src/turn-recovery.js'
 import { TurnFinalReplyTracker } from '../src/turn-stream-collector.js'
 
 const bot = { id: 'test', enabled: true, groupAccessMode: 'all_joined', experimental: { live: true } } as LarkBotConfig
@@ -52,6 +53,49 @@ describe('Live admission and delivery', () => {
     await tracker.flush()
     expect(tracker.result()).toBe(parts.slice(0, 4).join('\n'))
     expect(send).not.toHaveBeenCalled()
+  })
+
+  it('removes split versioned headers before final, tool and retry delivery', async () => {
+    const send = vi.fn()
+    const tracker = new TurnFinalReplyTracker({ onIntermediate: send, onStandaloneReply: send })
+    const emit = (parts: string[], tool = false) => tracker.onEvent({
+      type: 'assistant/message', seq: 42, data: { turn: 1, message: { content: [
+        ...parts.map(text => ({ type: 'text', text })), ...(tool ? [{ type: 'tool-call' }] : []),
+      ] } },
+    } as unknown as SessionEvent)
+    emit(['工具进度\r', '\n```workmate-live-j', 'sx v=2\n私有内容\n```'], true)
+    emit(['公开结论', ...'```workmate-live-jsx', '私有内容', '```'])
+    await tracker.flush()
+    expect(send.mock.calls).toEqual([['工具进度']])
+    expect(tracker.result()).toBe('公开结论')
+    expect(tracker.liveProposal()).toEqual({ seq: 42 })
+    emit(['重试结论', '```workmate-li', 've-jsx\n私有内容'])
+    await tracker.flush()
+    expect(send.mock.calls).toEqual([['工具进度'], ['公开结论']])
+    expect(tracker.result()).toBe('重试结论')
+    expect(tracker.liveProposal()).toEqual({ seq: 42 })
+  })
+
+  it.each([
+    { parts: ['```workmate-live-j', 'sx v=2\nprivate'], protected: true },
+    { parts: ['```workmate-live', '-jsx\nprivate'], protected: true },
+    { parts: ['```workmate-live-jsx\nprivate'], protected: true },
+    { parts: ['```workmate-live\nprivate\n```'], protected: false },
+    { parts: ['````md', '```workmate-live-j', 'sx v=2', '```', '````'], protected: false },
+  ])('tracks the page boundary during completed recovery for $parts', async ({ parts, protected: protectedReply }) => {
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'assistant/message', data: { turn: 1, message: {
+        content: ['公开正文', ...parts].map(text => ({ type: 'text', text })),
+      } } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const ctx = { sessions: { get: () => ({ snapshotEvents: () => events }) } } as unknown as Context
+    const recovered = await inspectPersistedTurnCompletion(ctx, 'session', 'message', { targetTurn: 1 })
+    if (recovered.state !== 'completed') throw Error('missing completion')
+    expect(!!recovered.pageDetected).toBe(protectedReply)
+    expect(JSON.stringify(recovered)).not.toContain('private')
+    if (protectedReply) expect(recovered.replyText).toBe('公开正文')
   })
 
   it('joins split private blocks before intermediate dispatch, including recovery replay', async () => {

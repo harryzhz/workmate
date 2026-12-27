@@ -1,5 +1,8 @@
+import { pageReceiptScope } from './page-entry.js'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
+import { publicMessageBody, stripCapabilityLinks } from './capability-links.js'
+import { confirmCardPatch, recallCard, type CardPatchOptions } from './card-update.js'
 import { contactRequest, createLarkHttpInstance, replyRequest, type LarkContactRequest } from './lark-contact-request.js'
 import {
   createReadyCardCallbackStatus,
@@ -61,6 +64,7 @@ import { parseLarkMessageContent } from './message-parser.js'
 import {
   InMemoryOutboundMessageContentStore,
   backfillInteractiveHistoryMessages,
+  visibleHistoryItems,
   recordOutboundCardMessage,
   type OutboundMessageContentStore,
 } from './outbound-card-content.js'
@@ -119,7 +123,7 @@ function assertLarkApiResponseOk(res: unknown, action: string): void {
   const rec = res as { code?: unknown; msg?: unknown }
   if (typeof rec.code === 'number' && rec.code !== 0) {
     const msg =
-      typeof rec.msg === 'string' && rec.msg.trim() ? rec.msg.trim() : `${action} failed`
+      typeof rec.msg === 'string' && rec.msg.trim() ? stripCapabilityLinks(rec.msg.trim()) : `${action} failed`
     const err = new Error(msg) as Error & { code?: number; msg?: string }
     err.code = rec.code
     err.msg = msg
@@ -194,6 +198,8 @@ function serializeReplyContent(payload: LarkReplyContent | undefined) {
 }
 
 export interface SendLarkReplyOptions extends LarkReplyContent {
+  /** Require the sending application and the platform's chat receipt for a shared page. */
+  readonly pageAppId?: string
   /** Each SDK call starts a new attempt. Only an explicit rejection makes it safe to resend. */
   readonly onAttemptState?: (state: 'attempted' | 'rejected') => void
   /** Cancels pending attempts, including the rate-limit wait. */
@@ -219,6 +225,9 @@ export interface SendLarkProactiveOptions {
 }
 
 export interface SendLarkReplyResult {
+  readonly partMessageIds?: readonly string[]
+  readonly larkAppId?: string
+  readonly chatId?: string
   /** The previous request was explicitly rejected and the caller withdrew its retry. */
   readonly retrySkipped?: true
   readonly messageId?: string
@@ -429,7 +438,7 @@ export class LarkBotTransport {
       botOpenId: this.botOpenId,
       startedAtMs: this.startedAtMs,
       lastEventAtMs: this.lastEventAtMs,
-      lastError: this.lastError,
+      lastError: this.lastError && stripCapabilityLinks(this.lastError),
     }
   }
 
@@ -565,7 +574,14 @@ export class LarkBotTransport {
         this.lastEventAtMs = Date.now()
         try {
           const parsed = normalizeRecalledEvent(data, this.getEventScope())
-          if (!parsed || !this.callbacks.onMessageRecalled) return
+          if (!parsed) return
+          try {
+            recallCard(this.outboundMessageStore, parsed.messageId, this.bot.id, parsed.chatId)
+          } catch (err) {
+            // Cache errors must not prevent revocation of published pages or cancellation of the turn.
+            this.log('error', `撤回卡片缓存失效失败: ${describeLarkApiError(err).message}`)
+          }
+          if (!this.callbacks.onMessageRecalled) return
           void Promise.resolve()
             .then(() => this.callbacks.onMessageRecalled?.(parsed))
             .catch((err) => {
@@ -680,7 +696,7 @@ export class LarkBotTransport {
         wsLifecycle.state = 'error'
         const message = err instanceof Error ? err.message.trim() : String(err).trim()
         this.connected = false
-        this.lastError = message || '飞书长连接异常终止'
+        this.lastError = message ? stripCapabilityLinks(message) : '飞书长连接异常终止'
         this.log(
           'error',
           `Lark WSClient error for bot "${this.bot.name}" (${this.bot.larkAppId}): ${this.lastError}`,
@@ -1220,7 +1236,7 @@ export class LarkBotTransport {
         this.recordOutboundCardContent(
           data?.message_id,
           options.content,
-          options.receiveIdType === 'chat_id' ? options.receiveId : undefined,
+          res.data?.chat_id || (options.receiveIdType === 'chat_id' ? options.receiveId : undefined),
         )
       }
       return {
@@ -1247,7 +1263,7 @@ export class LarkBotTransport {
       this.recordOutboundCardContent(
         data?.message_id,
         options.content,
-        (options.receiveIdType ?? 'chat_id') === 'chat_id' ? options.receiveId : undefined,
+        res.data?.chat_id || ((options.receiveIdType ?? 'chat_id') === 'chat_id' ? options.receiveId : undefined),
       )
     }
     return {
@@ -1258,6 +1274,9 @@ export class LarkBotTransport {
   }
 
   async sendReply(options: SendLarkReplyOptions): Promise<SendLarkReplyResult> {
+    if (options.pageAppId !== undefined && (!options.pageAppId || options.pageAppId !== this.bot.larkAppId)) {
+      throw Error('交互页发送应用不匹配')
+    }
     const initial = serializeReplyContent(options)
     if (!initial) {
       this.log(
@@ -1290,8 +1309,9 @@ export class LarkBotTransport {
               data: { receive_id: options.chatId, msg_type: msgType, content },
             })
         assertLarkApiResponseOk(res, 'sendReply')
+        if (options.pageAppId && res?.code !== 0) throw Error('交互页发送回执未确认')
       } catch (err) {
-        if (options.onAttemptState && (res?.code || isLarkApiRejection(err))) {
+        if (options.onAttemptState && ((typeof res?.code === 'number' && res.code !== 0) || isLarkApiRejection(err))) {
           options.onAttemptState('rejected')
         }
         throw err
@@ -1299,11 +1319,13 @@ export class LarkBotTransport {
       const data = (
         res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
       )?.data
+      const scope = options.pageAppId ? pageReceiptScope(res?.data, this.bot.larkAppId, options.chatId) : undefined
       this.recordSentMessageId(data?.message_id)
       if (msgType === 'interactive') {
         this.recordOutboundCardContent(data?.message_id, content, options.chatId)
       }
       return {
+        ...scope,
         messageId: data?.message_id,
         rootId: data?.root_id,
         threadId: data?.thread_id,
@@ -1349,23 +1371,16 @@ export class LarkBotTransport {
   async patchMessageCard(
     messageId: string,
     card: Record<string, unknown>,
-    options?: { readonly throwOnError?: boolean },
+    options: CardPatchOptions = {},
   ): Promise<void> {
     try {
       const rawContent = JSON.stringify(card)
-      const res = await this.client.im.message.patch({
-        path: { message_id: messageId },
-        data: { content: rawContent },
-      })
-      if (options?.throwOnError) {
-        assertLarkApiResponseOk(res, 'patchMessageCard')
-      }
-      const resCode = (res as { code?: unknown } | undefined)?.code
-      if (typeof resCode !== 'number' || resCode === 0) {
-        this.recordOutboundCardContent(messageId, rawContent)
-      }
+      await confirmCardPatch(this.outboundMessageStore, messageId, options,
+        () => this.client.im.message.patch({ path: { message_id: messageId }, data: { content: rawContent } }),
+        () => this.recordOutboundCardContent(messageId, rawContent),
+      )
     } catch (err) {
-      if (options?.throwOnError) throw err
+      if (options.throwOnError) throw err
       this.log(
         'warn',
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1713,10 +1728,8 @@ export class LarkBotTransport {
         : Math.min(HISTORY_PAGE_SIZE, remaining)
       const res = await this.fetchHistoryPage(scope, pageSize, pageToken)
 
-      const rawItems = [...(res.data?.items ?? [])]
-      for (const raw of rawItems) {
-        const item = raw as Record<string, unknown>
-        if (Boolean(item.deleted)) continue
+      const rawItems = visibleHistoryItems(res.data?.items ?? [], this.outboundMessageStore)
+      for (const item of rawItems) {
         const messageId = typeof item.message_id === 'string' ? item.message_id : ''
         if (!messageId) continue
         const rootId = typeof item.root_id === 'string' && item.root_id ? item.root_id : undefined
@@ -1733,27 +1746,46 @@ export class LarkBotTransport {
       pageToken = nextToken
     }
 
-    return this.backfillInteractiveMessages(mapped.reverse())
+    return this.backfillInteractiveMessages(mapped.reverse(), options.chatId)
+  }
+
+  isMessageRecalled(messageId: string): boolean {
+    return this.outboundMessageStore.isRecalled(messageId)
+  }
+
+  hasRecalledMessage(messageIds: readonly string[]): boolean {
+    return this.outboundMessageStore.recalledIds(messageIds).size > 0
   }
 
   async getMessageDetail(
     messageId: string,
-    options: { readonly downloadResources?: boolean; readonly includeRaw?: boolean } = {},
+    options: {
+      readonly downloadResources?: boolean
+      readonly includeRaw?: boolean
+      /** A quote must retain all forwarded sources or be omitted entirely. */
+      readonly forQuote?: boolean
+    } = {},
   ): Promise<LarkMessageDetail | undefined> {
     const res = await this.client.im.message.get({ path: { message_id: messageId } })
     const items = (res.data?.items ?? []) as Array<Record<string, unknown>>
     if (items.length === 0) return undefined
 
     const primary = items[0]!
+    if (Boolean(primary.deleted) || primary.message_id !== messageId || this.isMessageRecalled(messageId)) {
+      return undefined
+    }
     const rawBase = await this.formatApiMessageItem(primary)
     const rawSubs: LarkHistoryMessage[] = []
     if (rawBase.msgType === 'merge_forward' && items.length > 1) {
-      for (const sub of items.slice(1)) {
+      const visible = visibleHistoryItems(items.slice(1), this.outboundMessageStore)
+      if (options.forQuote && visible.length !== items.length - 1) return undefined
+      for (const sub of visible) {
         rawSubs.push(await this.formatApiMessageItem(sub))
       }
     }
-    const [base, ...backfilledSubs] = this.backfillInteractiveMessages([rawBase, ...rawSubs])
-    const resolvedBase = base!
+    const [resolvedBase, ...backfilledSubs] = this.backfillInteractiveMessages([rawBase, ...rawSubs], rawBase.chatId)
+    if (!resolvedBase || resolvedBase.messageId !== messageId) return undefined
+    if (options.forQuote && backfilledSubs.length !== rawSubs.length) return undefined
     const text =
       resolvedBase.msgType === 'merge_forward' && backfilledSubs.length > 0
         ? backfilledSubs
@@ -1771,6 +1803,7 @@ export class LarkBotTransport {
     if (options.downloadResources && resolvedBase.resources.length > 0) {
       downloaded = []
       for (const r of resolvedBase.resources.slice(0, 10)) {
+        if (this.isMessageRecalled(messageId)) return undefined
         const buf = await this.downloadResourceBuffer(messageId, r.key, r.type)
         if (buf) {
           downloaded.push({
@@ -1783,10 +1816,13 @@ export class LarkBotTransport {
       }
     }
 
+    const forwardedMessageIds = backfilledSubs.map(item => item.messageId)
+    if (this.hasRecalledMessage([messageId, ...forwardedMessageIds])) return undefined
     return {
       ...resolvedBase,
       text,
-      ...(options.includeRaw ? { rawContent } : {}),
+      ...(options.forQuote && forwardedMessageIds.length ? { forwardedMessageIds } : {}),
+      ...(options.includeRaw ? { rawContent: publicMessageBody(rawContent) } : {}),
       ...(downloaded && downloaded.length > 0 ? { downloaded } : {}),
     }
   }
@@ -1805,8 +1841,10 @@ export class LarkBotTransport {
     })
   }
 
-  private backfillInteractiveMessages(messages: LarkHistoryMessage[]): LarkHistoryMessage[] {
-    return backfillInteractiveHistoryMessages(messages, this.outboundMessageStore, (msg) =>
+  private backfillInteractiveMessages(messages: LarkHistoryMessage[], chatId?: string): LarkHistoryMessage[] {
+    const recalled = this.outboundMessageStore.recalledIds(messages.map(item => item.messageId))
+    const visible = messages.filter(item => !recalled.has(item.messageId))
+    return backfillInteractiveHistoryMessages(visible, this.outboundMessageStore, chatId, (msg) =>
       this.log('warn', msg),
     )
   }
@@ -1872,7 +1910,7 @@ export class LarkBotTransport {
       ...(senderName ? { senderName } : {}),
       senderType,
       msgType,
-      text: text || (resources.length > 0 ? `[${msgType}]` : ''),
+      text: stripCapabilityLinks(text) || (resources.length > 0 ? `[${msgType}]` : ''),
       createTimeMs: Number.isFinite(createTimeMs) && createTimeMs > 0 ? createTimeMs : 0,
       resources,
     }
@@ -1952,6 +1990,6 @@ export class LarkBotTransport {
   }
 
   private log(level: 'info' | 'warn' | 'error', message: string): void {
-    this.callbacks.logger?.(level, message)
+    this.callbacks.logger?.(level, stripCapabilityLinks(message))
   }
 }

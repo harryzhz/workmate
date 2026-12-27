@@ -1,6 +1,8 @@
-import { isLarkMessageRecalledError, liveReplyParts, liveReplyText, type InboundLarkMessage,
-  type LarkBotTransport, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
+import { isLarkCardFallbackError, isLarkMessageRecalledError, isLarkRateLimitError, liveReplyParts, liveReplyText,
+  type InboundLarkMessage, type LarkBotTransport, type ReplyFooterOptions,
+  type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import type { LiveProposal } from '../turn-stream-collector.js'
+import { confirmedParts, pageReplyAnchor } from './audience.js'
 import type { LiveService } from './service.js'
 
 export class LiveDeliveryError extends Error {
@@ -12,9 +14,11 @@ interface Delivery {
   proposal?: LiveProposal
   msg: InboundLarkMessage
   session: string
-  sessionMode?: string
   text: string
   empty: boolean
+  recoveredText?: boolean
+  useCard: boolean
+  footer: ReplyFooterOptions
   transport: Pick<LarkBotTransport, 'sendReply'>
   replyMode: SendLarkReplyOptions['replyMode']
   signal: AbortSignal
@@ -23,28 +27,26 @@ interface Delivery {
   record(message: string): void
 }
 
-type Prepared = Awaited<ReturnType<LiveService['prepare']>>
-
-async function prepare(input: Delivery, text: string): Promise<Prepared> {
+async function prepare(input: Delivery) {
   const { service, proposal, msg, session, signal } = input
-  if (!proposal || input.empty) return
+  if (!proposal?.program || input.empty) return
   try {
-    return await service?.prepare(msg, session, proposal.seq, proposal.program, text, signal, input)
+    return await service?.prepare(msg, session, proposal.seq, proposal.program, input.replyMode, signal)
   } catch {
-    input.warn('[workmate] Live program unavailable, preserving the text reply')
+    input.warn('[workmate] 交互页不可用，保留完整文字回复')
   }
 }
 
-const retired = () => new LiveDeliveryError('Live 已取消或失效，已停止投递', true)
-
+const retired = () => new LiveDeliveryError('交互页已取消或失效，已停止投递', true)
 const PART_TIMEOUT_MS = 5000
 const MAX_DELIVERY_MS = 60_000
+type Part = ReturnType<typeof liveReplyParts>[number]
 
-async function sendPart(input: Delivery, post: Record<string, unknown>, anchor: string,
+async function sendPart(input: Delivery, part: Part, anchor: string,
   stopped: () => boolean, overall: number, canReplace: boolean) {
   const now = Date.now()
   const remaining = Math.min(PART_TIMEOUT_MS, overall - now)
-  if (remaining <= 0) throw Error('Live delivery deadline reached')
+  if (remaining <= 0) throw Error('交互页投递超时')
   const deadline = now + remaining
   const timeout = new AbortController()
   const signal = AbortSignal.any([input.signal, timeout.signal])
@@ -58,14 +60,16 @@ async function sendPart(input: Delivery, post: Record<string, unknown>, anchor: 
   let rejected = false
   try {
     const sent = await Promise.race([input.transport.sendReply({
-      post, chatId: input.msg.chatId, replyToMessageId: anchor, replyMode: input.replyMode,
+      card: part.card, post: part.post, pageAppId: input.msg.larkAppId,
+      chatId: input.msg.chatId, replyToMessageId: anchor, replyMode: input.replyMode,
       signal, httpDeadlineMs: deadline, resolveRetryTarget: () => stopped() ? undefined : anchor,
       onAttemptState: state => { rejected = state === 'rejected' },
     }), aborted])
     signal.throwIfAborted()
     return sent
   } catch (error) {
-    if (!canReplace || !rejected || stopped() || signal.aborted || isLarkMessageRecalledError(error)) throw error
+    if (!canReplace || !rejected || (part.card && !isLarkCardFallbackError(error)) || stopped() || signal.aborted ||
+        isLarkMessageRecalledError(error) || isLarkRateLimitError(error)) throw error
     return null
   } finally {
     clearTimeout(timer)
@@ -73,52 +77,58 @@ async function sendPart(input: Delivery, post: Record<string, unknown>, anchor: 
   }
 }
 
-// Each confirmed part is final. Only an explicit rejection of the last part
-// allows us to replace that unsent suffix with plain rich text.
+// Never replay an acknowledged prefix. An explicit card rejection can switch
+// the unsent suffix to post. An uncertain response stops delivery entirely.
 export async function deliverLive(input: Delivery) {
-  const { msg, replyMode, service } = input
-  let text = input.empty ? '想探索什么？请在 /live 后写下问题和希望调整的条件。' : liveReplyText(input.text)
-  let ready = await prepare(input, text)
-  if (!ready && !input.empty) text += '\n\n未生成可用交互，请补充条件后用 /live 重试。'
+  const { msg, replyMode, service, footer } = input
+  let text = input.empty ? '想用交互页探索什么？请在 /page 后写下问题。' : liveReplyText(input.text)
+  let ready = await prepare(input)
+  if (!ready && !input.empty && !input.recoveredText) text += '\n\n未生成可用交互页，请补充条件后用 /page 重试。'
   const confirmed: SendLarkReplyResult[] = []
-  const recalled = (id: string) => service?.recalls?.has(msg.botId, id)
-  const stopped = () => input.signal.aborted || input.cancelled() || recalled(msg.messageId) ||
-    confirmed.some(r => recalled(r.messageId!)) || (!!ready && !ready.available())
+  let anchor = pageReplyAnchor(msg, replyMode)
+  const associated = new Set([msg.messageId, anchor])
+  const stopped = () => input.signal.aborted || input.cancelled() ||
+    (ready ? !ready.available([...associated]) : !!service?.hasRecalled(msg, [...associated]))
   if (stopped()) throw retired()
-  let anchor = msg.replyAnchorMessageId || msg.messageId
+  if (msg.threadId && (replyMode === 'chat' || !msg.rootId)) {
+    throw new LiveDeliveryError('交互页话题信息不完整，已停止投递')
+  }
   try {
-    const parts = ready?.parts ?? liveReplyParts(text)
-    // Reserve room for the rejected tail and its notice, without extending the budget on retries.
-    const attempts = parts.length + (ready ? 2 : 0)
-    const overall = Date.now() + Math.min(MAX_DELIVERY_MS, attempts * PART_TIMEOUT_MS)
-    let first: SendLarkReplyResult | undefined
-    for (let i = 0; i < parts.length; i++) {
+    const parts = liveReplyParts(text, footer, input.useCard, ready?.entry)
+    const overall = Date.now() + MAX_DELIVERY_MS
+    while (parts.length) {
       if (stopped()) throw retired()
-      const { post, markdown } = parts[i]!
-      const last = i === parts.length - 1
-      const sent = await sendPart(input, post, anchor, stopped, overall, last && !!ready)
+      const part = parts.shift()!
+      const last = !parts.length
+      const sent = await sendPart(input, part, anchor, stopped, overall, !!part.card || (last && !!ready))
       if (sent === null) {
-        ready = undefined
-        const notice = '\n\n交互链接发送失败，请用 /live 重试。'
-        text += notice
-        parts.push(...liveReplyParts(markdown + notice))
+        if (part.card) {
+          const suffix = [part, ...parts].map(p => p.markdown).join('\n\n')
+          parts.splice(0, parts.length, ...liveReplyParts(suffix, footer, false, ready?.entry))
+        } else {
+          ready = undefined
+          const notice = '\n\n交互页链接发送失败，请用 /page 重试。'
+          text += notice
+          parts.push(...liveReplyParts(part.markdown + notice, footer, false))
+        }
         continue
       }
-      const id = sent.messageId?.trim()
-      if (stopped() || (id && recalled(id))) throw retired()
-      if (!id) throw new LiveDeliveryError('Live 回复回执未确认，未重复发送')
       confirmed.push(sent)
-      if (last && ready && !ready.delivered(id, confirmed)) throw retired()
-      input.record(id)
-      first ??= sent
-      if (last) return { sent: { ...first, ...sent, rootId: sent.rootId || first.rootId,
-        threadId: sent.threadId || first.threadId }, text, cancelled: false }
-      if (replyMode === 'new-topic') anchor = first.rootId || first.messageId!
+      const ids = confirmedParts(msg, replyMode, confirmed)
+      if (!ids) {
+        throw new LiveDeliveryError('交互页回复回执缺失或受众不一致，已停止投递')
+      }
+      associated.add(sent.messageId!)
+      if (stopped() || (last && ready && !ready.delivered(confirmed))) throw retired()
+      input.record(sent.messageId!)
+      if (last) return { sent: ids.length === 1 ? sent : { ...sent, partMessageIds: ids }, text, cancelled: false }
+      anchor = pageReplyAnchor(msg, replyMode, confirmed[0])
+      associated.add(anchor)
     }
-    throw new LiveDeliveryError('Live 没有可投递的正文')
+    throw new LiveDeliveryError('交互页没有可投递的正文')
   } catch (error) {
     if (error instanceof LiveDeliveryError) throw error
     if (stopped() || isLarkMessageRecalledError(error)) throw retired()
-    throw new LiveDeliveryError(`Live 回复未确认，已送达 ${confirmed.length} 段，未重复发送`)
+    throw new LiveDeliveryError(`交互页回复未确认，已送达 ${confirmed.length} 段，未重复发送`)
   }
 }

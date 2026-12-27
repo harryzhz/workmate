@@ -6,6 +6,8 @@ import {
   LarkBotConfigSchema,
   OUTBOUND_CARD_TEXT_MAX_CHARS,
   buildReplyCard,
+  formatSdkLogArgs,
+  describeLarkApiError,
   extractInteractiveCardMarkdown,
   isFeishuCardPlaceholderText,
   type OutboundMessageContentStore,
@@ -284,6 +286,9 @@ describe('Outbound Feishu Schema 2.0 interactive card Markdown extraction & back
 
     // Graceful degradation when backing store throws
     const brokenStore: OutboundMessageContentStore = {
+      recall: () => {},
+      isRecalled: () => false,
+      recalledIds: () => new Set(),
       record: () => {
         throw new Error('disk full')
       },
@@ -324,5 +329,167 @@ describe('Outbound Feishu Schema 2.0 interactive card Markdown extraction & back
     ).resolves.toMatchObject({ messageId: 'om_broken' })
     const degraded = await transportC.listMessages({ chatId: 'oc_team' })
     expect(degraded[0]?.text).toBe(FEISHU_CARD_FALLBACK_TEXT)
+  })
+})
+
+describe('Feishu history and PATCH receipts', () => {
+  const card = (content: string) => ({ body: { elements: [{ tag: 'markdown', content }] } })
+  const item = (message_id: string, msg_type = 'interactive', content = '{}') => ({
+    message_id, chat_id: 'oc_team', msg_type, sender: { sender_type: 'app' }, body: { content },
+  })
+
+  function fixture(items: unknown[] = []) {
+    const store = new InMemoryOutboundMessageContentStore()
+    const logger = vi.fn()
+    const transport = new LarkBotTransport(createBot(), { onMessage: () => {}, logger }, { outboundMessageStore: store })
+    const messages = async () => ({ code: 0, data: { items } })
+    const patch = vi.fn<() => Promise<unknown>>()
+    attachMockClient(transport, { im: { message: { patch, get: messages, list: messages } } })
+    return { store, transport, patch, logger }
+  }
+
+  it('ignores deleted items before reading their bodies, consulting the cache or downloading resources', async () => {
+    const deleted = {
+      ...item('om_removed'), deleted: true,
+      get body() { throw new Error('deleted message body was accessed') },
+    }
+    const items = [deleted] as unknown[]
+    const { store, transport } = fixture(items)
+    store.record({ messageId: 'om_removed', chatId: 'oc_team', text: '撤回正文', updatedAtMs: 1 })
+    const lookup = vi.spyOn(store, 'getMany')
+    const download = vi.spyOn(transport, 'downloadResourceBuffer')
+    const options = { includeRaw: true, downloadResources: true }
+    expect(await transport.getMessageDetail('om_removed', options)).toBeUndefined()
+    expect(await transport.listMessages({ chatId: 'oc_team' })).toEqual([])
+    items.unshift(item('om_forward', 'merge_forward'))
+    items.push(item('om_visible', 'text', JSON.stringify({ text: '保留正文' })))
+    const detail = await transport.getMessageDetail('om_forward', options)
+    expect(detail?.text).toContain('保留正文')
+    expect(await transport.getMessageDetail('om_forward', { forQuote: true })).toBeUndefined()
+    expect(JSON.stringify(detail)).not.toContain('撤回正文')
+    expect(lookup).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
+  })
+
+  it('honors a recall before a lagging list or forwarded child reports deletion', async () => {
+    const stale = { ...item('om_stale', 'text'), get body() { throw Error('stale body accessed') } }
+    const items = [stale] as unknown[]
+    const { transport, store } = fixture(items)
+    store.recall('om_stale', 'bot-alpha', 'oc_team')
+    expect(await transport.listMessages({ chatId: 'oc_team' })).toEqual([])
+    items.unshift(item('om_forward', 'merge_forward'))
+    items.push(item('om_visible', 'text', JSON.stringify({ text: '保留正文' })))
+    const publicDetail = await transport.getMessageDetail('om_forward')
+    expect(publicDetail?.text).toContain('保留正文')
+    expect(publicDetail).not.toHaveProperty('forwardedMessageIds')
+    expect(await transport.getMessageDetail('om_forward', { forQuote: true })).toBeUndefined()
+    items.splice(1, 1)
+    const detail = await transport.getMessageDetail('om_forward', { forQuote: true })
+    expect(detail?.forwardedMessageIds).toEqual(['om_visible'])
+    const ids = ['om_forward', ...detail!.forwardedMessageIds!]
+    expect(transport.hasRecalledMessage(ids)).toBe(false)
+    store.recall('om_visible', 'bot-beta', 'oc_team')
+    expect(transport.hasRecalledMessage(ids)).toBe(true)
+  })
+
+  it('drops a combined quote if a child is recalled while formatting the remaining children', async () => {
+    const items = [item('forward', 'merge_forward'), item('first', 'text', '{"text":"旧正文"}')]
+    const { transport, store } = fixture(items)
+    items.push({
+      ...item('second', 'text'),
+      get body() {
+        store.recall('first', 'other-bot', 'oc_team')
+        return { content: '{"text":"保留正文"}' }
+      },
+    })
+    expect(await transport.getMessageDetail('forward', { forQuote: true })).toBeUndefined()
+    expect((await transport.getMessageDetail('forward'))?.text).toContain('保留正文')
+  })
+
+  it('never backfills another chat or allows a conflicting writer to replace a cached card', async () => {
+    const entry = item('om_scoped')
+    const { store, transport } = fixture([entry])
+    const original = { messageId: 'om_scoped', botId: 'sender', chatId: 'oc_original', text: '原群正文', updatedAtMs: 1 }
+    store.record(original)
+    store.record({ ...original, chatId: 'oc_team', text: '错误群' })
+    store.record({ ...original, botId: 'other', text: '错误应用' })
+    expect((await transport.getMessageDetail('om_scoped'))?.text).toBe('')
+    expect((await transport.listMessages({ chatId: 'oc_team' }))[0]?.text).toBe('')
+    entry.chat_id = 'oc_original'
+    expect((await transport.getMessageDetail('om_scoped'))?.text).toBe('原群正文')
+    expect((await transport.listMessages({ chatId: 'oc_team' }))[0]?.text).toBe('')
+  })
+
+  it('keeps public links but strips page, follow and session grants from post history, raw replies, cache and logs', async () => {
+    const page = 'https://example.org/workmate-live#grantMarker~followMarker'
+    const viewer = 'https://example.org/api/workmate/open?session=grantMarker&ticket=grantMarker'
+    const wrapped = 'https://example.org/open?url=' + encodeURIComponent(encodeURIComponent(page))
+    const publicUrl = 'https://example.org/guide?q=a%20b'
+    const urls = [page, viewer, wrapped, encodeURIComponent(viewer), encodeURIComponent(encodeURIComponent(page)), publicUrl]
+    const content = JSON.stringify({ content: [urls.map(href => ({ tag: 'a', text: '链接', href }))] })
+    const { store, transport, patch, logger } = fixture([item('om_post', 'post', content)])
+    const detail = await transport.getMessageDetail('om_post', { includeRaw: true })
+    const history = await transport.listMessages({ chatId: 'oc_team' })
+    const markdown = urls.map(href => '[链接](' + href + ')').join(' ')
+    patch.mockResolvedValueOnce({ code: 0 }).mockResolvedValueOnce({ code: 230025, msg: markdown })
+    await transport.patchMessageCard('om_cached', card(markdown), { throwOnError: true })
+    await transport.patchMessageCard('om_cached', card('rejected'))
+    for (const projected of [detail?.text, JSON.parse(detail!.rawContent!), history,
+      store.getMany(['om_cached']).get('om_cached'), logger.mock.calls,
+      formatSdkLogArgs([new Error(markdown)]).text, describeLarkApiError({ msg: markdown }).message]) {
+      expect(JSON.stringify(projected)).toContain(publicUrl)
+      expect(JSON.stringify(projected)).not.toMatch(/grantMarker|followMarker|rejected/)
+    }
+  })
+
+  it.each([undefined, null, {}, { code: '0' }, { code: false }, { code: 1 }, { code: 230025 },
+    Object.assign([], { code: 0 }), Object.create({ code: 0 })])('does not cache invalid PATCH receipt %#', async result => {
+    const { store, transport, patch, logger } = fixture()
+    patch.mockResolvedValue(result)
+    await expect(transport.patchMessageCard('om_patch', card('新正文'), { throwOnError: true })).rejects.toThrow()
+    await transport.patchMessageCard('om_patch', card('新正文'))
+    expect(logger).toHaveBeenCalledWith('warn', expect.stringContaining('patchMessageCard'))
+    expect(store.getMany(['om_patch']).size).toBe(0)
+  })
+
+  it('stops a stalled PATCH at its deadline and ignores its late receipt', async () => {
+    vi.useFakeTimers()
+    try {
+      const { store, transport, patch } = fixture()
+      const deferred = Promise.withResolvers<unknown>()
+      patch.mockReturnValueOnce(deferred.promise)
+      const pending = transport.patchMessageCard('om_wait', card('迟到正文'), {
+        httpDeadlineMs: Date.now() + 200, throwOnError: true,
+      })
+      const failed = expect(pending).rejects.toThrow('超时')
+      await vi.advanceTimersByTimeAsync(200)
+      await failed
+      deferred.resolve({ code: 0 })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(store.getMany(['om_wait']).size).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rejects late PATCH receipts after cancellation, a newer update, or a recall', async () => {
+    const { store, transport, patch } = fixture()
+    for (const reason of ['cancel', 'replace', 'recall']) {
+      const id = 'om_' + reason
+      const controller = new AbortController()
+      const deferred = Promise.withResolvers<unknown>()
+      patch.mockReturnValueOnce(deferred.promise)
+      const first = transport.patchMessageCard(id, card('迟到正文'), { throwOnError: true, signal: controller.signal })
+      if (reason === 'cancel') controller.abort()
+      if (reason === 'recall') store.recall(id, 'bot-alpha', 'oc_team')
+      if (reason === 'replace') {
+        patch.mockResolvedValueOnce({ code: 0 })
+        await transport.patchMessageCard(id, card('新正文'), { throwOnError: true })
+      }
+      deferred.resolve({ code: 0 })
+      await expect(first).rejects.toThrow()
+      expect(store.getMany([id]).get(id)).toBe(reason === 'replace' ? '新正文' : undefined)
+    }
   })
 })

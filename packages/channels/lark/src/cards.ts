@@ -2,7 +2,8 @@ import { formatMarkdownForLarkCard } from './markdown.js'
 import type { LarkReminderItem } from './proactive.js'
 import { formatCardReplyFooterMarkdown, resolveReplyFooterParts } from './reply-footer.js'
 import { trimInvisibleText } from './reply-text.js'
-import type { LarkBotConfig } from './types.js'
+import { pageButton, type PageEntry } from './page-entry.js'
+import type { ReplyFooterOptions } from './reply-footer.js'
 
 export type LarkCardWidthMode = 'default' | 'compact' | 'fill'
 
@@ -22,13 +23,10 @@ export interface ReplyCardImage {
   readonly mode?: 'fit_horizontal' | 'large' | 'medium' | 'small' | 'tiny'
 }
 
-export interface ReplyCardOptions {
+export interface ReplyCardOptions extends ReplyFooterOptions {
   readonly title?: string
   readonly markdown: string
-  readonly bot: LarkBotConfig
-  readonly topicTitle?: string
-  readonly modelLabel?: string
-  readonly sessionUrl?: string
+  readonly page?: PageEntry
   readonly template?: 'blue' | 'green' | 'orange' | 'red' | 'grey'
   readonly images?: readonly ReplyCardImage[]
 }
@@ -95,7 +93,8 @@ export function buildReplyCard(options: ReplyCardOptions): Record<string, unknow
     options.images,
   )
 
-  const footerParts = resolveReplyFooterParts(options)
+  if (options.page) elements.push(pageButton(options.page))
+  const footerParts = resolveReplyFooterParts(options.page ? { ...options, sessionUrl: undefined } : options)
   if (footerParts) {
     elements.push({ tag: 'hr' })
     elements.push({

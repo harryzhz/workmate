@@ -369,3 +369,29 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
     expect(internals.client.im.message.reply).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('page delivery receipts', () => {
+  const target = { pageAppId: 'cli_alpha_001', chatId: 'oc_team', replyMode: 'reply' as const,
+    replyToMessageId: 'om_source', text: '正文' }
+  const data = { message_id: 'om_reply', chat_id: 'oc_team', root_id: 'om_source' }
+  it('uses the bound application and platform chat, and refuses a different sending client before dispatch', async () => {
+    const { transport, internals } = createTransport()
+    const send = internals.client.im.message.reply = vi.fn().mockResolvedValue({ code: 0, data })
+    await expect(transport.sendReply({ ...target, pageAppId: 'other' })).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+    await expect(transport.sendReply(target)).resolves.toMatchObject({
+      messageId: 'om_reply', rootId: 'om_source', larkAppId: target.pageAppId, chatId: target.chatId,
+    })
+  })
+
+  it.each([undefined, { data }, { code: '0', data }, { code: 0, data: { ...data, deleted: true } },
+    { code: 0, data: { ...data, chat_id: undefined } }, { code: 0, data: { ...data, chat_id: 'other' } },
+    { code: 0, data: { ...data, sender: { id_type: 'app_id', id: 'other' } } },
+  ])('does not authorize fallback from a missing or conflicting receipt %#', async result => {
+    const { transport, internals } = createTransport()
+    internals.client.im.message.reply = vi.fn().mockResolvedValue(result)
+    const state = vi.fn()
+    await expect(transport.sendReply({ ...target, onAttemptState: state })).rejects.toThrow()
+    expect(state.mock.calls).toEqual([['attempted']])
+  })
+})

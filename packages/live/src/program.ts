@@ -1,10 +1,9 @@
 export const PROGRAM_FENCE = 'workmate-live-jsx'
 
 export function liveRequest(text: string) {
-  if (/^(?: {4}| {0,3}\t)/.test(text)) return 'auto'
-  const prefix = /^(?:\/live(?=\s|$)|交互演示[：:])/iu.exec(text.trimStart())
+  const prefix = /^(?:[ \t]*[\r\n])* {0,3}(?:\/page(?=\s|$)|(?:交互页|交互演示)[：:])/iu.exec(text)
   if (!prefix) return 'auto'
-  return text.trimStart().slice(prefix[0].length).trim() ? 'explicit' : 'empty'
+  return text.slice(prefix[0].length).trim() ? 'explicit' : 'empty'
 }
 
 export type LiveNode = string | {

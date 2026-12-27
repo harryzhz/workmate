@@ -140,6 +140,14 @@ function makeSampleEvents(): SessionEvent[] {
 }
 
 describe('session preview projection and HTTP routes', () => {
+  it('does not restore a fragmented private program in the session preview', () => {
+    const content = ['公开结论', '```workmate-live-j', 'sx v=2\n私有内容\n```'].map(text => ({ type: 'text', text }))
+    const event = { type: 'assistant/message', seq: 1, time: 1000,
+      data: { turn: 1, message: { content } } } as unknown as SessionEvent
+    const preview = projectSessionEventsToPreview([event], { sessionId: 'demo', live: false })
+    expect(preview.items.map(item => item.text)).toEqual(['公开结论'])
+  })
+
   it('deduplicates tool calls, pairs tool results, preserves reasoning & final markdown, and aggregates stats', () => {
     const preview = projectSessionEventsToPreview(makeSampleEvents(), {
       sessionId: 'sess-dream-s2',
@@ -526,4 +534,19 @@ describe('session preview projection and HTTP routes', () => {
     })
     expect(closeSpy).toHaveBeenCalledTimes(1)
   })
+})
+
+it('removes encoded page and session grants from preview content and errors while retaining public links', () => {
+  const page = encodeURIComponent(encodeURIComponent('https://example.org/workmate-live#grantMarker'))
+  const text = '资料 https://example.org/guide ' + page + ' https://example.org/api/workmate/open?ticket=grantMarker'
+  const preview = projectSessionEventsToPreview([
+    { type: 'session/title', data: { title: text } },
+    { type: 'user/message', data: { content: text } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } },
+    { type: 'tool/call', data: { callId: 'tool', arguments: text } },
+    { type: 'tool/result', data: { callId: 'tool', error: { reason: text } } },
+    { type: 'turn/end', data: { reason: { kind: 'error', error: { message: text } } } },
+  ] as unknown as SessionEvent[], { sessionId: 'demo', live: false })
+  expect(JSON.stringify(preview)).not.toContain('grantMarker')
+  expect(preview.items.every(item => JSON.stringify(item).includes('https://example.org/guide'))).toBe(true)
 })

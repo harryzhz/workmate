@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { PeerArtifactRef, PeerCollabEventRecord } from '@workmate/channel-lark'
+import { stripCapabilityLinks, type PeerArtifactRef, type PeerCollabEventRecord } from '@workmate/channel-lark'
 import type { BridgeDatabase } from './database.js'
 
 export const DEFAULT_MAX_PEER_COLLAB_EVENTS = 5_000
@@ -144,7 +144,7 @@ function hydrateRow(row: PeerCollabEventRow): PeerCollabEventRecord {
       ? { maxHops: Number(row.max_hops) }
       : {}),
     status: row.status,
-    summary: row.summary ?? '',
+    summary: stripCapabilityLinks(row.summary ?? ''),
     ...(artifacts ? { artifacts } : {}),
     ...(row.duration_ms !== null && row.duration_ms !== undefined
       ? { durationMs: Number(row.duration_ms) }
@@ -187,7 +187,7 @@ export class PeerCollabRepo {
       ...(input.hopCount !== undefined ? { hopCount: Math.max(0, Math.floor(input.hopCount)) } : {}),
       ...(input.maxHops !== undefined ? { maxHops: Math.max(1, Math.floor(input.maxHops)) } : {}),
       status: input.status,
-      summary: input.summary,
+      summary: stripCapabilityLinks(input.summary),
       ...(input.artifacts && input.artifacts.length > 0 ? { artifacts: [...input.artifacts] } : {}),
       ...(input.durationMs !== undefined ? { durationMs: Math.max(0, Math.round(input.durationMs)) } : {}),
       createdAtMs: input.createdAtMs ?? Date.now(),

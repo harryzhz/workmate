@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import { BridgeDatabase } from '../src/storage/database.js'
+import { OutboundCardRepo } from '../src/storage/outbound-card-repo.js'
+import { AnswerRepository } from '../src/live/repository.js'
 import { LiveService } from '../src/live/service.js'
 import { deliverLive } from '../src/live/delivery.js'
 import { verifyScopedViewerTicketV2 } from '../src/session-viewer.js'
@@ -10,7 +12,13 @@ const threadId = 'omt_demo'
 const rootId = 'root'
 const code = (seq: number) => `function view(s){s.n??=${seq}; return <button id="go" onClick={()=>s.n++}>第{s.n}题</button>}`
 
-function fixture() {
+const footer = {
+  bot: { replyFooterEnabled: true, replyFooterSignature: true, replyFooterModel: true,
+    signature: '测试署名', dshSessionLinkInCard: true },
+  topicTitle: '测试话题', modelLabel: '测试模型',
+}
+
+function fixture(legacy = false) {
   const db = new BridgeDatabase(':memory:')
   onTestFinished(() => { vi.restoreAllMocks(); db.close() })
   const bot = { id: 'partner', larkAppId: 'app', enabled: true, experimental: { live: true } }
@@ -26,25 +34,37 @@ function fixture() {
   async function publish(seq: number, options: {
     source?: Partial<InboundLarkMessage>; receipt?: SendLarkReplyResult; mode?: string
     text?: string; send?: (args: SendLarkReplyOptions, index: number) => Promise<SendLarkReplyResult>
-    cancel?: AbortController; record?: (id: string) => void
+    useCard?: boolean; cancel?: AbortController; record?: (id: string) => void
   } = {}) {
     const msg = { ...binding, messageId: seq === 1 ? rootId : 'source-' + seq, senderType: 'user',
       senderOpenId: 'author', ...(seq !== 1 && { threadId, rootId }), ...options.source } as InboundLarkMessage
     const calls: SendLarkReplyOptions[] = []
     const transport = { sendReply: async (args: SendLarkReplyOptions) => {
       const index = calls.push(args) - 1
-      if (options.send) return options.send(args, index)
-      return { messageId: 'result-' + seq + '-' + index, rootId, threadId, ...options.receipt }
+      const scope = { larkAppId: binding.larkAppId, chatId: binding.chatId }
+      if (options.send) return { ...scope, ...await options.send(args, index) }
+      return { ...scope, messageId: 'result-' + seq + '-' + index, rootId, threadId, ...options.receipt }
     } }
     const delivery = await deliverLive({ service, transport, msg, text: options.text ?? '仅在原聊天显示的说明 ' + seq,
       session: binding.sessionId, proposal: { seq, program: code(seq) }, empty: false,
-      sessionMode: options.mode ?? 'thread', replyMode: seq === 1 ? 'new-topic' : 'reply',
+      useCard: !!options.useCard, footer, replyMode: seq === 1 ? 'new-topic' : 'reply',
       signal: (options.cancel ?? new AbortController()).signal, cancelled: () => false,
       record: options.record ?? vi.fn(), warn: vi.fn() })
-    const rows = (calls.at(-1)!.post as { zh_cn: { content: { tag: string; href: string }[][] } }).zh_cn.content
-    const link = rows.flat().find(node => node.tag === 'a')
-    const fragment = link && new URL(new URL(link.href).searchParams.get('url')!).hash.slice(1)
-    const [id, ticket] = fragment?.split('~') ?? []
+    const tail = calls.at(-1)!
+    const rows = (tail.post as { zh_cn: { content: { tag: string; href: string }[][] } } | undefined)?.zh_cn.content
+    const link = rows?.flat().find(node => node.tag === 'a')
+    const card = tail.card as { body: { elements: { tag: string; behaviors?: { default_url: string }[] }[] } } | undefined
+    const url = card?.body.elements.find(e => e.tag === 'button')?.behaviors?.[0]?.default_url ??
+      (link && new URL(link.href).searchParams.get('url'))
+    const [id, ticket] = url ? new URL(url).hash.slice(1).split('~') : []
+    expect(ticket).toBeUndefined()
+    // Exercise existing in-process subscriptions separately from the new delivery policy.
+    if (legacy && id) {
+      const answer = new AnswerRepository(db).read(id)!
+      const offer = service.follow.offer(msg, answer, { replyMode: seq === 1 ? 'new-topic' : 'reply', sessionMode: 'thread' })
+      offer?.publish([delivery.sent])
+      return { id, ticket: offer?.ticket, delivery, calls }
+    }
     return { id, ticket, delivery, calls }
   }
   const open = async ({ id, ticket }: { id?: string; ticket?: string }) =>
@@ -52,8 +72,104 @@ function fixture() {
   return { service, publish, open, bot, binding, config, db, host }
 }
 
+it.each([rootId, 'result-1-0'])('honors a partner recall of %s for every page reader and after restart', async id => {
+  const { service, publish, open, db, host } = fixture(true)
+  const first = await publish(1)
+  const other = await publish(2)
+  const request = { id: first.id, op: 'read' }
+  const { watch } = await open(first)
+  expect(watch).toBeTruthy()
+  const { cursor } = await service.sidebar({ id: first.id, op: 'act', action: 'go' })
+  expect(cursor).toBeTruthy()
+  const cards = new OutboundCardRepo(db)
+  cards.recall(id, 'second-partner', 'room')
+  service.revoke('second-partner', id)
+  expect((await service.sidebar({ ...request, cursor })).unavailable).toBe(true)
+  expect((await service.sidebar({ op: 'read', watch })).ended).toBe(true)
+  expect((await service.sidebar({ op: 'share', watch })).share).toBeUndefined()
+  expect((await open(first)).watch).toBeUndefined()
+  const fresh = new LiveService(host)
+  expect((await fresh.sidebar(request)).unavailable).toBe(true)
+  expect((await fresh.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+  expect((await fresh.sidebar({ id: other.id, op: 'read' })).snapshot).toBeDefined()
+  cards.prune(Date.now() + 31 * 86400000)
+  expect(cards.isRecalled(id)).toBe(false)
+  expect((await fresh.sidebar(request)).unavailable).toBe(true)
+})
+
+it.each(['anchor', rootId, 'result-1-1'])('rechecks %s during a pending action even without a recall callback', async id => {
+  const { service, publish, db, host } = fixture()
+  const page = await publish(1, { text: '正文'.repeat(3800),
+    source: { messageId: 'question', replyAnchorMessageId: 'anchor', threadId, rootId } })
+  expect(page.calls.map(part => part.replyToMessageId)).toEqual(['anchor', rootId, rootId])
+  const pending = service.sidebar({ id: page.id, op: 'act', action: 'go' })
+  new OutboundCardRepo(db).recall(id, 'second-partner', 'room')
+  expect((await pending).unavailable).toBe(true)
+  expect((await new LiveService(host).owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+  expect((await service.sidebar({ id: page.id, op: 'read' })).snapshot).toBeUndefined()
+})
+
+it.each(['anchor', 'question', 'result-1-0', 'result-1-1', 'result-1-2'])(
+  'invalidates a legacy watch when another partner records a recall of %s before the callback', async id => {
+    const { service, publish, db, host, open } = fixture(true)
+    const page = await publish(1, { text: '正文'.repeat(3800),
+      source: { messageId: 'question', replyAnchorMessageId: 'anchor', threadId, rootId } })
+    expect(page.delivery.sent.partMessageIds).toEqual(['result-1-0', 'result-1-1', 'result-1-2'])
+    const { watch } = await open(page)
+    expect(watch).toBeTruthy()
+    new OutboundCardRepo(db).recall(id, 'second-partner', 'room')
+    expect((await service.sidebar({ op: 'read', watch })).ended).toBe(true)
+    expect((await new LiveService(host).owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+    expect((await service.sidebar({ id: page.id, op: 'read' })).unavailable).toBe(true)
+    expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+  })
+
+it.each(['ack', 'retry', 'fallback'])('stops the unsent suffix on a shared recall during %s', async phase => {
+  const { service, publish, db } = fixture()
+  const cards = new OutboundCardRepo(db)
+  const retryTargets: Array<string | undefined> = []
+  const send = vi.fn(async (args: SendLarkReplyOptions, index: number) => {
+    if (phase === 'retry') retryTargets.push(args.resolveRetryTarget?.())
+    const id = phase === 'ack' ? 'part-0' : rootId
+    cards.recall(id, 'second-partner', 'room')
+    if (phase === 'ack') service.revoke('second-partner', id)
+    if (phase === 'retry') {
+      retryTargets.push(args.resolveRetryTarget?.())
+      throw Error('retry stopped')
+    }
+    if (phase === 'fallback') {
+      args.onAttemptState?.('rejected')
+      throw Object.assign(Error('card rejected'), { code: 230099 })
+    }
+    return { messageId: 'part-' + index, rootId, threadId }
+  })
+  await expect(publish(1, { useCard: phase === 'fallback', text: '内容。'.repeat(17000), send }))
+    .rejects.toMatchObject({ retired: true })
+  expect(send).toHaveBeenCalledTimes(1)
+  if (phase === 'retry') expect(retryTargets).toEqual([rootId, undefined])
+  expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+})
+
+it.each(['other group', 'other private partner'])('ignores a recall from another scope (%s)', async scope => {
+  const { service, publish, binding, db } = fixture()
+  const privateChat = scope === 'other private partner'
+  if (privateChat) binding.chatType = 'p2p'
+  const chat = privateChat ? binding.chatId : 'elsewhere'
+  const partner = privateChat ? 'second-partner' : binding.botId
+  const cards = new OutboundCardRepo(db)
+  cards.recall('source-2', partner, chat)
+  service.revoke(partner, 'source-2', chat)
+  const direct = { threadId: undefined, rootId: undefined }
+  const page = await publish(2, privateChat ? { source: direct, receipt: direct } : {})
+  cards.record({ messageId: 'result-2-0', chatId: binding.chatId, botId: binding.botId,
+    text: '已送达', updatedAtMs: Date.now() })
+  cards.recall('result-2-0', partner, chat)
+  service.revoke(partner, 'result-2-0', chat)
+  expect((await service.sidebar({ id: page.id, op: 'read' })).snapshot).toBeDefined()
+})
+
 it('follows only future confirmed demos in the original conversation, never prior text or credentials', async () => {
-  const { service, publish, open, config } = fixture()
+  const { service, publish, open, config } = fixture(true)
   const first = await publish(1)
   expect(first.ticket).toMatch(/^v2\./)
   expect(verifyScopedViewerTicketV2(config.secret, 'lark-viewer:v1:', 'session', first.ticket)).toBe(false)
@@ -69,9 +185,9 @@ it('follows only future confirmed demos in the original conversation, never prio
   await publish(3, { source: { senderOpenId: 'other' } })
   await publish(4, { source: { threadId: 'omt_else' }, receipt: { threadId: 'omt_else' } })
   await publish(5, { source: { rootId: 'other' }, receipt: { rootId: 'other' } })
-  await publish(6, { receipt: { threadId: undefined } })
-  await publish(7, { receipt: { rootId: 'other' } })
-  await publish(8, { source: { rootId: undefined, threadId: undefined } })
+  await expect(publish(6, { receipt: { threadId: undefined } })).rejects.toThrow()
+  await expect(publish(7, { receipt: { rootId: 'other' } })).rejects.toThrow()
+  await expect(publish(8, { source: { rootId: undefined, threadId: undefined } })).rejects.toThrow()
   expect((await poll()).next).toBeUndefined()
   const next = await publish(10)
   await publish(9)
@@ -101,7 +217,7 @@ it('follows only future confirmed demos in the original conversation, never prio
 
 it.each(['disabled', 'guest', 'rotation', 'rebound', 'app', 'expired', 'revoked', 'restart'])(
   'denies a stale subscription and pending operations after %s', async reason => {
-    const { service, publish, open, bot, binding, config, host } = fixture()
+    const { service, publish, open, bot, binding, config, host } = fixture(true)
     const first = await publish(1)
     const { watch, expires } = await open(first)
     expect(watch).toBeTruthy()
@@ -141,7 +257,7 @@ it('does not sign a private, chat-wide, loopback or guest-disabled post', async 
   expect((await publish(3)).ticket).toBeUndefined()
   config.origin = 'https://example.org'
   binding.chatType = 'p2p'
-  expect((await publish(4)).ticket).toBeUndefined()
+  expect((await publish(4, { source: { rootId: undefined, threadId: undefined }, receipt: { rootId: undefined, threadId: undefined } })).ticket).toBeUndefined()
 })
 
 it('delivers complete Markdown in bounded posts, with one styled final link and no long public copy', async () => {
@@ -155,10 +271,12 @@ it('delivers complete Markdown in bounded posts, with one styled final link and 
   expect(record).toHaveBeenCalledTimes(calls.length)
   const posts = calls.map(c => JSON.stringify(c.post))
   expect(posts.every(p => Buffer.byteLength(p) <= 12000)).toBe(true)
-  expect(posts.slice(0, -1).join('')).not.toContain('打开 Live 交互')
-  expect(posts.at(-1)).toContain('限时跟随本话题')
+  expect(posts.slice(0, -1).join('')).not.toContain('打开交互页')
+  expect(posts.at(-1)).toContain('打开交互页')
+  expect(posts.at(-1)).toContain('📌 测试话题 · 测试署名 · 测试模型')
+  expect(posts.slice(0, -1).join('')).not.toContain('测试署名')
   expect(posts.at(-1)).toContain('最后一段')
-  expect(posts.at(-1)).toContain('"style":["bold"]')
+  expect(posts.at(-1)).not.toMatch(/仅本题|跟随|接管会话|ticket/)
   expect(posts.join('')).toContain('**首段**')
   expect(posts.join('')).toContain('https://example.org/guide')
   expect(posts.join('')).toContain('const n = 1')
@@ -189,9 +307,9 @@ it.each(['rejected', 'unknown', 'cancel', 'recall'])(
       return { messageId: 'last', rootId, threadId }
     } })
     if (mode === 'rejected') {
-      expect((await delivery).delivery.text).toContain('交互链接发送失败')
+      expect((await delivery).delivery.text).toContain('交互页链接发送失败')
       expect(sent[2]).toContain('最后一段')
-      expect(sent[2]).not.toContain('打开 Live 交互')
+      expect(sent[2]).not.toContain('打开交互页')
     } else await expect(delivery).rejects.toMatchObject({ retired: mode === 'cancel' || mode === 'recall' })
     expect(sent.join('').match(/一次性正文/g)).toHaveLength(1)
     expect(sent).toHaveLength(mode === 'rejected' ? 3 : 2)
@@ -200,7 +318,7 @@ it.each(['rejected', 'unknown', 'cancel', 'recall'])(
   }, 10000)
 
 it('retains the current cursor when a pending suggestion is replaced or recalled before viewing', async () => {
-  const { service, publish, open } = fixture()
+  const { service, publish, open } = fixture(true)
   const first = await publish(1)
   const { watch } = await open(first)
   const other = await open(first)
@@ -238,7 +356,7 @@ it('retains the current cursor when a pending suggestion is replaced or recalled
 }, 12000)
 
 it('rechecks an in-flight preview without consuming the current view or cursor on a lost reply', async () => {
-  const { service, publish, open } = fixture()
+  const { service, publish, open } = fixture(true)
   const { watch } = await open(await publish(1))
   await publish(2)
   const view = (await service.sidebar({ op: 'read', watch })).next
@@ -286,7 +404,7 @@ it('rechecks an in-flight preview without consuming the current view or cursor o
 
 it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s before first read',
   async reason => {
-    const { service, publish, open } = fixture()
+    const { service, publish, open } = fixture(true)
     const { watch } = await open(await publish(1))
     const { cursor } = await service.sidebar({ op: 'act', watch, action: 'go' })
     const read = () => service.sidebar({ op: 'read', watch, cursor })
@@ -307,7 +425,7 @@ it.each(['withdrawn', 'replaced'])('keeps the source intact if a preview is %s b
 
 it.each(['anchor', 'current', 'permission', 'key', 'leave'])(
   'ends a pending switch when its %s is revoked', async reason => {
-    const { service, publish, open, config } = fixture()
+    const { service, publish, open, config } = fixture(true)
     const { watch } = await open(await publish(1))
     await publish(2)
     const view = (await service.sidebar({ op: 'read', watch })).next
@@ -368,7 +486,7 @@ it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
     expect(await outcome).toBe(delivered ? 'ok' : mode === 'offline' ? 'unknown' : 'stopped')
     expect(record).toHaveBeenCalledTimes(delivered ? 2 : 1)
     if (mode === 'stop' || mode === 'offline') expect(calls[1]!.signal?.aborted).toBe(true)
-    if (mode === 'rejected') expect(JSON.stringify(calls[2]!.post)).toContain('交互链接发送失败')
+    if (mode === 'rejected') expect(JSON.stringify(calls[2]!.post)).toContain('交互页链接发送失败')
     const saved = await service.owner('session', 1, { op: 'read' })
     expect(!!saved.snapshot).toBe(mode === 'success')
   })
@@ -385,5 +503,162 @@ it('strips nested application links, local paths and loose viewer credentials be
   expect(visible).not.toContain(loose)
   expect(visible).not.toContain('private')
   expect(visible).toContain('https://example.org/guide')
-  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('普通说明')
+  expect((await service.sidebar({ id, op: 'read' })).snapshot?.summary).toBe('')
+})
+
+it('keeps new answers off existing watches and never issues a follow ticket for them', async () => {
+  const { service, publish, open, db } = fixture()
+  const answer = await publish(1)
+  expect(answer.id).toMatch(/^[\w-]{32}$/)
+  expect(answer.ticket).toBeUndefined()
+  expect((await open(answer)).watch).toBeUndefined()
+  const repo = new AnswerRepository(db)
+  const scope = repo.read(answer.id!)!
+  const legacy = service.follow.offer({ ...scope, messageId: rootId, senderOpenId: 'author' } as never,
+    scope, { sessionMode: 'thread', replyMode: 'new-topic' })!
+  legacy.publish([answer.delivery.sent])
+  const { watch } = await open({ id: answer.id, ticket: legacy.ticket })
+  expect(watch).toBeTruthy()
+  const next = await publish(2)
+  expect(next.ticket).toBeUndefined()
+  expect((await service.sidebar({ op: 'read', watch })).next).toBeUndefined()
+  expect((await service.sidebar({ op: 'read', id: next.id })).snapshot?.summary).toBe('')
+  expect((await service.sidebar({ op: 'preview', id: next.id })).snapshot).toBeUndefined()
+})
+
+it.each([
+  { name: 'application', change: { larkAppId: 'other' } },
+  { name: 'chat', change: { chatId: 'elsewhere' } },
+  { name: 'root', change: { rootId: 'other' } },
+  { name: 'thread', change: { threadId: 'omt_other' } },
+  { name: 'missing root', change: { rootId: undefined } },
+  { name: 'missing thread', change: { threadId: undefined } },
+  { name: 'missing message', change: { messageId: undefined } },
+  { name: 'missing chat', change: { chatId: undefined } },
+  { name: 'duplicate message', change: { messageId: 'part-0' } },
+])('stops before the next part and refuses publication on a conflicting $name receipt', async ({ change }) => {
+  const { publish, service, db } = fixture()
+  const send = vi.fn(async (_args: SendLarkReplyOptions, i: number) =>
+    ({ rootId, threadId, messageId: 'part-' + i, ...(i === 1 && change) }))
+  await expect(publish(1, { text: '正文'.repeat(9000), send })).rejects.toThrow()
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+  expect((await service.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+})
+
+it('does not accept a partial or contradictory receipt set even at the final publication boundary', async () => {
+  const { service, binding } = fixture()
+  const msg = { ...binding, senderType: 'user', senderOpenId: 'author', rootId, threadId,
+    messageId: 'source' } as InboundLarkMessage
+  const ready = (await service.prepare(msg, 'session', 2, code(2), 'new-topic'))!
+  const first = { chatId: msg.chatId, larkAppId: msg.larkAppId, rootId, threadId, messageId: 'first' }
+  const last = { ...first, messageId: 'last' }
+  for (const receipts of [[], [first, first], [{ ...first, larkAppId: undefined }, last],
+    [{ ...first, threadId: 'omt_other' }, last], [{ ...first, rootId: undefined }, last]]) {
+    expect(ready.delivered(receipts)).toBe(false)
+  }
+  service.revoke('partner', first.messageId)
+  expect(ready.delivered([first, last])).toBe(false)
+  expect((await service.sidebar({ op: 'read', id: ready.entry.id })).unavailable).toBe(true)
+})
+
+it('anchors a new topic at the main-stream quote, with one native button before the last footer', async () => {
+  const { publish, service } = fixture()
+  const { calls, id } = await publish(1, { useCard: true, source: { rootId: 'quoted' },
+    text: '首段' + '段'.repeat(9000) + '终段' })
+  expect(calls.length).toBeGreaterThan(1)
+  for (const call of calls) {
+    expect(call.replyToMessageId).toBe(rootId)
+    expect(call.card?.schema).toBe('2.0')
+    expect(JSON.stringify(call.card)).not.toMatch(/接管会话|ticket|跟随|仅本题/)
+  }
+  expect(JSON.stringify(calls.slice(0, -1))).not.toMatch(/打开交互页|测试署名/)
+  const body = calls.at(-1)!.card!.body as { elements: Array<{ tag: string; content?: string; behaviors?: object[] }> }
+  expect(body.elements.map(e => e.tag)).toEqual(['markdown', 'button', 'hr', 'markdown'])
+  expect(body.elements[0]!.content).toContain('终段')
+  const url = 'https://example.org/workmate-live#' + id
+  const button = body.elements[1]!
+  expect(button).toMatchObject({ text: { content: '打开交互页' }, behaviors: [
+    { type: 'open_url', default_url: url, ios_url: url, android_url: url },
+  ] })
+  const sidebar = new URL((button.behaviors![0] as { pc_url: string }).pc_url)
+  expect(sidebar.searchParams.get('mode')).toBe('sidebar-semi')
+  expect(sidebar.searchParams.get('url')).toBe(url)
+  expect(body.elements[3]!.content).toContain('📌 测试话题 · 测试署名 · 测试模型')
+  expect((await service.sidebar({ id, op: 'read' })).snapshot).toBeTruthy()
+  service.revoke('partner', 'result-1-1')
+  expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+})
+
+it('replaces only a definitively rejected card suffix, retaining the page and footer once', async () => {
+  const { publish } = fixture()
+  const result = await publish(1, { useCard: true, text: '首段' + 'x'.repeat(8000) + '\n\n' + '末段' + 'y'.repeat(5000),
+    send: async (options, i) => {
+      if (i === 1) {
+        options.onAttemptState?.('rejected')
+        throw Object.assign(Error('card rejected'), { code: 230099 })
+      }
+      return { messageId: 'part-' + i, rootId, threadId }
+    } })
+  expect(result.calls).toHaveLength(3)
+  expect(result.delivery.sent.partMessageIds).toEqual(['part-0', 'part-2'])
+  expect(JSON.stringify(result.calls[0]!.card)).toContain('首段')
+  const tail = JSON.stringify(result.calls[2]!.post)
+  expect(tail).not.toContain('首段')
+  expect(tail).toContain('末段')
+  expect(tail).toContain('打开交互页')
+  expect(tail).toContain('测试署名')
+})
+
+it.each(['root', 'first', 'last'])('checks durable %s recall markers atomically before publishing', async withdrawn => {
+  const { service, binding, db } = fixture()
+  const msg = { ...binding, senderType: 'user', senderOpenId: 'author', messageId: rootId } as InboundLarkMessage
+  const ready = (await service.prepare(msg, 'session', 1, code(1), 'new-topic'))!
+  db.prepare("INSERT INTO outbound_card_contents(message_id, bot_id, chat_id, text, updated_at_ms) VALUES (?,?,?,'',?)")
+    .run(withdrawn, binding.botId, msg.chatId, Date.now())
+  const receipts = ['first', 'last'].map(messageId => ({ messageId, chatId: msg.chatId,
+    larkAppId: msg.larkAppId, rootId, threadId }))
+  expect(ready.delivered(receipts)).toBe(false)
+  expect((await service.owner('session', 1, { op: 'read' })).unavailable).toBe(true)
+})
+
+it.each([
+  { name: 'valid', part: undefined, change: {} },
+  { name: 'wrong root', part: 2, change: { rootId: 'other' } },
+  { name: 'earlier receipt ID', part: 2, change: { messageId: 'part-0' } },
+  ...[1, 2, 3].flatMap(part => [
+    { name: 'missing root', part, change: { rootId: undefined } },
+    { name: 'ancestor ID', part, change: { messageId: 'ancestor' } },
+    { name: 'question ID', part, change: { messageId: 'question' } },
+    { name: 'reply anchor ID', part, change: { messageId: 'anchor' } },
+  ]),
+])('requires the original quote root on every non-thread reply receipt ($name, part $part)', async ({ part, change }) => {
+  const { publish, service, db } = fixture()
+  const source = { rootId: 'ancestor', threadId: undefined, messageId: 'question', replyAnchorMessageId: 'anchor' }
+  const send = vi.fn(async (_args: SendLarkReplyOptions, index: number) => ({
+    messageId: 'part-' + index, rootId: source.rootId, ...(index + 1 === part && change),
+  }))
+  const pending = publish(2, { source, text: '正文'.repeat(3800), send })
+  if (part === undefined) {
+    const { id } = await pending
+    expect(send).toHaveBeenCalledTimes(3)
+    expect((await service.sidebar({ id, op: 'read' })).snapshot).toBeDefined()
+  } else {
+    await expect(pending).rejects.toThrow()
+    expect(send).toHaveBeenCalledTimes(part)
+    expect(db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+    expect((await service.owner('session', 2, { op: 'read' })).unavailable).toBe(true)
+  }
+})
+
+it.each(['group', 'p2p'])('allows unthreaded %s direct sends without a root receipt', async chatType => {
+  const { service, binding } = fixture()
+  binding.chatType = chatType
+  const msg = { ...binding, senderType: 'user', senderOpenId: 'author', messageId: 'source',
+    rootId: 'quoted' } as InboundLarkMessage
+  const ready = (await service.prepare(msg, 'session', 2, code(2), 'chat'))!
+  const receipt = { chatId: msg.chatId, larkAppId: msg.larkAppId, messageId: 'reply' }
+  expect(ready.delivered([{ ...receipt, rootId: 'quoted' }])).toBe(false)
+  expect(ready.delivered([receipt])).toBe(true)
+  expect((await service.sidebar({ id: ready.entry.id, op: 'read' })).snapshot).toBeDefined()
 })

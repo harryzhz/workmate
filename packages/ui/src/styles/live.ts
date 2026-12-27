@@ -35,7 +35,8 @@ export const LIVE_CSS = `
 .wm-live input[type=range]::-moz-range-track { background: var(--live-rule); }
 .wm-live input[type=range]::-moz-range-progress { background: var(--live-accent); }
 .wm-live button:not(.fb-seg-tab) { background: var(--live-paper); border: 1px solid var(--live-rule);
-  color: inherit; border-radius: 20px; padding: 7px 12px; font: inherit; font-size: 13px; font-weight: 550; flex-shrink: 0; cursor: pointer; }
+  color: inherit; border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 13px; font-weight: 550; flex-shrink: 0; cursor: pointer; }
+.wm-live:not(.wm-program) button:not(.fb-seg-tab) { border-radius: 20px; padding: 7px 12px; }
 .wm-live button:disabled { opacity: .48; cursor: default; }
 .wm-live button:not(.fb-seg-tab):is(:hover:not(:disabled),[aria-expanded=true],[aria-pressed=true]) {
   background: color-mix(in srgb, var(--live-accent) 10%, var(--live-paper)); color: var(--live-accent);
@@ -63,7 +64,7 @@ export const LIVE_CSS = `
 }
 @container live (max-width: 450px) {
   .wm-live-controls { grid-template-columns: minmax(0,1fr); }
-  .wm-live button:not(.fb-seg-tab) { padding: 9px 11px; }
+  .wm-live:not(.wm-program) button:not(.fb-seg-tab) { padding: 9px 11px; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .wm-live-flow i { transition: width .32s ease-out; }
@@ -72,24 +73,28 @@ export const LIVE_CSS = `
   --live-ink: var(--dsw-alias-label-primary);
   --live-tint: color-mix(in srgb, var(--live-ink) 4%, var(--live-paper));
   --live-action: color-mix(in srgb, var(--dsw-alias-accent-primary, var(--live-accent)) 78%, var(--live-ink));
-  display: grid; gap: 16px; align-content: start; padding-block: 10px; max-width: 800px; margin-inline: auto;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 8px; align-items: start;
+  padding-block: 6px; max-width: 800px; margin-inline: auto;
 }
-.wm-program-header { padding-bottom: 14px; border-bottom: 1px solid var(--live-rule); }
-.wm-program-header strong { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--live-ink); }
-.wm-program-header strong::before { content: ''; height: 14px; width: 4px; border-radius: 4px;
-  background: var(--live-action); transform: skew(-18deg); margin-inline: 3px 6px;
-  box-shadow: 6px 0 color-mix(in srgb, var(--live-action) 54%, transparent); }
-.wm-program .wm-program-header button:not(.fb-seg-tab) {
-  color: var(--live-muted); font-size: 12px; min-height: 30px; padding: 3px 12px;
+.wm-program > :is(small, [role=status], .wm-page-next) { grid-column: 1 / -1; }
+.wm-page-next { justify-self: end; }
+.wm-page-tools { position: relative; grid-area: 1 / 2; z-index: 1; }
+.wm-program .wm-page-tools > button:not(.fb-seg-tab) {
+  display: grid; place-content: center; width: 32px; height: 32px; padding: 0;
+  white-space: nowrap; font-size: 16px; line-height: 1; letter-spacing: 1px;
+  border-color: transparent; color: var(--live-muted); background: transparent;
 }
-.wm-follow { display: grid; gap: 4px; font-size: 13px; }
-.wm-follow .wm-live-row { flex-wrap: wrap; }
-.wm-follow button:not(.fb-seg-tab) { font-size: 12px; min-height: 30px; padding: 4px 11px; }
-.wm-follow details p { margin: 0 0 9px; }
-.wm-follow input[readonly] { width: 100%; margin-block: 7px; }
-.wm-follow-next { margin-top: 6px; border-top: 1px solid var(--live-rule); padding-top: 10px; }
-.wm-program:has(.wm-program-view[aria-busy=true]) .wm-program-header strong::before { opacity: .55; }
-.wm-program-view { overflow: auto; padding: 4px; margin: -4px; }
+.wm-page-options {
+  position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: 0;
+  display: grid; width: min(164px, 96cqi); padding: 5px; gap: 2px; border-radius: 12px;
+  background: var(--live-paper); border: 1px solid var(--live-rule);
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--live-ink) 10%, transparent);
+}
+.wm-page-options button:not(.fb-seg-tab) { text-align: start; border-color: transparent; font-weight: 450; }
+.wm-page-options input[readonly] { font-size: 12px; }
+.wm-program-view { grid-area: 1 / 1; overflow: auto; padding: 4px; margin-block: -4px; }
+.wm-program-view:has(> :is(section,div) > h3:first-child) { grid-column: 1 / -1; }
+.wm-program-view > :is(section,div) > h3:first-child { padding-inline-end: 40px; }
 .wm-program-view :is(section,div):not(.wm-live-actions) { display: grid; gap: 16px; align-content: start; }
 .wm-program-view h3 { color: var(--live-ink); font-size: clamp(21px, 4cqi, 28px); line-height: 1.25; letter-spacing: -.025em; }
 .wm-program-view p { margin: 0; line-height: 1.6; color: var(--live-muted); }
@@ -144,8 +149,7 @@ export const LIVE_CSS = `
 .wm-range-scale { display: flex; justify-content: space-between; position: relative; font-size: 11px;
   color: var(--live-muted); font-weight: 450; line-height: 1.1; }
 .wm-range-scale i { width: 1px; height: 4px; position: absolute; background: var(--live-rule); }
-.wm-program button:not(.fb-seg-tab) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; min-height: 36px;
-  font-weight: 540; padding: 6px 14px; }
+.wm-program button:not(.fb-seg-tab) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; min-height: 32px; }
 .wm-program button.wm-primary:not(.fb-seg-tab) { background: var(--live-ink); border-color: var(--live-ink); color: var(--live-paper); }
 .wm-program button.wm-primary:not(:disabled):hover { color: var(--live-paper); background: color-mix(in srgb, var(--live-ink) 85%, var(--live-paper)); }
 .wm-program button[aria-pressed=true]:not(.fb-seg-tab) { background: color-mix(in srgb, var(--live-action) 11%, var(--live-paper));

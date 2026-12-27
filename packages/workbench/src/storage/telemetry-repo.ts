@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { buildGroupKey } from '@workmate/channel-lark'
+import { buildGroupKey, stripCapabilityLinks } from '@workmate/channel-lark'
 import type {
   LarkAuditEvent,
   LarkBotMetrics,
@@ -183,6 +183,7 @@ export class TelemetryRepo {
       botName: input.botName ?? bot?.name,
       chatName,
       ...input,
+      summary: stripCapabilityLinks(input.summary),
     }
     this.db
       .prepare(
@@ -365,7 +366,7 @@ export class TelemetryRepo {
       ...(row.trace_id ? { traceId: row.trace_id } : {}),
       ...(row.duration_ms !== null ? { durationMs: Number(row.duration_ms) } : {}),
       kind: row.kind as LarkAuditEvent['kind'],
-      summary: row.summary,
+      summary: stripCapabilityLinks(row.summary),
     }
   }
 }

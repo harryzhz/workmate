@@ -4,6 +4,7 @@ import * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, it, vi } from 'vitest'
 import {
   buildReplyPost,
+  InMemoryOutboundMessageContentStore,
   LarkBotConfigSchema,
   LarkBotTransport,
   isLarkMessageRecalledError,
@@ -725,6 +726,8 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
 
   it('normalizes and dispatches im.message.recalled_v1 without blocking ACK and recognizes 230006 recall errors', async () => {
     const recalledEvents: RecalledLarkMessageEvent[] = []
+    const store = new InMemoryOutboundMessageContentStore()
+    store.record({ messageId: 'om_recalled_1', botId: 'bot-alpha', chatId: 'oc_demo', text: '旧正文', updatedAtMs: 1 })
     let releaseRecallHandler!: () => void
     const transport = new LarkBotTransport(createBot(), {
       onMessage: () => {},
@@ -734,7 +737,7 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
           releaseRecallHandler = resolve
         })
       },
-    })
+    }, { outboundMessageStore: store })
 
     const internalClient = (
       transport as unknown as { client: { request: ReturnType<typeof vi.fn> } }
@@ -771,6 +774,8 @@ describe('LarkBotTransport profile description sync & member/bot avatar resoluti
         { needCheck: false },
       )
       await expect(invokePromise).resolves.toBeUndefined()
+      expect(store.isRecalled('om_recalled_1')).toBe(true)
+      expect(store.getMany(['om_recalled_1']).size).toBe(0)
       await vi.waitFor(() => expect(recalledEvents).toHaveLength(1))
       expect(recalledEvents[0]).toMatchObject({
         botId: 'bot-alpha',

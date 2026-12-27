@@ -151,6 +151,8 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  mergedInput?: true
+  pageDelivery?: import('../live/turn.js').PageTurn
   live?: import('../turn-stream-collector.js').LiveProposal
   readonly id: string
   readonly traceId: string
@@ -264,6 +266,8 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly mergedInput?: true
+  readonly pageDelivery?: import('../live/turn.js').PageTurn
   readonly questionReply?: import('../ask-user-resume.js').QuestionResume
   readonly pendingTurnId: string
   readonly existingReactionId?: string
@@ -709,8 +713,8 @@ export class TurnStateRegistry {
       .map(({ startedAtMs: _ignore, ...rest }) => rest)
   }
 
-  isMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
-    return this.recalledMessages.has(botId, messageId, nowMs)
+  isMessageRecalled(botId: string, messageId: string, nowMs = Date.now(), chatId?: string): boolean {
+    return this.recalledMessages.has(botId, messageId, nowMs, chatId)
   }
 
   markMessageRecalled(botId: string, messageId: string, nowMs = Date.now()): boolean {
@@ -982,7 +986,7 @@ export class TurnStateRegistry {
     const messageId = event.messageId.trim()
     if (!messageId) return
 
-    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId) ?? this.markMessageRecalled(botId, messageId)
+    const firstSeen = this.host.liveAnswers?.revoke(botId, messageId, event.chatId) ?? this.markMessageRecalled(botId, messageId)
     this.host.triage?.context.removeMessage(messageId)
     if (!firstSeen) return
 
@@ -1200,7 +1204,11 @@ export class TurnStateRegistry {
       ...(record.traceId ? { traceId: record.traceId } : {}),
       startedAtMs: record.startedAtMs,
       status: record.status,
-      ...(record.inboundMsg ? { inboundMsg: record.inboundMsg } : {}),
+      ...(record.inboundMsg && { inboundMsg: {
+        ...record.inboundMsg,
+        ...(record.mergedInput && { mergedInput: true as const }),
+        ...(record.pageDelivery && { pageDelivery: record.pageDelivery }),
+      } }),
       ...(record.senderName ? { senderName: record.senderName } : {}),
       intermediateSentCount: record.intermediateSentCount,
       recoveryAttempts: record.recoveryAttempts,

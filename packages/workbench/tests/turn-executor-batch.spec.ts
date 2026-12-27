@@ -286,13 +286,15 @@ function createTurnExecutorHarness(options?: {
   }
 
   const registry = new TurnStateRegistry(host)
-  const buildBatchPrompt = vi.fn(async () => [{ type: 'text' as const, text: 'hydrated prompt' }])
+  const prepareBatchPrompt = vi.fn<InboundPayloadHydrator['prepareBatchPrompt']>(
+    async () => () => [{ type: 'text', text: 'hydrated prompt' }],
+  )
   const hydrator = {
     resolveTelemetrySender: vi.fn(() => ({})),
     resolveSenderName: vi.fn(async () => 'Demo User'),
     isMessageAlreadyInRouteSession: vi.fn(() => false),
     collectRouteSessionMessageIds: vi.fn(() => new Set<string>()),
-    buildBatchPrompt,
+    prepareBatchPrompt,
   } as unknown as InboundPayloadHydrator
 
   const closeBatchCot = vi.fn(async () => {})
@@ -334,7 +336,7 @@ function createTurnExecutorHarness(options?: {
     spies: {
       acquireAgentSpy,
       isAgentLiveSpy,
-      buildBatchPrompt,
+      prepareBatchPrompt,
       ensureCleanSessionTitle,
       recordEvent,
       closeBatchCot,
@@ -462,8 +464,8 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
     )
   })
 
-  it('2) re-acquires evicted agent after buildBatchPrompt, refreshes title on new sessionId, and bounds retries to at most 2', async () => {
-    // Case 2a: evicted once after buildBatchPrompt -> re-acquires new sessionId and refreshes title
+  it('2) re-acquires evicted agent after prepareBatchPrompt, refreshes title on new sessionId, and bounds retries to at most 2', async () => {
+    // Case 2a: evicted once after prepareBatchPrompt -> re-acquires new sessionId and refreshes title
     let postPromptLiveChecks = 0
     let promptHydrated = false
     let session2!: ReturnType<ReturnType<typeof createTurnExecutorHarness>['makeNativeAgent']>
@@ -479,9 +481,13 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
         return sid === 'sess_reacquired_2'
       },
     })
-    h1.spies.buildBatchPrompt.mockImplementationOnce(async () => {
+    const renderedAfterChecks: number[] = []
+    h1.spies.prepareBatchPrompt.mockImplementationOnce(async () => {
       promptHydrated = true
-      return [{ type: 'text' as const, text: 'hydrated' }]
+      return () => {
+        renderedAfterChecks.push(postPromptLiveChecks)
+        return [{ type: 'text', text: 'hydrated' }]
+      }
     })
 
     await h1.executor.runAgentTurn(
@@ -494,6 +500,7 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
     )
 
     expect(postPromptLiveChecks).toBe(2)
+    expect(renderedAfterChecks).toEqual([2])
     expect(h1.spies.acquireAgentSpy).toHaveBeenCalledTimes(2)
     expect(h1.spies.ensureCleanSessionTitle).toHaveBeenCalledTimes(2)
     expect(h1.spies.ensureCleanSessionTitle).toHaveBeenLastCalledWith(
@@ -508,7 +515,7 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
       }),
     )
 
-    // Case 2b: continuously evicted after buildBatchPrompt -> strictly capped at 2 re-acquire retries
+    // Case 2b: continuously evicted after prepareBatchPrompt -> strictly capped at 2 re-acquire retries
     let hydrated2 = false
     let reacquireCalls = 0
     const h2 = createTurnExecutorHarness({
@@ -519,9 +526,9 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
       },
       isAgentLive: () => !hydrated2,
     })
-    h2.spies.buildBatchPrompt.mockImplementationOnce(async () => {
+    h2.spies.prepareBatchPrompt.mockImplementationOnce(async () => {
       hydrated2 = true
-      return [{ type: 'text' as const, text: 'hydrated' }]
+      return () => [{ type: 'text', text: 'hydrated' }]
     })
 
     await h2.executor.runAgentTurn(
@@ -625,7 +632,7 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
       const h = createTurnExecutorHarness({
         runtimeLimiterAcquire: runtimeLimiter,
       })
-      h.spies.buildBatchPrompt.mockRejectedValueOnce(failureError)
+      h.spies.prepareBatchPrompt.mockRejectedValueOnce(failureError)
 
       await h.executor.runAgentTurn(
         makeBot(),

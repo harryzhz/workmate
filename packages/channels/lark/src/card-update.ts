@@ -1,0 +1,70 @@
+import { stripCapabilityLinks } from './capability-links.js'
+import { replyRequest } from './lark-contact-request.js'
+import type { OutboundMessageContentStore } from './outbound-card-content.js'
+
+export interface CardPatchOptions {
+  readonly throwOnError?: boolean
+  readonly signal?: AbortSignal
+  readonly httpDeadlineMs?: number
+}
+
+// Multiple transports can share the same cache. A newer PATCH or a recall
+// invalidates any outstanding writer for the same message.
+const updates = new WeakMap<OutboundMessageContentStore, Map<string, AbortController>>()
+const MAX_PENDING = 500
+
+export function recallCard(store: OutboundMessageContentStore, id: string, bot: string, chat: string) {
+  updates.get(store)?.get(id)?.abort(new Error('卡片已撤回'))
+  store.recall(id, bot, chat)
+}
+
+function checkReceipt(result: unknown): void {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'code') ||
+      !('code' in result) || !Number.isSafeInteger(result.code)) {
+    throw new Error('patchMessageCard: 未收到有效业务回执')
+  }
+  if (result.code === 0) return
+  const msg = 'msg' in result && typeof result.msg === 'string' && result.msg.trim()
+    ? stripCapabilityLinks(result.msg.trim()) : 'patchMessageCard failed'
+  throw Object.assign(new Error(msg), { code: result.code, msg })
+}
+
+export async function confirmCardPatch(
+  store: OutboundMessageContentStore,
+  id: string,
+  options: CardPatchOptions,
+  send: () => Promise<unknown>,
+  commit: () => void,
+): Promise<void> {
+  const deadlineMs = options.httpDeadlineMs ?? Date.now() + 60_000
+  if (!Number.isFinite(deadlineMs) || deadlineMs <= Date.now()) throw Error('卡片更新请求已超时')
+  const update = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, update.signal]) : update.signal
+  signal.throwIfAborted()
+  if (store.isRecalled(id)) throw Object.assign(new Error('卡片已撤回'), { code: 230006 })
+
+  const pending = updates.get(store) ?? new Map<string, AbortController>()
+  updates.set(store, pending)
+  if (pending.size >= MAX_PENDING && !pending.has(id)) throw Error('待确认卡片更新过多')
+  pending.get(id)?.abort(new Error('卡片已有更新请求'))
+  pending.set(id, update)
+  const timer = setTimeout(() => update.abort(new Error('卡片更新请求已超时')), deadlineMs - Date.now())
+  timer.unref?.()
+  let onAbort: () => void
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    const result = await Promise.race([replyRequest.run({ signal, deadlineMs }, send), aborted])
+    signal.throwIfAborted()
+    if (Date.now() >= deadlineMs) throw Error('卡片更新请求已超时')
+    checkReceipt(result)
+    if (store.isRecalled(id)) throw Error('卡片更新回执已失效')
+    commit()
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort!)
+    if (pending.get(id) === update) pending.delete(id)
+  }
+}
