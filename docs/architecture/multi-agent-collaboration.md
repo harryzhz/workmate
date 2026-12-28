@@ -91,7 +91,8 @@ flowchart TB
 - **跨机观测退让与离线兜底**（`CrossHostBackoffCoordinator`）：
   - 主控在执行前确保对原消息加反应（默认复用已配置反应，未配置时自动补 `OnIt`，回合结束后自动撤销）。
   - 非主控在未检测到同机主控时，进入有界退让窗口（`multiMentionWaitSec`，默认 `6s`，范围 `3–20s`）：实时监听飞书 `im.message.reaction.created_v1`（应用反应）与群内主控机器人回复消息，并在窗口中点做 1 次轻量 `listMessageReactions` 兜底查询。
-  - 一旦确认跨机主控已认领，立刻静默退让并记 `peer_collab_events(kind='backoff', mode='feishu')`；若超时仍无认领（主控离线），自动接管兜底执行，避免群聊无响应。
+  - 一旦确认跨机主控已认领，立刻静默退让并记 `peer_collab_events(kind='backoff', mode='feishu')`。超时仍无认领且消息仍有效时，由本机接手。
+  - 执行 `/new` 或提醒接管话题后，只取消本伙伴在该群、该话题的旧消息等待，清理认领订阅和定时器。伙伴信息查询可由其他话题继续使用。
 
 ## 5. 配置、持久化、任务聚合与观测
 

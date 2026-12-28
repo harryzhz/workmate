@@ -17,6 +17,7 @@ import {
   buildTriageUserMessage,
   extractPeerUserMentions,
   hasConfiguredTierRouting,
+  isNativeThreadRouteKey,
   parseTriageVerdict,
   sanitizeHistoryImageKeys,
   stripCapabilityLinks,
@@ -81,6 +82,7 @@ interface WorkerReplyRecord extends ReplyMessageIds {
 }
 
 export interface EphemeralRouterThread {
+  confirmedBotId?: string
   readonly primaryRouteKey: string
   readonly aliasRouteKeys: string[]
   readonly trigger: AgentRoutingDecision['trigger']
@@ -292,12 +294,17 @@ export class TriageContextStore {
     return this.resolveEphemeralPrimary(routeKey, now) !== undefined
   }
 
-  getEphemeralThreadTrigger(routeKey: string, now = Date.now()): string | undefined {
+  getEphemeralThread(routeKey: string, now = Date.now()): EphemeralRouterThread | undefined {
     const primary = this.resolveEphemeralPrimary(routeKey, now)
-    return primary ? this.ephemeralThreads.get(primary)?.trigger : undefined
+    return primary ? this.ephemeralThreads.get(primary) : undefined
+  }
+
+  getEphemeralThreadTrigger(routeKey: string, now = Date.now()): string | undefined {
+    return this.getEphemeralThread(routeKey, now)?.trigger
   }
 
   recordEphemeralQuickReply(input: {
+    readonly confirmedBotId?: string
     readonly routeKey: string
     readonly chatScopeKey?: string
     readonly aliasRouteKeys?: readonly string[]
@@ -323,6 +330,7 @@ export class TriageContextStore {
       this.ephemeralThreads.set(primaryKey, thread)
     }
 
+    if (input.confirmedBotId) thread.confirmedBotId = input.confirmedBotId
     const cappedUserText = truncateTriageStoredText(input.userText)
     const cappedRouterReply = truncateTriageStoredText(input.routerReply)
     thread.turns.push({
@@ -371,13 +379,14 @@ export class TriageContextStore {
   consumeEphemeralHandoff(
     routeKey: string,
     now = Date.now(),
-  ): { readonly turns: readonly RouterHandoffTurn[]; readonly aliasRouteKeys: readonly string[] } | undefined {
+  ): { readonly turns: readonly RouterHandoffTurn[]; readonly aliasRouteKeys: readonly string[]; readonly confirmedBotId?: string } | undefined {
     const primary = this.resolveEphemeralPrimary(routeKey, now)
     if (!primary) return undefined
     const thread = this.ephemeralThreads.get(primary)
     if (!thread) return undefined
     const result = {
       turns: [...thread.turns],
+      confirmedBotId: thread.confirmedBotId,
       aliasRouteKeys: [primary, ...thread.aliasRouteKeys].filter((k) => k !== routeKey),
     }
     this.deleteEphemeralThread(primary)
@@ -570,6 +579,18 @@ export class TriageContextStore {
     return removed
   }
 
+  retireQuickReplies(routes: ReadonlySet<string>, nativeKey?: string): boolean {
+    let removed = false
+    for (const [primary, thread] of this.ephemeralThreads) {
+      const keys = [primary, ...thread.aliasRouteKeys]
+      if (!keys.some(key => routes.has(key))) continue
+      if (nativeKey && keys.some(key => isNativeThreadRouteKey(key) && key !== nativeKey)) continue
+      this.deleteEphemeralThread(primary, true)
+      removed = true
+    }
+    return removed
+  }
+
   clearRoute(routeKey: string): void {
     const normalized = this.normalizeRouteKey(routeKey)
     const primary =
@@ -679,6 +700,7 @@ export class TriageContextStore {
             : []
           const thread: EphemeralRouterThread = {
             primaryRouteKey: parsed.primaryRouteKey,
+            confirmedBotId: parsed.confirmedBotId,
             aliasRouteKeys: aliases,
             trigger: parsed.trigger,
             turns: parsed.turns.slice(-MAX_EPHEMERAL_TURNS).map(turn => ({
@@ -801,11 +823,12 @@ export class TriageContextStore {
     this.scheduleHistoryPersist(scopeKey)
   }
 
-  private deleteEphemeralThread(primaryKey: string): void {
+  private deleteEphemeralThread(primaryKey: string, requirePersistence = false): void {
     const existing = this.ephemeralThreads.get(primaryKey)
     if (!existing) return
+    if (requirePersistence) this.persistence?.deleteTriageContextScope(primaryKey, 'ephemeral_thread')
+    else this.deletePersistedScope(primaryKey, 'ephemeral_thread')
     this.ephemeralThreads.delete(primaryKey)
-    this.deletePersistedScope(primaryKey, 'ephemeral_thread')
     for (const alias of existing.aliasRouteKeys) {
       if (this.ephemeralAliases.get(alias) === primaryKey) {
         this.ephemeralAliases.delete(alias)

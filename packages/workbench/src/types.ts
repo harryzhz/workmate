@@ -121,7 +121,10 @@ export interface LarkSessionBinding {
   readonly workingDir: string
   readonly trigger: string
   readonly listenerName?: string
+  /** Legacy listener lifecycle flag. Other triggers initialize it before delivery. */
   readonly hasReplied?: boolean
+  /** A confirmed outbound reply on this thread binding, independent of the trigger. */
+  readonly threadReplyConfirmed?: boolean
   readonly createdAtMs: number
   readonly lastActivityMs: number
   readonly idleCloseMs?: number
@@ -161,6 +164,10 @@ export interface LarkPendingTurn {
   readonly inboundMsg?: InboundLarkMessage & {
     /** The submitted prompt combined multiple inputs, even if only this record survives. */
     readonly mergedInput?: true
+    /** A replayed supplement keeps its own admission even when all original mentions are withdrawn. */
+    readonly replayMentionIds?: readonly string[]
+    /** The topic was explicitly reassigned or reset while this turn was running. */
+    readonly threadRetired?: true
     /** A later page must not be delivered, even if the result is not known yet. */
     readonly pageSourceRecalled?: true
     readonly pageDelivery?: import('./live/turn.js').PageTurn

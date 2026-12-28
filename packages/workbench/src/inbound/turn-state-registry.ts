@@ -11,6 +11,7 @@ import {
 import { MessageRecalls } from '../message-recalls.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  buildRouteKey,
   isGroupEnabled,
   type GroupReplyMode,
   type InboundLarkMessage,
@@ -108,6 +109,8 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 }
 
 export interface InflightCancelEntry {
+  readonly humanThreadMention?: boolean
+  readonly replayMentionIds?: Set<string>
   readonly botId: string
   readonly chatId: string
   readonly chatType: string
@@ -160,6 +163,7 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 }
 
 export interface ActiveTurnRecord {
+  readonly replayMentionIds?: Set<string>
   pageRecalled?: true
   preview?: import('../live/preview-turn.js').PreviewTurn
   previewInput?: boolean
@@ -278,6 +282,7 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly replayMentionIds?: Set<string>
   readonly mergedInput?: true
   readonly pageDelivery?: import('../live/turn.js').PageTurn
   readonly questionReply?: import('../ask-user-resume.js').QuestionResume
@@ -374,6 +379,12 @@ export async function closePendingTurnOrphanCot(
   })
 }
 
+export class ThreadRetiredError extends Error {
+  constructor() {
+    super('话题已移交或重置，已跳过未提交的消息')
+  }
+}
+
 /**
  * Layer-0 shared turn state registry & cancellation control plane.
  * Owns `activeTurns`, `executingTurnBySession`, `recalledMessages`, and
@@ -391,6 +402,8 @@ export class TurnStateRegistry {
   // removes the record from activeTurns but before the caller untracks it.
   private readonly pageInputs = new WeakMap<AbortController, () => RoutingPage | undefined>()
   private readonly inflightCancels = new Set<InflightCancelEntry>()
+  // Admission ends at submission. Retiring a route must not cancel a running agent.
+  private readonly threadAdmissions = new WeakMap<AbortSignal, AbortController>()
 
   constructor(private readonly host: InboundPipelineHost) {
     this.recalledMessages = host?.liveAnswers?.recalls ?? new MessageRecalls()
@@ -755,6 +768,24 @@ export class TurnStateRegistry {
     return true
   }
 
+  // Before arbitration the message is cancellable, but is not a participating mention.
+  trackInboundWait(bot: LarkBotConfig, msg: InboundLarkMessage) {
+    const controller = new AbortController()
+    const scope = msg.rootId ?? msg.threadId ?? msg.messageId
+    const untrack = this.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId, controller, {
+      routeKey: buildRouteKey(bot.larkAppId, msg.chatId, scope),
+      threadId: msg.threadId,
+      rootId: msg.rootId,
+      senderOpenId: msg.senderOpenId,
+    })
+    const admission = this.threadAdmissionSignal(controller.signal)
+    return {
+      signal: AbortSignal.any([this.host.shutdownSignal, controller.signal, admission]),
+      retired: () => admission.aborted,
+      untrack,
+    }
+  }
+
   trackInflightController(
     botId: string,
     chatId: string,
@@ -764,6 +795,8 @@ export class TurnStateRegistry {
     meta?: {
       readonly pageTurn?: PageRecord
       readonly routingPage?: RoutingPage
+      readonly humanThreadMention?: boolean
+      readonly replayMentionIds?: Set<string>
       readonly routeKey?: string
       readonly threadId?: string
       readonly rootId?: string
@@ -772,7 +805,16 @@ export class TurnStateRegistry {
       readonly cotMessageId?: string
     },
   ): () => void {
+    // The cancellation entry and shutdown snapshot share the same live set.
+    const replayMentionIds = meta?.replayMentionIds
+    if (replayMentionIds) {
+      for (const id of replayMentionIds) {
+        if (this.isMessageRecalled(botId, id, Date.now(), chatId)) replayMentionIds.delete(id)
+      }
+    }
     const entry: InflightCancelEntry = {
+      humanThreadMention: meta?.humanThreadMention,
+      replayMentionIds,
       botId,
       chatId,
       chatType,
@@ -798,6 +840,71 @@ export class TurnStateRegistry {
       this.pageInputs.delete(controller)
       this.inflightCancels.delete(entry)
     }
+  }
+
+  // Let running work settle, but never reuse its mention, late quick reply or restart snapshot.
+  retireThread(
+    botId: string, chatId: string, routes: ReadonlySet<string>, threadId?: string, keepSessionId?: string,
+  ): void {
+    for (const entry of this.inflightCancels) {
+      if (entry.botId !== botId || entry.chatId !== chatId || (keepSessionId && entry.sessionId === keepSessionId)) continue
+      const matches = entry.threadId && threadId
+        ? entry.threadId === threadId
+        : entry.routeKey && routes.has(entry.routeKey)
+      if (matches) this.admissionController(entry.controller.signal).abort(new ThreadRetiredError())
+    }
+    for (const turn of this.activeTurns.values()) {
+      if (turn.botId === botId && turn.chatId === chatId && this.isThreadRetired(turn.cancelController?.signal)) {
+        this.persistActiveTurn(turn)
+      }
+    }
+    // A cold replay can still be inspecting its snapshot, before it owns a controller.
+    // Claim the pending row so its next membership check also sees the retirement.
+    for (const turn of this.host.store.listPendingTurns({ botId, chatId })) {
+      const msg = turn.inboundMsg
+      if (turn.botId !== botId || turn.chatId !== chatId || turn.trigger === 'p2p' || msg?.chatType === 'p2p' ||
+          (keepSessionId && turn.sessionId === keepSessionId && !msg?.threadRetired)) continue
+      const matches = msg?.threadId && threadId ? msg.threadId === threadId : routes.has(turn.routeKey)
+      if (matches) this.retirePendingThreadTurn(turn)
+    }
+  }
+
+  retirePendingThreadTurn(turn: LarkPendingTurn): void {
+    if (this.activeTurns.has(turn.id) || !this.host.store.deletePendingTurn(turn.id)) return
+    const { botId, chatId, messageId, reactionId } = turn
+    const transport = this.host.connections.getTransport(botId)
+    const summary = '话题已移交或重置，已跳过旧会话恢复'
+    if (transport && reactionId && !this.host.topics?.isManagedStatusReaction(botId, messageId, reactionId)) {
+      void transport.removeReaction(messageId, reactionId).catch(() => {
+        this.host.ctx.logger.warn('[workmate] 清理旧话题的待恢复消息表情失败')
+      })
+    }
+    if (transport && turn.cotId && turn.cotMessageId) {
+      void closePendingTurnOrphanCot(transport, turn, 'error', summary).then(closed => {
+        if (!closed) this.host.ctx.logger.warn('[workmate] 关闭旧话题的待恢复进度卡失败')
+      })
+    }
+    this.host.store.recordEvent({
+      botId, chatId, chatName: turn.chatName, routeKey: turn.routeKey, sessionId: turn.sessionId,
+      traceId: turn.traceId, kind: 'lifecycle', summary,
+    })
+  }
+
+  private admissionController(source: AbortSignal): AbortController {
+    let controller = this.threadAdmissions.get(source)
+    if (!controller) {
+      controller = new AbortController()
+      this.threadAdmissions.set(source, controller)
+    }
+    return controller
+  }
+
+  threadAdmissionSignal(source: AbortSignal): AbortSignal {
+    return this.admissionController(source).signal
+  }
+
+  isThreadRetired(signal?: AbortSignal): boolean {
+    return !!signal && this.threadAdmissions.get(signal)?.signal.aborted === true
   }
 
   listInflightCancels(): readonly InflightCancelEntry[] {
@@ -1066,6 +1173,8 @@ export class TurnStateRegistry {
       turn.cancelController?.abort(reason)
     }
     for (const entry of [...this.inflightCancels]) {
+      // Retire the original mention for this replay even after the recall cache expires.
+      if (entry.botId === botId && (!chatId || entry.chatId === chatId)) entry.replayMentionIds?.delete(messageId)
       const source = this.pageInputs.get(entry.controller)?.()
       const affected = matchesPageSource(source, botId, messageId, pageChat, deleting)
       if (affected) this.withdrawnSources.add(entry.controller)
@@ -1075,6 +1184,16 @@ export class TurnStateRegistry {
     }
 
     const pending = this.recallCleanup('读取待恢复轮次', () => this.host.store.listPendingTurns())
+    // A recall can arrive after the last shutdown snapshot or before recovery starts.
+    for (const turn of pending ?? []) {
+      const msg = turn.inboundMsg
+      if (turn.botId !== botId || (chatId && turn.chatId !== chatId) || !Array.isArray(msg?.replayMentionIds) ||
+          !msg.replayMentionIds.includes(messageId)) continue
+      const replayMentionIds = msg.replayMentionIds.filter(id => id !== messageId)
+      this.recallCleanup('撤销合批点名', () => this.host.store.upsertPendingTurn({
+        ...turn, inboundMsg: { ...msg, replayMentionIds },
+      }))
+    }
     const pages = this.retirePendingPages(pending ?? [], botId, messageId, pageChat, deleting)
     if (pages.size) matchedAny = true
     if (!firstSeen) return
@@ -1309,6 +1428,11 @@ export class TurnStateRegistry {
       status: record.status,
       ...(record.inboundMsg && { inboundMsg: {
         ...record.inboundMsg,
+        ...(record.replayMentionIds && {
+          replayMentionIds: [...record.replayMentionIds],
+          mentions: record.inboundMsg.mentions.filter(m => m.openId !== record.inboundMsg?.botOpenId),
+        }),
+        ...(this.isThreadRetired(record.cancelController?.signal) && { threadRetired: true as const }),
         ...(sourceRecalled && { pageSourceRecalled: true as const }),
         ...(record.mergedInput && { mergedInput: true as const }),
         ...(record.pageDelivery && { pageDelivery: record.pageDelivery }),

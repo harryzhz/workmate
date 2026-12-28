@@ -74,7 +74,7 @@ function host(name: string, peer: string, maxHops = 30) {
     }
     return pipeline.handleInbound(name, transport, msg)
   }
-  return { name, receive, list, decisions, blocked }
+  return { name, receive, list, decisions, blocked, pipeline }
 }
 
 describe('cross-host peer history', () => {
@@ -168,7 +168,7 @@ describe('cross-host peer history', () => {
     expect(h.blocked).toHaveBeenCalledWith(expect.objectContaining({ hopCount: 2 }))
   })
 
-  it('stops paging after the shared deadline even if the SDK resolves late', async () => {
+  it.each(['deadline', 'reset'])('stops paging after %s even if the SDK resolves late', async cause => {
     vi.useFakeTimers()
     try {
       const h = host('alpha', 'beta')
@@ -177,9 +177,15 @@ describe('cross-host peer history', () => {
       const page = { data: { items: [item('om_slow', 'cli_beta')], has_more: true, page_token: 'second' } }
       h.list.mockResolvedValueOnce(page).mockReturnValueOnce(late)
       const pending = h.receive('om_slow')
-      await vi.advanceTimersByTimeAsync(2_000)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(h.list).toHaveBeenCalledTimes(2)
+      if (cause === 'reset') {
+        h.pipeline.retireThreadParticipation(h.name, thread.chatId, new Set([`cli_alpha:${thread.chatId}:${thread.threadId}`]))
+      }
+      await vi.advanceTimersByTimeAsync(cause === 'deadline' ? 2_000 : 0)
+      expect(vi.getTimerCount()).toBe(0)
       await pending
-      expect(h.blocked).toHaveBeenCalledOnce()
+      expect(h.blocked).toHaveBeenCalledTimes(cause === 'deadline' ? 1 : 0)
       expect(h.decisions).toEqual([])
       resolvePage({ data: { ...page.data, page_token: 'third' } })
       await vi.advanceTimersByTimeAsync(1)

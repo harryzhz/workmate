@@ -33,12 +33,15 @@ import {
   shouldUnbindExistingBinding,
 } from './session-resume-policy.js'
 import type { LarkBridgeStore } from './store.js'
+import type { DeliveredThread } from './storage/runtime-repo.js'
 import { LARK_ORIGIN_RECORD_TYPE, type LarkSessionBinding } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
 export { SessionActor, type CoalescedTurnSlot, type SessionActorState }
 
 export interface AcquireAgentOptions {
+  /** Revoked by a topic reset or transfer. It never cancels an already submitted agent turn. */
+  readonly admissionSignal?: AbortSignal
   readonly requireOriginalSession?: boolean
   /** Force recovery onto a specific persisted sessionId without implicitly unbinding on config drift. */
   readonly forceResumeSessionId?: string
@@ -78,6 +81,9 @@ export function bindingHasNativeThread(
 }
 
 export interface SessionCoordinatorHost {
+  readonly retireThreadParticipation?: (
+    botId: string, chatId: string, routes: ReadonlySet<string>, keepSessionId: string,
+  ) => boolean
   readonly hasPendingQuestion?: (sessionId: string) => boolean
   readonly cancelQuestions?: (sessionId: string) => void
   readonly ctx: Context
@@ -91,7 +97,7 @@ export interface SessionCoordinatorHost {
 
 export class SessionCoordinator {
   private readonly actors = new Map<string, SessionActor>()
-  private readonly pendingAcquires = new Map<string, Promise<AcquiredAgent>>()
+  private readonly pendingAcquires = new Map<string, Set<() => void>>()
   /** Agents observed as registered in host `agents.get(sessionId)` so eviction can be detected accurately. */
   private readonly registryTrackedAgents = new WeakSet<Agent>()
   /** Live in-flight (queued + active) turn counts per sessionId. */
@@ -203,39 +209,74 @@ export class SessionCoordinator {
       return this.acquireAgentUnlocked(bot, msg, decision, false, options)
     }
 
+    const admission = options?.admissionSignal
     while (true) {
+      admission?.throwIfAborted()
       const lockKey =
         options?.forceResumeSessionId
           ? `session:${options.forceResumeSessionId}`
           : (this.host.store.getBinding(decision.routeKey)?.routeKey ?? decision.routeKey)
       const inflight = this.pendingAcquires.get(lockKey)
       if (inflight) {
-        await inflight.catch(() => undefined)
+        await new Promise<void>(resolve => {
+          const wake = () => {
+            inflight.delete(wake)
+            admission?.removeEventListener('abort', wake)
+            resolve()
+          }
+          inflight.add(wake)
+          admission?.addEventListener('abort', wake, { once: true })
+        })
         continue
       }
-      const task = this.acquireAgentUnlocked(bot, msg, decision, reuseSession, options)
-      this.pendingAcquires.set(lockKey, task)
+      // A reset can release the route before a slow host create/resume returns.
+      // Its old finally must never unlock a later acquisition of the same key.
+      const pending = new Set<() => void>()
+      const release = () => {
+        if (this.pendingAcquires.get(lockKey) !== pending) return
+        this.pendingAcquires.delete(lockKey)
+        for (const wake of pending) wake()
+      }
+      this.pendingAcquires.set(lockKey, pending)
+      admission?.addEventListener('abort', release, { once: true })
       try {
-        return await task
+        return await this.acquireAgentUnlocked(bot, msg, decision, reuseSession, options)
       } finally {
-        if (this.pendingAcquires.get(lockKey) === task) {
-          this.pendingAcquires.delete(lockKey)
-        }
+        admission?.removeEventListener('abort', release)
+        release()
       }
     }
   }
 
-  async unbindRoute(routeKey: string, options: { archive?: boolean } = {}): Promise<boolean> {
+  async unbindRoute(
+    routeKey: string,
+    options: { archive?: boolean; finishRunning?: boolean } = {},
+  ): Promise<boolean> {
     const removed = this.host.store.deleteBinding(routeKey)
     if (!removed) return false
     this.host.cancelQuestions?.(removed.sessionId)
+    const actor = this.actors.get(removed.sessionId)
+    if (options.finishRunning && options.archive && actor && actor.pendingCount > 0) {
+      actor.archiveWhenIdle = true
+      return true
+    }
     await this.closeSessionActor(removed.sessionId, Boolean(options.archive))
     return true
   }
 
-  async replaceRouteBinding(next: LarkSessionBinding): Promise<void> {
+  async replaceRouteBinding(next: LarkSessionBinding, deliveredMessageId?: string, thread?: DeliveredThread): Promise<void> {
+    if (thread && deliveredMessageId) {
+      const { routes, displaced } = this.host.store.takeOverThread(next, deliveredMessageId, thread)
+      this.host.retireThreadParticipation?.(next.botId, next.chatId, routes, next.sessionId)
+      for (const id of displaced) {
+        if (this.host.store.getBindingBySessionId(id)) continue
+        this.host.cancelQuestions?.(id)
+        if (!this.inFlightTurns.has(id)) await this.closeSessionActor(id, false)
+      }
+      return
+    }
     const prev = this.host.store.getBinding(next.routeKey)
-    this.host.store.upsertBinding(next)
+    this.host.store.upsertBinding(next, deliveredMessageId)
     if (prev && prev.sessionId !== next.sessionId) this.host.cancelQuestions?.(prev.sessionId)
     if (
       prev &&
@@ -256,7 +297,7 @@ export class SessionCoordinator {
     if (this.host.store.getBinding(routeKey)?.sessionId === sessionId) {
       this.host.store.deleteBinding(routeKey)
     }
-    await this.closeSessionActor(sessionId, options.archive)
+    await this.closeSessionActor(sessionId, options.archive || !!this.actors.get(sessionId)?.archiveWhenIdle)
   }
 
   async archiveManagedSession(sessionId: string): Promise<boolean> {
@@ -454,7 +495,7 @@ export class SessionCoordinator {
       await this.archiveManagedSession(sessionId)
     } else {
       actor.state = 'archived'
-      this.actors.delete(sessionId)
+      if (this.actors.get(sessionId) === actor) this.actors.delete(sessionId)
     }
   }
 
@@ -465,6 +506,8 @@ export class SessionCoordinator {
     reuseSession: boolean,
     options?: AcquireAgentOptions,
   ): Promise<AcquiredAgent> {
+    const admission = options?.admissionSignal
+    admission?.throwIfAborted()
     const forceSessionId = options?.forceResumeSessionId?.trim() || undefined
     const isRecovery = Boolean(forceSessionId)
     const directBinding = reuseSession ? this.host.store.getBinding(decision.routeKey) : undefined
@@ -508,7 +551,8 @@ export class SessionCoordinator {
           this.host.store.upsertBinding(bindingForResume)
         }
         const resumed = await this.resumeAgent(bot, bindingForResume, resumeDecision, {
-          ...(options?.signal ? { signal: options.signal } : {}),
+          signal: options?.signal,
+          admissionSignal: admission,
         })
         if (resumed) return resumed
       }
@@ -522,7 +566,8 @@ export class SessionCoordinator {
         options?.senderName,
       )
       const resumed = await this.resumeAgent(bot, syntheticBinding, decision, {
-        ...(options?.signal ? { signal: options.signal } : {}),
+        signal: options?.signal,
+        admissionSignal: admission,
         syntheticBinding: true,
         restoreBindingOnSuccess: reuseSession && !options?.ephemeralUntracked,
         ...(options?.ephemeralUntracked ? { ephemeralUntracked: true } : {}),
@@ -530,12 +575,15 @@ export class SessionCoordinator {
       if (resumed) return resumed
     }
 
+    admission?.throwIfAborted()
     if (options?.requireOriginalSession) throw new Error('无法恢复原提问会话，已阻止创建新会话')
     const sessionId = brandString<SessionId>(`session-${randomUUID()}`)
     const actor = new SessionActor(sessionId)
     actor.state = 'creating'
     this.actors.set(sessionId, actor)
 
+    let handle: AgentHandle | undefined
+    let attached = false
     try {
       const launch = await this.host.runtimes.resolveAgentLaunch({
         agentPreset: decision.agentPreset,
@@ -547,7 +595,8 @@ export class SessionCoordinator {
       })
       const resolvedCwd = expandWorkingDir(decision.workingDir) || decision.workingDir
       const hostAgents = resolveHostAgents(this.host.ctx)
-      const handle = await hostAgents.create({
+      admission?.throwIfAborted()
+      handle = await hostAgents.create({
         sessionId,
         meta: { cwd: resolvedCwd, agentPreset: decision.agentPreset },
         agentOptions: {
@@ -590,11 +639,14 @@ export class SessionCoordinator {
           })
         },
       })
+      admission?.throwIfAborted()
       const ephemeralUntracked = options?.ephemeralUntracked === true
       this.host.instrumentAgent(handle.agent)
       this.trackIfRegistered(sessionId, handle.agent)
       if (!ephemeralUntracked) {
         await this.host.workspaces.attachSession(resolvedCwd, decision.workspaceName, sessionId)
+        attached = true
+        admission?.throwIfAborted()
       }
       actor.handle = handle
       actor.state = 'idle'
@@ -627,7 +679,10 @@ export class SessionCoordinator {
       }
     } catch (err) {
       actor.state = 'archived'
-      this.actors.delete(sessionId)
+      if (this.actors.get(sessionId) === actor) this.actors.delete(sessionId)
+      if (handle) await handle.dispose()
+      if (attached && admission?.aborted) await this.host.workspaces.archiveSession(sessionId)
+      admission?.throwIfAborted()
       throw err
     }
   }
@@ -638,12 +693,14 @@ export class SessionCoordinator {
     decision: AgentDecision,
     options: {
       readonly signal?: AbortSignal
+      readonly admissionSignal?: AbortSignal
       readonly syntheticBinding?: boolean
       readonly restoreBindingOnSuccess?: boolean
       readonly ephemeralUntracked?: boolean
     } = {},
   ): Promise<AcquiredAgent | undefined> {
     const sessionId = brandString<SessionId>(binding.sessionId)
+    const admission = options.admissionSignal
     const launch = await this.host.runtimes.resolveAgentLaunch({
       agentPreset: decision.agentPreset,
       ...(decision.runtimeProfileId ? { runtimeProfileId: decision.runtimeProfileId } : {}),
@@ -651,8 +708,11 @@ export class SessionCoordinator {
       ...(decision.model ? { explicitModel: decision.model } : {}),
       ...(decision.reasoningEffort ? { explicitReasoningEffort: decision.reasoningEffort } : {}),
       requireNativeModel: true,
+    }).catch(err => {
+      admission?.throwIfAborted()
+      throw err
     })
-
+    admission?.throwIfAborted()
     const actor = this.ensureActor(binding.sessionId, 'idle')
     const hostAgents = resolveHostAgents(this.host.ctx)
     const lookupLiveAgent = (): Agent | undefined => {
@@ -683,13 +743,24 @@ export class SessionCoordinator {
       return live
     }
 
+    const forgetActor = () => {
+      if (!actor.archiveWhenIdle && this.actors.get(sessionId) === actor) this.actors.delete(sessionId)
+    }
+    const dropUnavailableBinding = () => {
+      actor.state = 'archived'
+      forgetActor()
+      admission?.throwIfAborted()
+      if (options.syntheticBinding) return
+      const current = this.host.store.getBinding(binding.routeKey)
+      if (current?.routeKey === binding.routeKey && current.sessionId === sessionId) {
+        this.host.store.deleteBinding(binding.routeKey)
+      }
+    }
+    let opened: AgentHandle | undefined
     const coldResumeAgent = async (): Promise<Agent | undefined> => {
+      admission?.throwIfAborted()
       if (typeof hostAgents.resume !== 'function') {
-        actor.state = 'archived'
-        this.actors.delete(binding.sessionId)
-        if (!options.syntheticBinding) {
-          this.host.store.deleteBinding(binding.routeKey)
-        }
+        dropUnavailableBinding()
         return undefined
       }
       actor.state = 'creating'
@@ -701,6 +772,7 @@ export class SessionCoordinator {
         }
         const resumedOrLive = await retryResumeOnOwnershipConflict(
           async () => {
+            admission?.throwIfAborted()
             const liveNow = lookupLiveAgent()
             if (liveNow) return { agent: liveNow, handle: actor.handle }
             const handle = await hostAgents.resume(
@@ -717,10 +789,11 @@ export class SessionCoordinator {
                     },
                   },
             )
+            opened = handle
             return { agent: handle.agent, handle }
           },
           {
-            ...(options.signal ? { signal: options.signal } : {}),
+            signal: options.signal && admission ? AbortSignal.any([options.signal, admission]) : admission ?? options.signal,
             onRetry: (attempt, delayMs) => {
               this.host.ctx.logger.warn(
                 `[workmate] session "${binding.sessionId}" write handle still owned during resume; retry #${attempt} in ${delayMs}ms`,
@@ -728,6 +801,7 @@ export class SessionCoordinator {
             },
           },
         )
+        admission?.throwIfAborted()
         if (resumedOrLive.handle) {
           actor.handle = resumedOrLive.handle
         }
@@ -735,14 +809,15 @@ export class SessionCoordinator {
         this.trackIfRegistered(binding.sessionId, resumedOrLive.agent)
         return resumedOrLive.agent
       } catch (err) {
+        if (admission?.aborted) {
+          forgetActor()
+          if (opened) await opened.dispose()
+          admission.throwIfAborted()
+        }
         const errorKind = classifyResumeError(err)
         const errMsg = err instanceof Error ? err.message : String(err)
         if (isFallbackToNewSessionAllowed(errorKind)) {
-          actor.state = 'archived'
-          this.actors.delete(binding.sessionId)
-          if (!options.syntheticBinding) {
-            this.host.store.deleteBinding(binding.routeKey)
-          }
+          dropUnavailableBinding()
           this.host.ctx.logger.warn(
             `[workmate] session "${binding.sessionId}" cannot be resumed (${errorKind}: ${errMsg}); falling back to new session`,
           )
@@ -763,7 +838,7 @@ export class SessionCoordinator {
         // instead of silently abandoning conversation context and creating a brand-new session.
         actor.state = 'idle'
         if (!actor.handle && actor.pendingCount === 0) {
-          this.actors.delete(binding.sessionId)
+          forgetActor()
         }
         this.host.ctx.logger.warn(
           `[workmate] session "${binding.sessionId}" resume failed (${errorKind}: ${errMsg}); preserving route binding`,
@@ -778,9 +853,16 @@ export class SessionCoordinator {
       agent = await coldResumeAgent()
       if (!agent) return undefined
     }
-    if (options.syntheticBinding && options.restoreBindingOnSuccess) {
-      this.host.store.upsertBinding(binding)
+    const discardResume = async (reason: unknown): Promise<never> => {
+      // Dispose only a handle opened by this attempt. A live agent can be finishing other work.
+      if (opened && actor.handle === opened) {
+        actor.handle = undefined
+        forgetActor()
+        await opened.dispose()
+      }
+      throw reason
     }
+    if (admission?.aborted) return discardResume(admission.reason)
 
     const modelChanged = (binding.model ?? '') !== (decision.model ?? '')
     const effortChanged = (binding.reasoningEffort ?? '') !== (decision.reasoningEffort ?? '')
@@ -802,7 +884,9 @@ export class SessionCoordinator {
     const selectionMissingOrMismatched =
       !currentSel || Boolean(expectedProvider && currentSel.provider !== expectedProvider)
 
-    if ((modelChanged || effortChanged || selectionMissingOrMismatched) && agent.model?.select) {
+    const updateSelection = modelChanged || effortChanged
+    const canSelect = Boolean(agent.model?.select)
+    if ((updateSelection || selectionMissingOrMismatched) && canSelect) {
       const provider =
         (selectionMissingOrMismatched ? expectedProvider : currentSel?.provider) ??
         expectedProvider
@@ -825,31 +909,30 @@ export class SessionCoordinator {
           // Ignore if native adapter does not support runtime hot-select.
         }
       }
-      if ((modelChanged || effortChanged) && (!options.syntheticBinding || options.restoreBindingOnSuccess)) {
-        this.host.store.upsertBinding({
-          ...binding,
-          ...(decision.model ? { model: decision.model } : { model: undefined }),
-          ...(decision.reasoningEffort
-            ? { reasoningEffort: decision.reasoningEffort }
-            : { reasoningEffort: undefined }),
-        })
-      }
     }
 
     this.host.instrumentAgent(agent)
     if (!options.ephemeralUntracked) {
-      await this.host.workspaces.attachSession(
-        decision.workingDir,
-        decision.workspaceName,
-        binding.sessionId,
-      )
+      try {
+        await this.host.workspaces.attachSession(decision.workingDir, decision.workspaceName, binding.sessionId)
+      } catch (err) {
+        if (admission?.aborted) return discardResume(admission.reason)
+        throw err
+      }
+      if (admission?.aborted) return discardResume(admission.reason)
     }
     if (reusedInitiallyLive && !this.isAgentLive(binding.sessionId, agent)) {
       actor.handle = undefined
       const recovered = await coldResumeAgent()
       if (!recovered) return undefined
+      if (admission?.aborted) return discardResume(admission.reason)
       agent = recovered
       this.host.instrumentAgent(agent)
+    }
+    if (options.syntheticBinding && options.restoreBindingOnSuccess) {
+      this.host.store.upsertBinding(binding)
+    } else if (!options.syntheticBinding && updateSelection && canSelect) {
+      this.host.store.upsertBinding({ ...binding, model: decision.model, reasoningEffort: decision.reasoningEffort })
     }
     return {
       agent,

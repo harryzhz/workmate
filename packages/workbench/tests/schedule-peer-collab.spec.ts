@@ -311,9 +311,9 @@ function createCollabHarness(options?: {
     ),
   }
   const sessions = {
-    replaceRouteBinding: vi.fn(async (binding: Record<string, unknown>) => {
+    replaceRouteBinding: vi.fn(async (binding: Record<string, unknown>, deliveredMessageId?: string) => {
       replacedBindings.push(binding)
-      store.upsertBinding(binding as never)
+      store.upsertBinding(binding as never, deliveredMessageId)
     }),
   }
 
@@ -705,7 +705,9 @@ describe('Schedule native multi-agent collaboration (<collab_peers> + Turn-End h
       // Schedule card delivered top-level and bound to om_daily_card_99
       expect(h.sentReplies).toHaveLength(1)
       expect(h.sentReplies[0]).toMatchObject({ chatId: 'oc_team', replyMode: 'chat' })
-      expect(h.store.getBinding('cli_a:oc_team:om_daily_card_99')?.sessionId).toBe('sess-sched-local')
+      expect(h.store.getBinding('cli_a:oc_team:om_daily_card_99')).toMatchObject({
+        sessionId: 'sess-sched-local', threadReplyConfirmed: true,
+      })
 
       // Zero-tail LocalPeerBus delivery (no extra Feishu proactive message beyond the explicit --immediate above)
       expect(h.sentProactive).toHaveLength(1)

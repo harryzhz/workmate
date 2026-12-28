@@ -47,18 +47,30 @@ export class PeerCollabError extends Error {
   }
 }
 
-export async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+export function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  return waitForPeerResult(work, { timeoutMs })
+}
+
+export async function waitForPeerResult<T>(
+  work: Promise<T>,
+  { timeoutMs, signal }: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<T | undefined> {
+  let stop: (() => void) | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  const cancelled = new Promise<undefined>(resolve => {
+    stop = () => resolve(undefined)
+    if (signal?.aborted) return stop()
+    signal?.addEventListener('abort', stop, { once: true })
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(stop, timeoutMs)
+      timer.unref?.()
+    }
+  })
   try {
-    return await Promise.race([
-      work,
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), timeoutMs)
-        timer.unref?.()
-      }),
-    ])
+    return await Promise.race([work, cancelled])
   } finally {
     if (timer) clearTimeout(timer)
+    if (stop) signal?.removeEventListener('abort', stop)
   }
 }
 

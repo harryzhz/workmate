@@ -363,6 +363,7 @@ export {
   extractRouteScope,
   FEISHU_PII_COMPLIANCE_NOTE,
   isGroupEnabled,
+  requiresThreadParticipation,
   isListenerSenderEnabled,
   isNativeThreadRouteKey,
   isSubstituteChatAllowed,

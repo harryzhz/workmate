@@ -37,6 +37,7 @@ export class SessionActor {
   state: SessionActorState = 'creating'
   handle?: AgentHandle
   pendingCount = 0
+  archiveWhenIdle = false
   private mailbox: Promise<void> = Promise.resolve()
   private waitingBatch: WaitingBatch<unknown> | null = null
 

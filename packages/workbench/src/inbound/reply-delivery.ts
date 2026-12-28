@@ -41,6 +41,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { confirmedReplyId } from './thread-participation.js'
 import { FinalReplyError, recordClaimedReplyFailure } from './reply-failure.js'
 import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
 import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
@@ -582,9 +583,13 @@ export class TurnReplyDelivery {
       }
       this.registry.persistActiveTurn(latestItem.activeTurn)
       if (intermediate.stoppedText && targetSessionId) {
-        this.recordStoppedReply(latestItem, targetSessionId, intermediate.routeKey, intermediate.stoppedText)
-      } else {
-        this.host.store.markBindingReplied(intermediate.routeKey)
+        this.recordStoppedReply(latestItem, targetSessionId, intermediate.routeKey, intermediate.stoppedText, intermediate.receipt)
+      } else if (targetSessionId) {
+        this.host.store.markBindingReplied(intermediate.routeKey, sentAtMs, {
+          botId: bot.id, chatId: latestItem.msg.chatId, sessionId: targetSessionId,
+          confirmed: !!confirmedReplyId(latestItem.msg, intermediate.receipt),
+          threadId: intermediate.receipt?.threadId ?? latestItem.msg.threadId,
+        })
       }
     }
   }
@@ -624,7 +629,9 @@ export class TurnReplyDelivery {
       0,
     )
     const latencyMs = Date.now() - startedMs
-    this.host.store.touchBinding(effectiveDecision.routeKey)
+    if (!this.registry.isThreadRetired(latestItem.cancelController.signal)) {
+      this.host.store.touchBinding(effectiveDecision.routeKey)
+    }
     this.host.store.touchManagedSession(acquired.sessionId)
     this.host.titleGuard.ensureCleanSessionTitle(
       acquired.agent.session,
@@ -715,6 +722,7 @@ export class TurnReplyDelivery {
     const isNeverRepliedListener =
       isSilentSkip &&
       effectiveDecision.trigger === 'listener' &&
+      !currentBinding?.threadReplyConfirmed &&
       (acquired.isNew || currentBinding?.hasReplied === false)
     const dispose = Boolean(
       acquired.disposeAfter || effectiveDecision.autoCloseAfterCompletion || isNeverRepliedListener,
@@ -973,7 +981,8 @@ export class TurnReplyDelivery {
     }
   }
 
-  private markReply(item: QueuedWorkerTurnItem, routeKey: string, text: string, sent?: SendLarkReplyResult): void {
+  private markReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string,
+    sent?: SendLarkReplyResult, cardAlreadyDelivered = false): void {
     if (text && item.msg.chatType === 'group') {
       this.host.triage?.context.recordWorkerReply(routeKey, text, Date.now(), {
         ...(sent?.messageId ? { messageId: sent.messageId } : {}),
@@ -981,12 +990,16 @@ export class TurnReplyDelivery {
         chatScopeKey: `chat:${item.activeTurn.botId}:${item.msg.chatId}`,
       })
     }
-    this.host.store.markBindingReplied(routeKey)
+    this.host.store.markBindingReplied(routeKey, Date.now(), {
+      sessionId, botId: item.activeTurn.botId, chatId: item.msg.chatId,
+      confirmed: cardAlreadyDelivered || !!confirmedReplyId(item.msg, sent),
+      threadId: sent?.threadId ?? item.msg.threadId,
+    })
   }
 
   private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string, sent?: SendLarkReplyResult): void {
     const { activeTurn: turn, msg, traceId } = item
-    this.markReply(item, routeKey, text, sent)
+    this.markReply(item, sessionId, routeKey, text, sent)
     if (turn.topicExecution) turn.topicExecution.outcome = 'stopped'
     this.host.store.recordEvent({
       botId: turn.botId, chatId: msg.chatId, routeKey, sessionId, traceId,
@@ -1047,7 +1060,7 @@ export class TurnReplyDelivery {
       }
     }
 
-    this.markReply(latestItem, deliveredRouteKey, normalizedReply, sentReply)
+    this.markReply(latestItem, acquired.sessionId, deliveredRouteKey, normalizedReply, sentReply, cardAlreadyDelivered)
     this.host.store.recordMetric({
       botId: bot.id,
       chatId: latestItem.msg.chatId,
@@ -1507,6 +1520,7 @@ export class TurnReplyDelivery {
     },
   ): Promise<{
     readonly sent: boolean
+    readonly receipt?: SendLarkReplyResult
     readonly stoppedText?: string
     readonly noticeAcknowledged?: boolean
     readonly routeKey: string
@@ -1534,7 +1548,7 @@ export class TurnReplyDelivery {
     })
     if (!transmission.text) return { sent: false, routeKey: decision.routeKey }
     const { sent, noticeAcknowledged } = transmission
-    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent, sid)
     if (sid && !transmission.cancelled) {
       const effectiveGroup =
         collabMeta?.groupConfig ??
@@ -1558,6 +1572,7 @@ export class TurnReplyDelivery {
     }
     return {
       sent: true,
+      receipt: sent,
       ...(transmission.cancelled ? { stoppedText: transmission.text } : {}),
       noticeAcknowledged,
       routeKey,
@@ -1679,7 +1694,7 @@ export class TurnReplyDelivery {
       return { routeKey: decision.routeKey, revisedText: '', cancelled: transmission.cancelled }
     }
     const { sent } = transmission
-    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent)
+    const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent, sessionId)
     if (transmission.cancelled) return { routeKey, sent, revisedText: transmission.text, cancelled: true }
     const result = {
       routeKey,
@@ -1830,7 +1845,8 @@ export class TurnReplyDelivery {
     if (msg.chatType !== 'group' || decision.sessionMode !== 'thread') return []
     const scopes = new Set<string>()
     if (sent?.rootId) scopes.add(sent.rootId)
-    if (sent?.threadId) scopes.add(sent.threadId)
+    const threadId = sent?.threadId ?? msg.threadId
+    if (threadId) scopes.add(threadId)
     if (decision.replyMode === 'new-topic' && !msg.threadId && msg.messageId) {
       scopes.add(msg.messageId)
     }
@@ -1840,17 +1856,33 @@ export class TurnReplyDelivery {
     return [...scopes].map((scope) => buildRouteKey(bot.larkAppId, msg.chatId, scope))
   }
 
+  // Only an explicit rebind (e.g. a delivered reminder) may move an existing alias.
+  canAttachReplyAliases(routeKey: string, aliasKeys: readonly string[]): boolean {
+    return aliasKeys.every(key => {
+      const owner = this.host.store.getBinding(key)
+      return !owner || owner.routeKey === routeKey
+    })
+  }
+
   private syncReplyRouteAliases(
     bot: LarkBotConfig,
     msg: InboundLarkMessage,
     decision: AgentDecision,
     sent: SendLarkReplyResult | undefined,
+    sessionId: string | undefined,
   ): { readonly routeKey: string; readonly promotedFromScope?: string } {
     if (msg.chatType !== 'group' || decision.sessionMode !== 'thread') {
       return { routeKey: decision.routeKey }
     }
     const existing = this.host.store.getBinding(decision.routeKey)
+    if (!confirmedReplyId(msg, sent)) return { routeKey: decision.routeKey }
+    if (existing && (existing.sessionId !== sessionId || existing.botId !== bot.id ||
+        existing.chatId !== msg.chatId || existing.larkAppId !== bot.larkAppId)) {
+      return { routeKey: decision.routeKey }
+    }
+    const aliasKeys = this.collectReplyAliasKeys(bot, msg, decision, sent)
     let targetRouteKey = existing?.routeKey ?? decision.routeKey
+    if (!this.canAttachReplyAliases(targetRouteKey, aliasKeys)) return { routeKey: targetRouteKey }
     let promotedFromScope: string | undefined
     if (existing && sent?.threadId) {
       const existingNativeThreads = [existing.routeKey, ...(existing.aliasRouteKeys ?? [])]
@@ -1878,7 +1910,7 @@ export class TurnReplyDelivery {
         }
       }
     }
-    for (const aliasKey of this.collectReplyAliasKeys(bot, msg, decision, sent)) {
+    for (const aliasKey of aliasKeys) {
       this.host.store.bindRouteAlias(targetRouteKey, aliasKey)
     }
     return {

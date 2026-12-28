@@ -40,6 +40,7 @@ import {
   deliverRecoveredCompletedTurn,
   runLiveTurnReattach,
 } from './recovery-live-reattach.js'
+import { isHumanThreadMention, replayMentionIds, restoreThreadSupplement } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
 import {
@@ -137,7 +138,7 @@ export class TurnRecoveryCoordinator {
       clearHotReloadRecoveryReport(this.host.dataDir)
     }
 
-    const plans = buildSessionRecoveryPlans(stale)
+    const plans = buildSessionRecoveryPlans(stale.map(restoreThreadSupplement))
     let recovered = 0
     for (const plan of plans) {
       recovered += await this.recoverSessionPlan(plan, nowMs)
@@ -263,15 +264,21 @@ export class TurnRecoveryCoordinator {
         recalledCount += 1
         continue
       }
+      if (m.inboundMsg?.threadRetired) {
+        this.registry.retirePendingThreadTurn(m)
+        recalledCount += 1
+        continue
+      }
       const mergedGroup = m.inboundMsg?.mergedInput && m.inboundMsg.chatType === 'group'
       if (this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
           this.host.store.outboundCardRepo?.isRecalled(m.messageId, {
             chatId: m.chatId, botId: mergedGroup ? undefined : m.botId,
           })) {
+        const summary = '原消息已撤回，已跳过重启恢复'
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
           const recalledTransport = this.host.connections.getTransport(m.botId)
-          void closePendingTurnOrphanCot(recalledTransport, m, 'error', '原消息已撤回，已取消执行')
+          void closePendingTurnOrphanCot(recalledTransport, m, 'error', summary)
         }
         this.host.store.recordEvent({
           botId: m.botId,
@@ -281,7 +288,7 @@ export class TurnRecoveryCoordinator {
           ...(m.sessionId ? { sessionId: m.sessionId } : {}),
           ...(m.traceId ? { traceId: m.traceId } : {}),
           kind: 'lifecycle',
-          summary: '原消息已撤回，已跳过重启恢复',
+          summary,
         })
         recalledCount += 1
       } else {
@@ -432,7 +439,7 @@ export class TurnRecoveryCoordinator {
     if (inspection.state !== 'completed') return false
     if (this.host.isDisposed()) return true
 
-    // /stop and recall delete persisted rows while inspection is awaiting I/O.
+    // /stop, recall and thread reassignment can delete rows during inspection.
     // Claim each survivor and register its in-flight cancellation without yielding.
     const claimed = survivingMembers.filter(member =>
       this.stillPending(recoverySource(member, bot, inspection.pageDetected)) &&
@@ -473,6 +480,8 @@ export class TurnRecoveryCoordinator {
       member.botId, member.chatId, msg?.chatType ?? (member.trigger === 'p2p' ? 'p2p' : 'group'),
       member.messageId, controller, {
         pageTurn, routeKey: member.routeKey, sessionId: member.sessionId, cotMessageId: member.cotMessageId,
+        humanThreadMention: msg && isHumanThreadMention(msg, member.trigger),
+        replayMentionIds: replayMentionIds(member),
         rootId: msg?.rootId, threadId: msg?.threadId, senderOpenId: msg?.senderOpenId,
       },
     )
@@ -571,7 +580,7 @@ export class TurnRecoveryCoordinator {
       ? questionReplyDecision(bot, groupConfig, binding, item.inboundMsg, {
           routeKey: item.routeKey, sessionMode: 'thread', replyMode: item.replyMode,
         })
-      : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName)
+      : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName, { recovering: survivingMembers })
     if (decision.action !== 'agent') return false
     if (survivingMembers.some(m => isPinnedPage(m.inboundMsg?.pageDelivery)) &&
         (survivingMembers.length !== 1 || !samePageRecipient(item, bot, item.inboundMsg, decision.replyMode))) return false
@@ -1020,6 +1029,7 @@ export class TurnRecoveryCoordinator {
       replayMsg,
       groupConfig,
       knownChatName,
+      { recovering: [...peerItems, item] },
     )
     if (rawDecision.action !== 'agent') return false
 
@@ -1067,7 +1077,7 @@ export class TurnRecoveryCoordinator {
       if (peerItemsCleaned || peerItems.length === 0) return
       peerItemsCleaned = true
       for (const peer of peerItems) {
-        this.host.store.deletePendingTurn(peer.id)
+        if (!this.host.store.deletePendingTurn(peer.id)) continue
         if (peer.reactionId) {
           void transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {
             // Best-effort reaction cleanup after replay batch takes over peer items.
@@ -1135,6 +1145,7 @@ export class TurnRecoveryCoordinator {
       {
         pendingTurnId: item.id,
         mergedInput: replayMsg.mergedInput,
+        replayMentionIds: decision.trigger === 'active-thread' ? replayMentionIds(item, peerItems) : undefined,
         pageDelivery: replayMsg.pageDelivery ??
           peerItems.find(peer => peer.inboundMsg?.pageDelivery)?.inboundMsg?.pageDelivery,
         ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),

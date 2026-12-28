@@ -54,6 +54,7 @@ import {
   isPlaceholderLocalOpenId,
   resolveBotOpenIdInViewerMembers,
   summarizeBotRole,
+  waitForPeerResult,
   withTimeout,
 } from './helpers.js'
 import { OriginHumanResolver } from './origin-human-resolver.js'
@@ -689,15 +690,17 @@ export class PeerCollabService
     transport: LarkBotTransport,
     msg: InboundLarkMessage,
     group: LarkGroupConfig,
+    signal?: AbortSignal,
   ): Promise<PeerCollabInboundSnapshot> {
     if (!group.collab?.enabled) return {}
     const threadRef = msg.threadId?.trim() || msg.rootId?.trim()
     if (!threadRef) return {}
     const controller = new AbortController()
+    const pageSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
     try {
-      const snapshot = await withTimeout(
-        this.readPeerHistory(bot, transport, msg, group.collab, threadRef, controller.signal),
-        THREAD_HISTORY_FETCH_TIMEOUT_MS,
+      const snapshot = await waitForPeerResult(
+        this.readPeerHistory(bot, transport, msg, group.collab, threadRef, pageSignal),
+        { timeoutMs: THREAD_HISTORY_FETCH_TIMEOUT_MS, signal },
       )
       return snapshot ?? { historyIncomplete: true }
     } catch (error) {
@@ -707,7 +710,7 @@ export class PeerCollabService
       )
       return { historyIncomplete: true }
     } finally {
-      // The SDK cannot abort an in-flight request. Do not start another page after timeout.
+      // The SDK cannot abort an in-flight request. Do not start another page after timeout or cancellation.
       controller.abort()
     }
   }

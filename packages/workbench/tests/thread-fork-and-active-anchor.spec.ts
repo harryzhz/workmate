@@ -230,7 +230,212 @@ function createControllableRuntime() {
   }
 }
 
+async function openThreadBridge(dir: string, topic: Pick<InboundLarkMessage, 'chatId' | 'rootId' | 'threadId'>) {
+  const { chatId, rootId, threadId } = topic
+  const store = new LarkBridgeStore(dir)
+  const runtime = createControllableRuntime()
+  const manager = new LarkBridgeManager(runtime.ctx, {
+    dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+    maxAuditEvents: 200, autoInstallCliAndSkill: false,
+  }, store)
+  vi.spyOn(manager.connections, 'startAllEnabled').mockResolvedValue(undefined)
+  await manager.start()
+  const sendReply = vi.fn(async (options: SendLarkReplyOptions) => ({
+    messageId: `om_answer_${options.replyToMessageId}`, rootId, threadId,
+  }))
+  const inbound = (botId: string, messageId: string, extra: Partial<InboundLarkMessage> = {}) => {
+    const botOpenId = `ou_${botId}`
+    const transport = {
+      state: { botOpenId, connected: true }, sendReply,
+      resolveUserSummary: vi.fn().mockResolvedValue({ openId: 'ou_alice', name: 'Alice' }),
+      addReaction: vi.fn().mockResolvedValue(undefined), removeReaction: vi.fn().mockResolvedValue(undefined),
+    } as unknown as LarkBotTransport
+    return manager.inbound.handleInbound(botId, transport, makeGroupMsg({
+      botId, larkAppId: `cli_${botId}`, botOpenId, chatId, messageId, rootId, threadId,
+      text: '补充说明', mentions: [], ...extra,
+    }))
+  }
+  const close = async () => {
+    await manager.stop()
+    store.close()
+  }
+  return { store, runtime, manager, sendReply, inbound, close }
+}
+
 describe('Thread fork isolation & executing-turn reply anchor', () => {
+  it('accepts supplements for the mentioned bot and restores only its delivered thread after restart', async () => {
+    const dir = makeTempDir()
+    const chatId = 'oc_shared'
+    const rootId = 'om_shared_root'
+    const threadId = 'omt_shared'
+    const bots = ['alpha', 'beta']
+    const first = await openThreadBridge(dir, { chatId, rootId, threadId })
+    try {
+      for (const botId of bots) {
+        const larkAppId = `cli_${botId}`
+        first.store.upsertBot({
+          id: botId, name: botId, larkAppId, larkAppSecret: 'mock-secret-value', defaultWorkingDir: dir,
+          agentPreset: 'standard', receivedReactionEmoji: 'NONE', router: { enabled: false },
+        })
+        first.store.upsertGroup({
+          botId, chatId, enabled: true, sessionMode: 'thread', replyFormat: 'text', collab: { enabled: false },
+        })
+        // Old releases set hasReplied even for a handoff that never produced a message.
+        first.store.upsertBinding({
+          botId, larkAppId, chatId, chatType: 'group', routeKey: `${larkAppId}:${chatId}:${rootId}`,
+          aliasRouteKeys: botId === 'beta' ? [`${larkAppId}:${chatId}:${threadId}`] : [],
+          trigger: 'peer-collab', hasReplied: true,
+          sessionId: `session-${botId}`, workspaceName: 'ws', agentPreset: 'standard', workingDir: dir,
+          createdAtMs: Date.now(), lastActivityMs: Date.now(),
+        })
+      }
+      first.runtime.setAutoReply(() => '<no_reply/>')
+      await Promise.all(bots.map(bot => first.inbound(bot, 'om_before')))
+      expect(first.runtime.submittedBySession.size).toBe(0)
+
+      first.runtime.setAutoReply(undefined)
+      const mention = first.inbound('alpha', 'om_call', {
+        text: '@_bot_1 请处理', mentions: [{ key: '@_bot_1', openId: 'ou_alpha', name: 'alpha' }],
+      })
+      const gate = await first.runtime.waitForNextTurn()
+      first.runtime.setAutoReply(() => '<no_reply/>')
+      const supplements = bots.map(bot => first.inbound(bot, 'om_extra'))
+      try {
+        await vi.waitFor(() => expect(first.manager.inbound.listActiveTurnSummaries()).toContainEqual(
+          expect.objectContaining({ sessionId: 'session-alpha', messageId: 'om_extra', trigger: 'active-thread' }),
+        ))
+        expect(first.sendReply).not.toHaveBeenCalled()
+      } finally {
+        gate.resolve('收到')
+        await Promise.all([mention, ...supplements])
+      }
+      expect(first.runtime.submittedBySession.get('session-alpha')).toHaveLength(2)
+      expect(first.runtime.submittedBySession.has('session-beta')).toBe(false)
+      expect(first.sendReply).toHaveBeenCalledTimes(1)
+    } finally {
+      await first.close()
+    }
+
+    const restarted = await openThreadBridge(dir, { chatId, rootId, threadId })
+    try {
+      restarted.runtime.setAutoReply(() => '继续处理')
+      await Promise.all(bots.map(bot => restarted.inbound(bot, 'om_after', { rootId: undefined })))
+      expect([...restarted.runtime.submittedBySession.keys()]).toEqual(['session-alpha'])
+      expect(restarted.sendReply).toHaveBeenCalledTimes(1)
+    } finally {
+      await restarted.close()
+    }
+  })
+
+  it.each([false, true])('keeps the reminder session when old replies arrive late (previously confirmed = %s)', async confirmed => {
+    const dir = makeTempDir()
+    const topic = { chatId: 'oc_team', rootId: 'om_root', threadId: 'omt_native' }
+    const { store, runtime, manager, sendReply, inbound, close } = await openThreadBridge(dir, topic)
+    try {
+      const botId = 'alpha'
+      const larkAppId = 'cli_alpha'
+      const { chatId } = topic
+      store.upsertBot({
+        id: botId, name: botId, larkAppId, larkAppSecret: 'sec_test', defaultWorkingDir: dir,
+        agentPreset: 'standard', receivedReactionEmoji: 'NONE', router: { enabled: false },
+        sendIntermediateMessages: true,
+      })
+      store.upsertGroup({
+        botId, chatId, enabled: true, sessionMode: 'thread', replyFormat: 'text',
+        collab: { enabled: true, peers: [{ openId: 'ou_remote', name: 'Remote' }] },
+      })
+      const root = 'cli_alpha:oc_team:om_root'
+      const native = 'cli_alpha:oc_team:omt_native'
+      const reminder = 'cli_alpha:oc_team:om_reminder'
+      const binding = {
+        botId, larkAppId, chatId, chatType: 'group' as const, workspaceName: 'ws', agentPreset: 'standard',
+        workingDir: dir, createdAtMs: Date.now(), lastActivityMs: Date.now(),
+      }
+      store.upsertBinding({
+        ...binding, routeKey: root, sessionId: 'original', trigger: 'mention', aliasRouteKeys: [native],
+      }, confirmed ? 'om_first' : undefined)
+
+      const receipt = Promise.withResolvers<void>()
+      sendReply.mockImplementationOnce(async () => {
+        await receipt.promise
+        return { messageId: 'om_progress', rootId: 'om_promoted', threadId: topic.threadId }
+      })
+      const pending = inbound(botId, 'om_called', {
+        text: '@_bot 核对', mentions: [{ key: '@_bot', openId: 'ou_alpha', name: 'alpha' }],
+      })
+      const gate = await runtime.waitForNextTurn()
+      try {
+        expect(gate.sessionId).toBe('original')
+        gate.emitIntermediate('正在核对')
+        await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(1))
+        await manager.sessions.replaceRouteBinding({
+          ...binding, routeKey: reminder, sessionId: 'current', trigger: 'reminder',
+        }, 'om_sent')
+        expect(store.bindRouteAlias(reminder, native)).toBe(true)
+        runtime.setAutoReply(() => '<no_reply/>')
+        const follow = inbound(botId, 'om_follow')
+        await vi.waitFor(() => expect(runtime.submittedBySession.get('current')).toHaveLength(1))
+        await follow
+      } finally {
+        receipt.resolve()
+        gate.resolve('核对完成')
+        await pending
+      }
+
+      expect(sendReply).toHaveBeenCalledTimes(2)
+      expect(store.getBinding(native)?.sessionId).toBe('current')
+      expect(store.getBinding(root)?.sessionId).toBe('original')
+      expect(Boolean(store.getBinding(root)?.threadReplyConfirmed)).toBe(confirmed)
+      expect(store.getBinding('cli_alpha:oc_team:om_promoted')).toBeUndefined()
+      await inbound(botId, 'om_after', { rootId: undefined })
+      expect(runtime.submittedBySession.get('current')).toHaveLength(2)
+      expect(runtime.submittedBySession.get('original')).toHaveLength(1)
+    } finally {
+      await close()
+    }
+  })
+
+  it('does not count a silent peer handoff or an unrelated CLI send as speaking in the thread', async () => {
+    const dir = makeTempDir()
+    const topic = { chatId: 'oc_team', rootId: 'om_request', threadId: 'omt_request' }
+    const { store, runtime, manager, sendReply, inbound, close } = await openThreadBridge(dir, topic)
+    try {
+      const botId = 'alpha'
+      store.upsertBot({
+        id: botId, name: botId, larkAppId: 'cli_alpha', larkAppSecret: 'sec_test', defaultWorkingDir: dir,
+        agentPreset: 'standard', receivedReactionEmoji: 'NONE', router: { enabled: false },
+      })
+      store.upsertGroup({
+        botId, chatId: topic.chatId, enabled: true, sessionMode: 'thread', replyFormat: 'text',
+        collab: { enabled: true, peers: [{ openId: 'ou_remote', name: 'Remote' }] },
+      })
+      runtime.setAutoReply(() => '<no_reply/>')
+      await inbound(botId, 'om_handoff', {
+        senderOpenId: 'ou_remote', senderType: 'bot', localBusSynthetic: true, replyAnchorMessageId: topic.rootId,
+        text: '@_bot 核对任务', mentions: [{ key: '@_bot', openId: 'ou_alpha', name: 'alpha' }],
+      })
+      expect(sendReply).not.toHaveBeenCalled()
+      const binding = store.getBinding('cli_alpha:oc_team:om_request')!
+      expect(binding.trigger).toBe('peer-collab')
+      const sessionId = binding.sessionId
+      const sendProactiveMessage = vi.fn().mockResolvedValueOnce({ messageId: 'om_elsewhere' })
+        .mockResolvedValueOnce({ messageId: 'om_answer', threadId: topic.threadId })
+      vi.spyOn(manager.connections, 'transportFor').mockReturnValue({ sendProactiveMessage } as never)
+      await manager.agentSend({ sessionId, textOnly: true, text: '进展', chatId: 'oc_elsewhere' })
+      await inbound(botId, 'om_ignored')
+      expect(runtime.submittedBySession.get(sessionId)).toHaveLength(1)
+
+      await manager.agentSend({ sessionId, textOnly: true, text: '进展' })
+      await inbound(botId, 'om_wrong_thread', { threadId: 'omt_elsewhere' })
+      expect(runtime.submittedBySession.get(sessionId)).toHaveLength(1)
+      await inbound(botId, 'om_follow', { rootId: undefined })
+      expect(runtime.submittedBySession.get(sessionId)).toHaveLength(2)
+      expect(sendReply).not.toHaveBeenCalled()
+    } finally {
+      await close()
+    }
+  })
+
   it('isolates concurrent sibling quote replies off a quick-replied main-stream root and anchors lark-bridge send to the active thread', async () => {
     const dir = makeTempDir()
     const store = new LarkBridgeStore(dir)
