@@ -5,6 +5,7 @@ import {
 import { MAX_PAGE_BYTES, MAX_PROGRAM_ANSWER } from './index.js'
 import { isPagePublic } from './page-privacy.js'
 import { pageScript, safeScriptPrefix } from './page-script.js'
+import { previewControls } from './page-css.js'
 import { inactiveReason, PageActivity } from './page-activity.js'
 import { repairPage, type PageRepair } from './page-repair.js'
 
@@ -242,11 +243,6 @@ export function checkPage(raw: string, privacy?: (text: string) => boolean): Pag
 }
 
 const visual = (node: Tree.ChildNode) => node.nodeName !== 'style'
-const previewAdapter: typeof defaultTreeAdapter = {
-  ...defaultTreeAdapter,
-  getChildNodes: node => defaultTreeAdapter.getChildNodes(node).filter(visual),
-}
-
 export function compilePageSource(raw: string, complete: boolean, privacy: (text: string) => boolean) {
   if (!complete) {
     const result = inspectPage(raw, privacy, 'streaming')
@@ -260,6 +256,20 @@ export function compilePageSource(raw: string, complete: boolean, privacy: (text
 }
 
 function staticFrame(result: Approved) {
+  const controls = previewControls(result.roots, result.styles)
+  if (!controls) return
+  const { disabled, pending } = controls
+  const previewAdapter: typeof defaultTreeAdapter = {
+    ...defaultTreeAdapter,
+    getAttrList(node) {
+      const attrs = defaultTreeAdapter.getAttrList(node)
+      return disabled.has(node) && !attrs.some(attr => attr.name === 'disabled')
+        ? [...attrs, { name: 'disabled', value: '' }] : attrs
+    },
+    getChildNodes(node) {
+      return defaultTreeAdapter.getChildNodes(node).filter(child => visual(child) && !('value' in child && pending.has(child)))
+    },
+  }
   return {
     kind: 'streaming' as const,
     markup: result.roots.filter(visual).map(node => serializeOuter(node, { treeAdapter: previewAdapter })).join(''),

@@ -97,7 +97,7 @@ describe('progressive page compiler', () => {
       kind: 'complete', source, ...compilePage(source, isPagePublic),
       preview: preview(source),
     })
-    if (complete?.kind !== 'complete') throw new Error('No final page')
+    if (complete?.kind !== 'complete' || !complete.preview) throw new Error('No final preview')
     expect(complete.preview.styles).toBe(css + '\np{margin:0}')
     expect(complete.preview.markup).toContain(canvas)
     expect(complete.preview.markup).toContain('<svg>')

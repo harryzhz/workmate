@@ -81,10 +81,17 @@ const bootstrap = `(theme, nonce, denied, run, stream) => {
     activate(step, key, api, objects)
   })
   else run(step, key, api, objects)
+  // Once a preview is edited, CSS and later frames can make its height
+  // depend on that selection. Keep scrolling inside this document instead.
+  let fixedHeight = false
+  if (stream) {
+    const freeze = () => { if (paint) fixedHeight = true }
+    for (const name of ['pointerdown', 'keydown', 'input', 'change']) addEventListener(name, freeze, true)
+  }
   let ready = false
   new ResizeObserver(() => {
     if (!active) return
-    emit('resize', Math.ceil(body.getBoundingClientRect().height))
+    if (!fixedHeight) emit('resize', Math.ceil(body.getBoundingClientRect().height))
     if (!ready) { ready = true; emit('ready') }
   }).observe(body)
 }`

@@ -139,6 +139,27 @@ it('retains the last good preview through partial syntax and activates only the 
   expect(read).toHaveBeenCalledExactlyOnceWith('session', 6, { op: 'read', awaitPublication: true }, expect.any(AbortSignal))
 })
 
+it('keeps the mounted preview when a dense draft exceeds the CSS budget, then waits for authorization', async () => {
+  const { emit, read } = await mount()
+  const rule = '#a:checked~output{display:block}'
+  const start = first + '<style>' + rule.repeat(80) + '</style><section><input type="radio" id="a" name="x">' +
+    '<output>当前值</output></section>'
+  const dense = start + '<div>' + '<i></i>'.repeat(1400) + '</div>'
+  const closed = dense + '\n```'
+  const frame = await emit('assistant/live-chunk', start)
+  expect(frame?.title).toContain('当前值')
+  const original = frame!.title
+  for (const raw of [dense, closed]) {
+    expect(await emit('assistant/live-chunk', raw)).toBe(frame)
+    expect(frame?.title).toBe(original)
+  }
+  expect(await emit('assistant/message', closed)).toBe(frame)
+  expect(read).not.toHaveBeenCalled()
+  expect(await emit('turn/end', closed)).toBe(frame)
+  expect(frame?.title).toBe('<p>已授权终稿</p>')
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
 it.each(['step/start', 'assistant/attempt', 'llm/retry', 'llm/retry-started'] as const)(
   'retires the old preview at %s before accepting the new attempt', async type => {
     const { emit } = await mount()

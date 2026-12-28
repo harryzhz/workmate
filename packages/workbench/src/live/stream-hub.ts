@@ -103,6 +103,8 @@ export class LiveStreamHub {
     if (result.kind === 'rejected') return this.revoke(key)
     // A closed fence still needs authoritative turn completion and publication.
     const page = result.kind === 'complete' ? result.preview : result
+    // An inconclusive CSS scan leaves the last verified frame in place.
+    if (!page) return
     if (Buffer.byteLength(page.markup) + Buffer.byteLength(page.styles) > MAX_PROGRAM_ANSWER) return this.abort(key)
     const previous = entry.frame
     if (previous && previous.markup === page.markup && previous.styles === page.styles &&

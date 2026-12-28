@@ -1,3 +1,5 @@
+import { streamRange } from './stream-range.js'
+
 const reconcile = String.raw`
   function identity(node) {
     return node.nodeType === 1 && (node.id || node.getAttribute('key') || node.getAttribute('data-key'))
@@ -31,7 +33,8 @@ const reconcile = String.raw`
       const current = id ? keyed.get(id) : cursor
       if (!current || identity(current) !== id || current.nodeName !== child.nodeName ||
           current.namespaceURI !== child.namespaceURI ||
-          (child.localName === 'input' && current.type !== child.type)) {
+          (child.localName === 'input' && (current.type !== child.type ||
+            child.type === 'radio' && current.name !== child.name))) {
         parent.insertBefore(child, cursor)
         continue
       }
@@ -58,13 +61,26 @@ export const streamDocument = String.raw`(nonce, start) => {
   const root = find('wm-guest-root')
   const style = find('wm-guest-style')
   const touched = new WeakSet()
-  const note = event => touched.add(event.target)
+  ${streamRange}
+  const note = event => {
+    touched.add(event.target)
+    updateRange(event.target)
+  }
   root.addEventListener('input', note)
   root.addEventListener('change', note)
 
   ${reconcile}
 
+  function uniqueIds() {
+    const ids = new Map()
+    for (const node of root.querySelectorAll('[id]')) {
+      ids.set(node.id, ids.has(node.id) ? null : node)
+    }
+    return ids
+  }
+
   function remember() {
+    const ids = uniqueIds()
     const controls = new Map()
     const positions = []
     for (const node of Array.from(root.querySelectorAll('*'))) {
@@ -72,18 +88,20 @@ export const streamDocument = String.raw`(nonce, start) => {
     }
     const focused = focus()
     for (const node of Array.from(root.querySelectorAll('input[id],select[id],textarea[id]'))) {
-      if (node !== focused && !touched.has(node)) continue
-      controls.set(node.id, { tag: node.localName, type: node.type, value: node.value, checked: node.checked,
+      if (ids.get(node.id) !== node || (node !== focused && !touched.has(node))) continue
+      controls.set(node.id, { tag: node.localName, type: node.type, name: node.name, value: node.value, checked: node.checked,
         focused: node === focused, from: node.selectionStart, to: node.selectionEnd })
     }
-    return final => {
+    return (final, nextIds) => {
       for (const [node, x, y] of positions) {
         node.scrollLeft = x
         node.scrollTop = y
       }
       for (const [id, saved] of controls) {
-        const node = find(id)
-        if (!node || node.localName !== saved.tag || node.type !== saved.type) continue
+        const node = nextIds.get(id)
+        if (!node || node.localName !== saved.tag || node.type !== saved.type ||
+            (node.disabled && (final || saved.type !== 'radio')) ||
+            (saved.type === 'radio' && node.name !== saved.name)) continue
         if (saved.type === 'checkbox' || saved.type === 'radio') node.checked = saved.checked
         else {
           const fallback = node.defaultValue ?? node.value
@@ -91,7 +109,7 @@ export const streamDocument = String.raw`(nonce, start) => {
           if (node.value !== saved.value || (final && node.validity && !node.validity.valid)) node.value = fallback
         }
         touched.add(node)
-        if (!saved.focused) continue
+        if (!saved.focused || node.disabled) continue
         if (focus() !== node) node.focus({ preventScroll: true })
         if (saved.from != null && node.value === saved.value) node.setSelectionRange(saved.from, saved.to)
       }
@@ -123,11 +141,17 @@ export const streamDocument = String.raw`(nonce, start) => {
     const final = data.type === 'stream-commit'
     if (!final && style.textContent !== data.styles) style.textContent = data.styles
     morph(root, next.content)
+    const ids = uniqueIds()
+    refreshRanges(final, ids)
     if (final) {
+      root.removeEventListener('input', note)
+      root.removeEventListener('change', note)
       style.remove()
       root.replaceWith(...root.childNodes)
     }
-    restore(final)
+    restore(final, ids)
+    for (const input of bindings.keys()) updateRange(input)
+    if (final) bindings.clear()
     if (x !== scrollX || y !== scrollY) scrollTo(x, y)
     if (final) activate(data)
   }
