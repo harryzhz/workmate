@@ -187,10 +187,45 @@ describe('Codex terminal notifications', () => {
       'Rejected "request timed out" as the supplied API key',
       'Invalid value: service unavailable for password',
       'Bearer HIDDEN.socket hang up',
+      'Token HIDDEN.HTTP 503. Another value was used as an API key.',
       'token=HIDDEN status code 503',
     ])('never classifies a credential value as an error %#', async message => {
       const error = { message, error: { message: 'Invalid input' } }
       expect((await finish(method, error)).errorMessage).toBe('Invalid input')
+    })
+
+    it.each([
+      "Server's response: HTTP 401 Unauthorized.",
+      "The server couldn't connect. Permission denied.",
+      "Provider’s response: HTTP 403.",
+      'Invalid API key.',
+    ])('keeps a permanent error regardless of clause order %#', async permanent => {
+      for (const line of [permanent + ' Request timed out.', 'Request timed out. ' + permanent]) {
+        const message = line + ' Authorization: Bearer HIDDEN'
+        const { errorMessage } = await finish(method, { message })
+        expect(errorMessage).toMatch(/HTTP 40[13]|Invalid API key|Permission denied/)
+        expect(errorMessage).not.toMatch(/HIDDEN/)
+      }
+    })
+
+    it.each([
+      "'HTTP 401'", '"HTTP 401"', '“Permission denied”', '‘invalid API key’',
+      "'someone's HTTP 401'", '‘provider’s invalid API key’',
+    ])('ignores quoted content but keeps the explanation after it %#', async quoted => {
+      const wrapped = (suffix: string) => ({ message: 'Request timed out. ' + quoted + suffix + ' Authorization: Bearer HIDDEN' })
+      expect((await finish(method, wrapped('.'))).errorMessage).toBe('Timed out')
+      expect((await finish(method, wrapped(". Server's response: HTTP 403."))).errorMessage).toBe('HTTP 403')
+    })
+
+    it.each([
+      '503', 'Forbidden', 'HTTP 401', 'Invalid API key', 'invalid_api_key.demo', 'invalid_api_key',
+      '503.alpha', '429/opaque', 'ECONNRESET-alpha', 'ETIMEDOUT.alpha.beta', 'InvalidParameter.alpha',
+    ])('discards the full value before extracting any status or category %#', async value => {
+      const message = value + ' was used as an API key.'
+      const inner = { message: 'busy' }
+      expect((await finish(method, { message, error: inner })).errorMessage).toBe('busy')
+      expect((await finish(method, { message: 'HTTP 403: ' + message, error: inner })).errorMessage).toBe('HTTP 403 · busy')
+      expect((await finish(method, { message: 'Request timed out. ' + message, error: inner })).errorMessage).toBe('Timed out · busy')
     })
 
     it('preserves the decisive classification even beyond the display limit', async () => {

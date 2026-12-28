@@ -44,26 +44,12 @@ function statusLabel(pattern: RegExp, text: string): string | undefined {
   return status ? 'HTTP ' + status[0] : undefined
 }
 
-function createMatcher(pattern: (re: RegExp) => RegExp) {
-  const permanentStatus = pattern(PERMANENT_STATUS)
-  const transientStatus = pattern(TRANSIENT_STATUS)
-  const networkCode = pattern(NETWORK_CODE)
-  const compile = ([re, label]: Rule): Rule => [pattern(re), label]
-  const permanentRules = PERMANENT.map(compile)
-  const transientRules = TRANSIENT.map(compile)
-
-  return (text: string): ErrorSignal | undefined => {
-    const permanent = statusLabel(permanentStatus, text) ?? permanentRules.find(([re]) => re.test(text))?.[1]
-    if (permanent) return { kind: 'permanent', label: permanent }
-    const transient = statusLabel(transientStatus, text)
-      ?? networkCode.exec(text)?.[0].toUpperCase()
-      ?? transientRules.find(([re]) => re.test(text))?.[1]
-    return transient ? { kind: 'transient', label: transient } : undefined
-  }
-}
-
 /** Preserve the original precedence even when one message contains conflicting signals. */
-export const matchErrorSignal = createMatcher(re => re)
-
-/** For ambiguous text, never search through arbitrary values for a later match. */
-export const matchLeadingErrorSignal = createMatcher(re => new RegExp('^(?:' + re.source + ')', re.flags))
+export function matchErrorSignal(text: string): ErrorSignal | undefined {
+  const permanent = statusLabel(PERMANENT_STATUS, text) ?? PERMANENT.find(([re]) => re.test(text))?.[1]
+  if (permanent) return { kind: 'permanent', label: permanent }
+  const transient = statusLabel(TRANSIENT_STATUS, text)
+    ?? NETWORK_CODE.exec(text)?.[0].toUpperCase()
+    ?? TRANSIENT.find(([re]) => re.test(text))?.[1]
+  return transient ? { kind: 'transient', label: transient } : undefined
+}

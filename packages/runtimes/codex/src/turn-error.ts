@@ -1,20 +1,22 @@
 import { STATUS_CODES } from 'node:http'
-import { matchErrorSignal, matchLeadingErrorSignal, type ErrorSignal } from '@workmate/errors'
+import { matchErrorSignal, type ErrorSignal } from '@workmate/errors'
 import { isPagePublic } from '@workmate/live/page-privacy'
 import { asRecord, type JsonRecord } from '@workmate/runtime-shared-stdio'
 
 const MAX_INPUT = 8192
 const MAX_LAYERS = 6
 const MAX_SUMMARY = 240
-const HTTP_PREFIX = /^(?:(?:(?:unexpected|request +failed +with) +)?(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|code) *[:=]? *)?([45]\d\d)\b[ :,-]*/i
+const HTTP_PREFIX = /^(?:(?:(?:unexpected|request +failed +with) +)?(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|code) *[:=]? *)?([45]\d\d)(?=$|[\s:,-]|[.!?](?:\s|$))[ :,-]*/i
 const REQUEST_FIELDS = ['messages', 'input', 'inputs', 'prompt', 'instructions', 'tools', 'contents', 'role', 'content']
 const REQUEST_LABEL = /(?<!\binvalid )(?<!\bbad )\brequest\s*[:：=]|\brequest[ _-]?(?:id|body|headers?|payload|data)\b|请求(?:体|正文|内容|参数|头|\s*[:：=])/i
 const DIAGNOSTIC = /\b(?:response[ _-]?body|additional[ _-]?details|trace(?:[ _-]?id)?|stack(?:[ _-]?trace)?|headers?|payload|prompt|body|url|debug|diagnostics?)\s*[:：=]/i
 const CREDENTIAL = /(?<![\w-])(?:[\w-]*(?:authorization|cookie|secret|password|api[ _-]?key|token(?![ _-]+(?:limit|usage|budget|count)))|credentials?|bearer|basic)(?![a-z0-9])|密钥|密码|令牌|凭据/i
 const UNSAFE_TAIL = /[\r\n\u2028\u2029]|\\[rn]|https?:\/\/|\bat\s+\S+\s*\(|(?:^|\s)(?!(?:status|code|error)\s*= *[45]\d\d\b)[\w-]+\s*=/i
 
-// Strip only known provider introductions before looking for a leading error in sensitive prose.
-const ERROR_INTRO = /^(?:(?:upstream|server|provider|api)(?: (?:request|response))?(?: (?:returned|reported|received|responded with))?[: ]+|received (?=(?:http|status)\b)|(?:auth(?:entication)?|request) failed: *)/i
+const QUOTES = new Map([['"', '"'], ["'", "'"], ['`', '`'], ['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』']])
+const VALUE_ROLE = new RegExp(String.raw`\bas\s+(?:[\w-]+\s+){0,3}` + CREDENTIAL.source, 'i')
+const SENTENCE_END = /[.!?;]\s+/
+const KEY_FAILURE = /\b(?:invalid|incorrect)[ _-]?api[ _-]?key$/i
 
 // Identifiers are supplied by the provider. A valid-looking token is not necessarily a category.
 const CATEGORIES = new Set([
@@ -69,34 +71,78 @@ interface ErrorText {
   readonly signal?: ErrorSignal
 }
 
-function readErrorText(text: string): ErrorText {
-  const credential = CREDENTIAL.exec(text)
-  // Stop before any payload. Include the name only to recognize an explicit invalid-key error.
-  const end = credential ? credential.index + credential[0].length : text.length
-  let line = text.slice(0, end)
+function isWordApostrophe(text: string, index: number): boolean {
+  return /['’]/.test(text[index]!) && /[\p{L}\p{N}]/u.test(text[index - 1] ?? '') &&
+    /[\p{L}\p{N}]/u.test(text[index + 1] ?? '')
+}
+
+// Mask the entire quoted value, keeping subsequent explanations. A possessive is not a quote.
+function maskQuotedValues(text: string): string {
+  let result = ''
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const close = QUOTES.get(text[i]!)
+    if (!close || isWordApostrophe(text, i)) continue
+    result += text.slice(start, i) + ' … '
+    while (++i < text.length) {
+      if (text[i] === '\\') i++
+      else if (text[i] === close && !isWordApostrophe(text, i)) break
+    }
+    start = i + 1
+  }
+  return result + text.slice(start)
+}
+
+// A credential value may contain punctuation and even look like an entire error. Remove
+// its subject as a unit, retaining only independent sentences or a transport heading.
+function beforeCredentialSubject(prefix: string): string {
+  let start = 0
+  for (const boundary of prefix.matchAll(new RegExp(SENTENCE_END, 'g'))) start = boundary.index + boundary[0].length
+  const heading = HTTP_PREFIX.exec(prefix.slice(start))?.[0]
+  if (heading?.includes(':')) start += heading.length
+  return prefix.slice(0, start)
+}
+
+function credentialContext(line: string, credential: RegExpExecArray): string {
+  const end = credential.index + credential[0].length
+  const prefix = line.slice(0, credential.index)
+  const header = /^\s*[:：=]/.test(line.slice(end)) || /^(?:basic|bearer)$/i.test(credential[0])
+  if (!header) {
+    const role = VALUE_ROLE.exec(line)
+    if (role && !SENTENCE_END.test(line.slice(end, role.index))) {
+      return beforeCredentialSubject(line.slice(0, Math.min(role.index, credential.index)))
+    }
+  }
+  const keyFailure = KEY_FAILURE.exec(line.slice(0, end))
+  if (keyFailure) return line.slice(0, keyFailure.index) + 'Invalid API key'
+  if (header) return prefix
+  const operation = /\b(?:while|when|during|before|after|\w+ing)\s+[^.!?;]*$/i.exec(prefix)
+  return operation ? prefix.slice(0, operation.index) : beforeCredentialSubject(prefix)
+}
+
+function trustedText(text: string): { line: string; restricted: boolean } {
+  const masked = maskQuotedValues(text)
+  const restricted = masked !== text || CREDENTIAL.test(text)
+  let line = masked
   for (const boundary of [REQUEST_LABEL, DIAGNOSTIC, UNSAFE_TAIL]) {
     const index = line.search(boundary)
     if (index >= 0) line = line.slice(0, index)
   }
-  if (!credential) {
-    const reason = safeProse(line)
-    return { reason, signal: reason ? matchErrorSignal(reason) : undefined }
-  }
 
-  // A credential name taints the display text, even if the name itself was in a discarded suffix.
-  if (/^(?:incorrect|invalid)[ _-]?api[ _-]?key$/i.test(line.replace(ERROR_INTRO, ''))) {
-    const reason = 'Invalid API key'
-    return { reason, signal: matchErrorSignal(reason) }
+  const credential = CREDENTIAL.exec(line)
+  return { line: credential ? credentialContext(line, credential) : line, restricted }
+}
+
+function readErrorText(text: string, statuses: Set<string>): ErrorText {
+  const { line, restricted } = trustedText(text)
+  const prefix = HTTP_PREFIX.exec(line)
+  if (prefix) statuses.add('HTTP ' + prefix[1])
+  const prose = safeProse(line.slice(prefix?.[0].length ?? 0))
+  if (!prose) return {}
+  return {
+    reason: restricted ? leadingCategory(prose) : prose,
+    signal: matchErrorSignal(prose),
   }
-  const head = line.slice(0, credential.index).trim()
-  const reason = leadingCategory(head)
-  if (line.length <= credential.index || /^[ \t]*[:：=]/.test(text.slice(end))) {
-    // The discarded header, URL or diagnostic has a distinct boundary. Keep conflicts in the error.
-    const prefix = safeProse(head.split(/["'`“‘]|\b(?:supplied|provided|submitted|values?)\b/i, 1)[0]!)
-    return { reason, signal: prefix ? matchErrorSignal(prefix) : undefined }
-  }
-  // A value may precede a bare credential name. Only a leading error is trustworthy.
-  return { reason, signal: matchLeadingErrorSignal(head.replace(ERROR_INTRO, '')) }
 }
 
 function safeProse(line: string): string | undefined {
@@ -160,7 +206,6 @@ export function summarizeTurnError(value: unknown, fallback = '运行时执行�
     if (typeof value !== 'string') return
     const text = value.slice(0, MAX_INPUT).trim().replace(/^(?:(?:upstream|api|server) )?error:\s*/i, '')
     const prefix = HTTP_PREFIX.exec(text)
-    if (prefix) statuses.add('HTTP ' + prefix[1])
     let body = text.slice(prefix?.[0].length ?? 0)
     const phrase = prefix && STATUS_CODES[prefix[1]!]
     if (phrase && body.toLowerCase().startsWith(phrase.toLowerCase() + ':')) {
@@ -168,10 +213,13 @@ export function summarizeTurnError(value: unknown, fallback = '运行时执行�
     }
     const envelope = body.trimStart()
     if (envelope.startsWith('"') || envelope.startsWith('{')) {
-      if (value.length > MAX_INPUT) return
-      return visit(parseEnvelope(envelope), depth + 1)
+      const parsed = value.length <= MAX_INPUT ? parseEnvelope(envelope) : undefined
+      if (parsed !== undefined || envelope.startsWith('{')) {
+        if (prefix) statuses.add('HTTP ' + prefix[1])
+        return visit(parsed, depth + 1)
+      }
     }
-    texts.push(readErrorText(body))
+    texts.push(readErrorText(text, statuses))
   }
 
   visit(value, 0)

@@ -67,9 +67,32 @@ const httpEnvelope = (status: string, message: string) =>
   ({ message: 'HTTP ' + status + ': ' + JSON.stringify({ error: { message } }) })
 
 const header = 'Authorization: Bearer SENSITIVE_HEADER'
+const pairedHeader = 'Authorization: Bearer SENSITIVE_LABEL'
 const diagnostics = 'Diagnostics: token SENSITIVE_HEADER'
+const unauthorized = 'HTTP 401 Unauthorized.'
+const serverResponse = "Server's response: " + unauthorized
+const hangUp = { message: 'socket hang up' }
 
-const privateSignals = [
+const unauthorizedErrors = [
+  { message: 'Request timed out. ' + serverResponse },
+  ...[serverResponse, 'Server’s response: ' + unauthorized, 'Server response: ' + unauthorized, 'HTTP 401.']
+    .map(response => ({ message: 'Request timed out. ' + response + ' ' + header })),
+  nested(hangUp, serverResponse),
+  nested(hangUp, serverResponse + ' ' + header),
+  ...["'", '’'].flatMap(apostrophe => [
+    { message: 'Request timed out. Gateway' + apostrophe + 's response: ' + unauthorized + ' ' + pairedHeader },
+    nested(hangUp, 'Upstream' + apostrophe + 's response: ' + unauthorized + ' ' + pairedHeader),
+  ]),
+]
+
+const keyErrors = [
+  nested(hangUp, 'Invalid API key. ' + header),
+  { message: 'Request timed out. Invalid API key. ' + header },
+  { message: 'Request timed out. Invalid API key. ' + pairedHeader },
+  { message: 'Invalid API key. Request timed out. ' + pairedHeader },
+]
+
+const privateSources = [
   ['request', 'Request: SENSITIVE_BODY %s'],
   ['diagnostics', 'Diagnostics: SENSITIVE_BODY %s'],
   ['authorization header', header + ' %s'],
@@ -77,6 +100,27 @@ const privateSignals = [
   ['stack', 'Stack trace: SENSITIVE_TRACE %s'],
   ['quoted credential', 'Rejected value "SENSITIVE_PRIMARY.%s", supplied as an access token.'],
 ] as const
+
+const privateSignals = [
+  ['status code 503', 'Invalid input', 'archived'],
+  ['request timed out', 'Invalid input', 'archived'],
+  ['status code 401', 'socket hang up', 'scheduled'],
+  ['Permission denied', 'socket hang up', 'scheduled'],
+  ['invalid API key', 'socket hang up', 'scheduled'],
+] as const
+
+// A value can look exactly like a retry signal until its role is clear from the suffix.
+const privateValues = [
+  { message: 'Invalid input', status: 'archived', word: 'ECONNRESET', code: 503, paired: ['ETIMEDOUT', 502] },
+  { message: 'socket hang up', status: 'scheduled', word: 'Forbidden', code: 401, paired: ['Unauthorized', 403] },
+].flatMap(({ message, status, word, code, paired }) => {
+  const dotted = word + '.SENSITIVE_PRIMARY'
+  return [
+    dotted, 'The string ' + dotted, '"' + dotted + '"', 'SENSITIVE_PRIMARY.' + word,
+    code + '.SENSITIVE_PRIMARY', 'SENSITIVE_PRIMARY.' + code,
+    ...['NEUTRAL', ...paired].map(prefix => prefix + '.SENSITIVE_SPECIMEN'),
+  ].map(value => ({ source: 'credential value', message, status, wrapper: value + ' was used as an API key.' }))
+})
 
 describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex and reminder execution', method => {
   it.each([
@@ -104,6 +148,9 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     },
     { label: 'outer 400', error: outerStatus(400, 'request timed out'), keep: '400' },
     { label: 'outer 401', error: outerStatus(401, 'socket hang up'), keep: '401' },
+    ...unauthorizedErrors.map((error, i) => ({ label: '401 with timeout ' + i, error, keep: '401' })),
+    ...keyErrors.map((error, i) => ({ label: 'key failure with timeout ' + i, error, keep: 'Invalid API key' })),
+    { label: 'refresh denied', error: nested(hangUp, 'Forbidden while refreshing the access token'), keep: 'Forbidden' },
     {
       label: 'structured 400', keep: '400',
       error: { status: 400, code: 'InvalidParameter', error: { message: 'request timed out' } },
@@ -168,7 +215,12 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     ...[
       '', '. ' + header, '\n' + header, '. ' + diagnostics,
       ' https://example.com/test?token=SENSITIVE_URL', ' while refreshing the access token',
+      '. ' + header + ' ' + unauthorized,
+      '. Supplied "SENSITIVE.HTTP 401" as a credential. ' + header,
+      '. Diagnostics: ' + header + ' status code 401',
+      '. Request body: ' + header + ' HTTP 401',
     ].map(suffix => ({ keep: 'timed out', error: { message: 'Request timed out' + suffix } })),
+    { keep: 'ECONNRESET', error: nested({ message: 'Invalid input' }, 'ECONNRESET while refreshing the access token') },
     {
       keep: 'HTTP 503',
       error: httpEnvelope('503 Service Unavailable', 'Upstream is busy. Diagnostics: SENSITIVE_INPUT'),
@@ -191,23 +243,19 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     expect((await attempt()).result).toMatchObject({ status: 'archived', resolution: 'error', retryCount: 1 })
   })
 
-  for (const [source, template] of privateSignals) {
-    it.each([
-      ['status code 503', 'Invalid input', 'archived'],
-      ['request timed out', 'Invalid input', 'archived'],
-      ['status code 401', 'socket hang up', 'scheduled'],
-      ['Permission denied', 'socket hang up', 'scheduled'],
-      ['invalid API key', 'socket hang up', 'scheduled'],
-    ] as const)('ignores %s inside ' + source, async (signal, message, status) => {
-      const error = nested({ message }, template.replace('%s', signal))
-      const { attempt } = await setupReminder(method, error)
-      const { result, summary } = await attempt()
-      expect(result.status).toBe(status)
-      expect(result.retryCount ?? 0).toBe(status === 'scheduled' ? 1 : 0)
-      if (status === 'scheduled') expect(Date.parse(result.scheduledAt) - result.updatedAtMs).toBe(120_000)
-      expect(summary).toBe(message)
-    })
-  }
+  it.each([
+    ...privateSources.flatMap(([source, template]) => privateSignals.map(([signal, message, status]) => ({
+      source, message, status, wrapper: template.replace('%s', signal),
+    }))),
+    ...privateValues,
+  ])('ignores private signals inside $source %#', async ({ message, status, wrapper }) => {
+    const { attempt } = await setupReminder(method, nested({ message }, wrapper))
+    const { result, summary } = await attempt()
+    expect(result.status).toBe(status)
+    expect(result.retryCount ?? 0).toBe(status === 'scheduled' ? 1 : 0)
+    if (status === 'scheduled') expect(Date.parse(result.scheduledAt) - result.updatedAtMs).toBe(120_000)
+    expect(summary).toBe(message)
+  })
 
   it.each([
     { source: 'inner', error: nested({ status: 503 }, 'upstream rejected') },
