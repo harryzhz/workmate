@@ -67,6 +67,13 @@ describe('isTransientReminderError', () => {
     }
   })
 
+  it('keeps status and code precedence while preferring permanent signals in combined text', () => {
+    expect(isTransientReminderError({ status: 503, message: 'Permission denied' })).toBe(true)
+    expect(isTransientReminderError({ code: 'ECONNRESET', message: 'Invalid argument' })).toBe(true)
+    expect(isTransientReminderError({ code: 'InvalidParameter', message: 'Service unavailable' })).toBe(false)
+    expect(isTransientReminderError(new Error('Service unavailable', { cause: new Error('Permission denied') }))).toBe(false)
+  })
+
   it('handles cyclic error causes without infinite recursion', () => {
     const cyclic: Record<string, unknown> = { message: 'unknown local error' }
     cyclic.cause = cyclic

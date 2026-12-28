@@ -21,6 +21,7 @@ export const VERSIONED_PACKAGE_PATHS = [
   'package.json',
   'packages/brand/package.json',
   'packages/channels/lark/package.json',
+  'packages/errors/package.json',
   'packages/live/package.json',
   'packages/runtimes/shared-stdio/package.json',
   'packages/runtimes/codex/package.json',

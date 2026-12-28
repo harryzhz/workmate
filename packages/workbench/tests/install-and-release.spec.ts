@@ -49,7 +49,8 @@ describe('WorkMate install scripts & release plan', () => {
 
   it('keeps all workspace package.json versions aligned via release-plan.mjs', () => {
     const res = verifyWorkspaceVersions(REPO_ROOT)
-    expect(res.packageCount).toBe(11)
+    expect(VERSIONED_PACKAGE_PATHS).toContain('packages/errors/package.json')
+    expect(res.packageCount).toBe(12)
     expect(res.version).toMatch(/^\d+\.\d+\.\d+/)
   })
 

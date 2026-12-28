@@ -111,6 +111,7 @@ export interface CodexTurnResult {
   readonly text: string
   readonly status: 'completed' | 'interrupted' | 'failed'
   readonly usage?: CodexTokenUsage
+  /** Single-line, sanitized summary of a terminal error, at most 240 UTF-16 code units. */
   readonly errorMessage?: string
 }
 

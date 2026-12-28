@@ -46,6 +46,346 @@ class MockTransport implements JsonRpcTransport {
   }
 }
 
+describe('Codex terminal notifications', () => {
+  async function finish(method: string, error: unknown, status = 'failed') {
+    const events: CodexTurnEvent[] = []
+    const total = { inputTokens: 4, outputTokens: 2, totalTokens: 6 }
+    const transport = new MockTransport((msg, t) => {
+      if (msg.id === undefined) return
+      const result = msg.method === 'thread/start' ? { thread: { id: 'thread' } } : {}
+      t.emit({ id: msg.id, result })
+      if (msg.method !== 'turn/start') return
+      t.emit({ method: 'item/agentMessage/delta', params: { delta: 'partial' } })
+      t.emit({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { total } } })
+      const params = method === 'turn/completed' ? { turn: { status, error }, tokenUsage: { total } } : { error }
+      t.emit({ method, params })
+      t.emit({ method: 'turn/completed', params: { turn: { status: 'completed' }, tokenUsage: { last: total } } })
+      t.emit({ method: 'turn/error', params: { error: 'late failure' } })
+    })
+    const client = new CodexRuntimeClient({ cwd: process.cwd(), transportFactory: () => transport })
+    try {
+      await client.startOrResume()
+      const result = await client.runTurn({ text: 'test' }, { onEvent: event => events.push(event) })
+      expect(transport.sent.filter(m => m.method === 'turn/start')).toHaveLength(1)
+      expect(result).toMatchObject({ text: 'partial', usage: total })
+      expect(events.filter(e => e.type === 'usage')).toEqual([{ type: 'usage', usage: total }])
+      return result
+    } finally {
+      await client.close()
+    }
+  }
+
+  it.each(['turn/completed', 'turn/failed', 'turn/error'])('summarizes %s without exposing diagnostics', async method => {
+    const body = { error: { code: 'InvalidParameter', message: 'Invalid input format', data: 'PRIVATE_DATA' } }
+    const result = await finish(method, {
+      message: 'unexpected status 400 Bad Request: ' + JSON.stringify(body) + ', url: https://example.com/PRIVATE_URL',
+      additionalDetails: 'PRIVATE_DETAILS',
+      stack: 'PRIVATE_STACK',
+    })
+    expect(result).toMatchObject({ status: 'failed', errorMessage: 'HTTP 400 · InvalidParameter · Invalid input format' })
+    expect(await finish(method, 'upstream timed out')).toMatchObject({ status: 'failed', errorMessage: 'upstream timed out' })
+    expect(await finish(method, undefined)).toMatchObject({ status: 'failed', errorMessage: '运行时执行失败' })
+  })
+
+  describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s error boundaries', method => {
+    it.each([
+      'Incorrect API key provided: HIDDEN_VALUE. Check the settings.',
+      'Invalid API key HIDDEN_VALUE', 'API Key：HIDDEN_VALUE', '授权失败，密钥为 HIDDEN_VALUE',
+      'Invalid input. The access token is HIDDEN_VALUE', 'Invalid input. Client secret was HIDDEN_VALUE',
+      'Invalid input; additional details: HIDDEN_VALUE', 'Invalid input. Stack trace: HIDDEN_VALUE',
+      'Rejected "HIDDEN_VALUE", supplied as an API key.', 'Invalid value "HIDDEN_VALUE.part2" for API key.',
+      'Invalid input. Sent HIDDEN_VALUE, which is an expired access token.',
+      'Invalid value "HIDDEN_VALUE.part2" in request body for API key.',
+      'Rejected HIDDEN_VALUE. Diagnostics: invalid access token.',
+      'User supplied HIDDEN_VALUE as the API key', 'access_token_HIDDEN_VALUE', 'client_secret_HIDDEN_VALUE',
+    ])('drops credential descriptions and diagnostics %#', async message => {
+      const error = { status: 401, message, code: 'access_token_HIDDEN_CODE', type: 'client_secret_HIDDEN_TYPE' }
+      const { errorMessage } = await finish(method, error)
+      expect(errorMessage).toContain('HTTP 401')
+      expect(errorMessage).not.toContain('HIDDEN')
+    })
+
+    it('keeps only recognized categories even when a sibling looks like a public identifier', async () => {
+      const error = { code: 'arbitrary_identifier', type: 'InvalidParameter', message: 'Invalid input' }
+      expect((await finish(method, error)).errorMessage).toBe('InvalidParameter · Invalid input')
+      const network = { code: 'ECONNRESET', message: 'connection reset' }
+      expect((await finish(method, network)).errorMessage).toBe('ECONNRESET · connection reset')
+    })
+
+    it.each([
+      { model: 'demo', messages: [] }, { role: 'user', content: 'hidden' }, { input: 'hidden' },
+      { prompt: 'hidden' }, { contents: [] }, { tools: [] },
+    ])('does not read status, category or message from a request copy %#', async fields => {
+      const request = { ...fields, status: 429, code: 'BadInput', message: 'hidden', error: { message: 'hidden' } }
+      const error = { message: 'HTTP 400 Bad Request: ' + JSON.stringify(request) }
+      expect((await finish(method, error)).errorMessage).toBe('HTTP 400')
+    })
+
+    it.each([
+      'Invalid input. Request: hidden', 'Invalid input Request：hidden', 'Invalid input，请求体：hidden',
+      'Invalid input; request body was hidden', 'Invalid input; request payload: hidden', 'Invalid input. Request body: {"message":"hidden"}',
+    ])('keeps the reason before an inline request %#', async text => {
+      expect((await finish(method, text)).errorMessage).toMatch(/^Invalid input\.?$/)
+    })
+
+    it.each([
+      'Invalid request: field X is required', 'Invalid value for messages[3].role',
+      'Token limit exceeded', 'request timed out',
+    ])('keeps a safe validation or network reason %#', async message => {
+      expect((await finish(method, { message })).errorMessage).toBe(message)
+    })
+
+    it.each([
+      [{ status: 400, code: 'INVALID_ARGUMENT' }, 'request timed out', 'HTTP 400 · INVALID_ARGUMENT'],
+      [{ code: 'InvalidParameter' }, 'request timed out', 'InvalidParameter'],
+      [{ status: 429 }, 'throttled', 'HTTP 429'],
+      [{ status: 503 }, 'upstream rejected', 'HTTP 503'],
+    ] as const)('reads nested classification independently of the reason %#', async (error, message, prefix) => {
+      const result = await finish(method, { message: JSON.stringify({ error, message }) })
+      expect(result.errorMessage).toBe(prefix + ' · ' + message)
+    })
+
+    it.each([
+      ['Request failed with status code 400', 'request timed out', 'HTTP 400'],
+      ['Request failed with status code 429. Diagnostics: token HIDDEN', 'throttled', 'HTTP 429'],
+      ['Upstream returned status=503. Request body: status code 400', 'busy', 'HTTP 503'],
+      ['Upstream: Permission denied. Diagnostics: token HIDDEN', 'socket hang up', 'Permission denied'],
+      ['Request timed out. Request body: {"api_key":"HIDDEN","message":"Permission denied"}', 'busy', 'Timed out'],
+      ['Permission denied for HIDDEN_RESOURCE', 'socket hang up', 'Permission denied'],
+      ['Invalid argument: HIDDEN_FIELD', 'request timed out', 'Invalid argument'],
+      ['Service unavailable for HIDDEN_RESOURCE', 'server busy', 'Service unavailable'],
+      ['TPM HIDDEN_ACCOUNT quota exceeded', 'throttled', 'Rate limit'],
+    ])('keeps an outer classification without copying the wrapper %#', async (message, reason, label) => {
+      const error = { message: JSON.stringify({ error: { message: reason }, message }) }
+      expect((await finish(method, error)).errorMessage).toBe(label + ' · ' + reason)
+    })
+
+    it.each([
+      ['Request timed out. Authorization: Bearer HIDDEN.401', 'Timed out'],
+      ['Network timeout while refreshing the access token', 'Network timeout'],
+      ['Upstream request failed: Permission denied. Authorization: Bearer HIDDEN', 'Permission denied'],
+      ['Connection to server timed out. Authorization: HIDDEN', 'Timed out'],
+      ['Request timed out. HTTP 401. Authorization: HIDDEN', 'HTTP 401'],
+      ['read ECONNRESET https://example.com/?token=HIDDEN', 'ECONNRESET'],
+      ['RPC error: status code 429. Diagnostics: token HIDDEN', 'HTTP 429'],
+      ['Request failed: invalid API key', 'Invalid API key'],
+      ['Upstream received status code 403. Authorization: Bearer HIDDEN', 'HTTP 403'],
+      ['Received status code 503. Cookie: HIDDEN', 'HTTP 503'],
+      ['Authentication failed: invalid_api_key HIDDEN', 'Invalid API key'],
+      ['Authentication failed: incorrect API key HIDDEN', 'Invalid API key'],
+      ['Upstream: Permission denied. Request body: HIDDEN token', 'Permission denied'],
+      ['socket hang up\nAuthorization: Bearer HIDDEN.status code 401', 'Socket hang up'],
+    ])('keeps only a trusted error label next to a credential %#', async (message, expected) => {
+      expect((await finish(method, { message })).errorMessage).toBe(expected)
+    })
+
+    it.each([
+      'Rejected HTTP 503, which is an expired access token',
+      'The string ECONNRESET was used as an API key',
+      'Invalid input. HIDDEN_PREFIX.ECONNRESET was used as a credential',
+      'Client supplied status code 429, which is an expired access token',
+      'Rejected "request timed out" as the supplied API key',
+      'Invalid value: service unavailable for password',
+      'Bearer HIDDEN.socket hang up',
+      'Token HIDDEN.HTTP 503. Another value was used as an API key.',
+      'token=HIDDEN status code 503',
+    ])('never classifies a credential value as an error %#', async message => {
+      const error = { message, error: { message: 'Invalid input' } }
+      expect((await finish(method, error)).errorMessage).toBe('Invalid input')
+    })
+
+    it.each([
+      "Server's response: HTTP 401 Unauthorized.",
+      "The server couldn't connect. Permission denied.",
+      "Provider’s response: HTTP 403.",
+      'Invalid API key.',
+    ])('keeps a permanent error regardless of clause order %#', async permanent => {
+      for (const line of [permanent + ' Request timed out.', 'Request timed out. ' + permanent]) {
+        const message = line + ' Authorization: Bearer HIDDEN'
+        const { errorMessage } = await finish(method, { message })
+        expect(errorMessage).toMatch(/HTTP 40[13]|Invalid API key|Permission denied/)
+        expect(errorMessage).not.toMatch(/HIDDEN/)
+      }
+    })
+
+    it.each([
+      "'HTTP 401'", '"HTTP 401"', '“Permission denied”', '‘invalid API key’',
+      "'someone's HTTP 401'", '‘provider’s invalid API key’',
+    ])('ignores quoted content but keeps the explanation after it %#', async quoted => {
+      const wrapped = (suffix: string) => ({ message: 'Request timed out. ' + quoted + suffix + ' Authorization: Bearer HIDDEN' })
+      expect((await finish(method, wrapped('.'))).errorMessage).toBe('Timed out')
+      expect((await finish(method, wrapped(". Server's response: HTTP 403."))).errorMessage).toBe('HTTP 403')
+    })
+
+    it.each([
+      '503', 'Forbidden', 'HTTP 401', 'Invalid API key', 'invalid_api_key.demo', 'invalid_api_key',
+      '503.alpha', '429/opaque', 'ECONNRESET-alpha', 'ETIMEDOUT.alpha.beta', 'InvalidParameter.alpha',
+    ])('discards the full value before extracting any status or category %#', async value => {
+      const message = value + ' was used as an API key.'
+      const inner = { message: 'busy' }
+      expect((await finish(method, { message, error: inner })).errorMessage).toBe('busy')
+      expect((await finish(method, { message: 'HTTP 403: ' + message, error: inner })).errorMessage).toBe('HTTP 403 · busy')
+      expect((await finish(method, { message: 'Request timed out. ' + message, error: inner })).errorMessage).toBe('Timed out · busy')
+    })
+
+    it.each([
+      ['HTTP 429 Too Many Requests', 'The string Forbidden.Bearer.HIDDEN was used as an API key.', 'HTTP 429'],
+      ['unexpected status 401 Unauthorized', 'ECONNRESET.Basic.HIDDEN was used as an API key.', 'HTTP 401'],
+      ['Request failed with status code 403 Forbidden', 'The token has expired.', 'HTTP 403'],
+      ['HTTP/1.1 502 Bad Gateway', 'The access token has expired.', 'HTTP 502'],
+      ['HTTP 503 Service Unavailable', 'Token refresh failed.', 'HTTP 503'],
+    ])('retains the same transport status before plain and JSON errors %#', async (heading, message, expected) => {
+      for (const body of [message, ' ' + message, JSON.stringify({ message })]) {
+        const result = await finish(method, heading + ':' + body)
+        expect(result.errorMessage).toBe(expected)
+      }
+    })
+
+    it.each([
+      ['Request timed out. HTTP 401 Unauthorized: The access token expired.', 'HTTP 401'],
+      ['Request timed out. HTTP 401 Unauthorized: API key expired.', 'HTTP 401'],
+      ['HTTP 503:Token refresh failed.', 'HTTP 503'],
+      ['Upstream rejected. HTTP 503 Service Unavailable: API key quota exceeded.', 'HTTP 503'],
+      ['Request timed out. Authorization: Basic HIDDEN was used as an API key.', 'Timed out'],
+      ['Request timed out. Bearer HIDDEN status code 401', 'Timed out'],
+      ['Permission denied. Authorization: Bearer HIDDEN status 503', 'Permission denied'],
+    ])('preserves an independent error before a credential %#', async (message, expected) => {
+      expect((await finish(method, { message })).errorMessage).toBe(expected)
+    })
+
+    it.each([
+      '503:opaque', '401:Bearer.HIDDEN', '502:Basic:HIDDEN', '401-HIDDEN', '429/HIDDEN', 'Forbidden.BaSiC.HIDDEN', 'ETIMEDOUT.bEaReR.HIDDEN',
+      'Forbidden.Basic:HIDDEN', 'ECONNRESET.Bearer=HIDDEN', 'Unauthorized.authorization:HIDDEN',
+      'The string 503.Bearer.HIDDEN', 'The string 401.Basic.HIDDEN',
+    ])('does not let any segment of a credential introduce a classification %#', async value => {
+      const message = value + ' was used as an API key.'
+      const error = { message, error: { message: 'busy' } }
+      expect((await finish(method, error)).errorMessage).toBe('busy')
+    })
+
+    it.each([
+      ['Request timed out', 'Timed out'],
+      ['Permission denied', 'Permission denied'],
+      ['HTTP 401 Unauthorized', 'HTTP 401 · Unauthorized'],
+      ['HTTP 429 Too Many Requests', 'HTTP 429 · Too Many Requests'],
+    ])('keeps the same standalone summary across authorization field layouts %#', async (prefix, expected) => {
+      for (const [start, end] of [[' ', ''], [' (', ')'], [' ( ', ')'], ['[', ']'], ['（', '）'],
+        [',', ''], [', ', ''], [';', ''], ['; ', ''], ['，', ''], ['；', ''],
+        [',(', ')'], [', ( ', ')'], [';(', ')'], ['; ( ', ')'], [' [ ( ', ')]']] as const) {
+        for (const field of ['Authorization: Basic', 'aUtHoRiZaTiOn:\tBeArEr', 'Proxy-Authorization: Bearer']) {
+          const message = prefix + start + field + ' HIDDEN HTTP 401 HTTP 503' + end
+          expect((await finish(method, message)).errorMessage).toBe(expected)
+        }
+      }
+    })
+
+    it.each([
+      'ECONNRESET.Authorization: Basic', '503/Authorization: Bearer',
+      'Forbidden+Authorization: Bearer', '401:Authorization: Basic',
+      'ECONNRESET,Authorization:Basic.HIDDEN', 'Forbidden;Authorization:Bearer.HIDDEN',
+    ])('does not infer an independent field inside a credential %#', async value => {
+      const message = 'The string ' + value + ' HIDDEN was used as an API key.'
+      expect((await finish(method, { message, error: { message: 'busy' } })).errorMessage).toBe('busy')
+    })
+
+    it('preserves the decisive classification even beyond the display limit', async () => {
+      const message = 'request timed out ' + 'x'.repeat(500) + ' Permission denied'
+      const { errorMessage } = await finish(method, { message })
+      expect(errorMessage).toMatch(/^Permission denied · request timed out .+…$/)
+      expect(errorMessage!.length).toBeLessThanOrEqual(240)
+    })
+
+    it('keeps conflicting HTTP signals and prefers the specific inner reason', async () => {
+      const result = await finish(method, {
+        status: 503, message: 'HTTP 400 Bad Request: {"error":{"message":"Invalid input"}}',
+      })
+      expect(result.errorMessage).toContain('HTTP 400')
+      expect(result.errorMessage).toContain('HTTP 503')
+      expect(result.errorMessage).toContain('Invalid input')
+      const nested = { statusCode: 400, message: 'bad request', error: { message: 'Invalid role' } }
+      expect((await finish(method, nested)).errorMessage).toBe('HTTP 400 · Invalid role')
+    })
+  })
+
+  it('keeps trustworthy status and category fields across JSON layers', async () => {
+    const error = {
+      codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },
+      message: JSON.stringify({ error: { type: 'rate_limit_error', message: 'Too many requests', request: 'PRIVATE' } }),
+    }
+    expect(await finish('turn/completed', error, 'completed')).toMatchObject({
+      status: 'failed', errorMessage: 'HTTP 429 · rate_limit_error · Too many requests',
+    })
+    const nested = { status_code: '503', error: { message: 'Service unavailable', headers: 'PRIVATE' } }
+    expect((await finish('turn/error', JSON.stringify(nested))).errorMessage).toBe('HTTP 503 · Service unavailable')
+  })
+
+  it.each([
+    null, {}, false, { status: 'success' }, { message: ['PRIVATE'] }, { message: { data: 'PRIVATE' } },
+    { message: '  ' }, '{"message":"PRIVATE"', '[{"message":"PRIVATE"}]',
+    { message: '{"message":"PRIVATE' + 'x'.repeat(10_000) + '"}' },
+    Array.from({ length: 12 }).reduce<unknown>(error => ({ error }), 'PRIVATE'),
+  ])('fails safely on absent or malformed data %#', async error => {
+    expect(await finish('turn/failed', error)).toMatchObject({ status: 'failed', errorMessage: '运行时执行失败' })
+  })
+
+  it.each([
+    'Invalid input\n    at PRIVATE (source:1:2)',
+    'Invalid input\rPRIVATE', 'Invalid input\u2028PRIVATE',
+    'Invalid input, request body: {"message":"PRIVATE"}',
+    'Invalid input; stack: PRIVATE', 'Invalid input request_id=PRIVATE',
+    'Invalid input Authorization: Bearer PRIVATE', 'Invalid input api_key="PRIVATE DATA"',
+    'Invalid input Cookie: session=PRIVATE', 'Invalid input access_token=PRIVATE',
+    'Invalid input https://example.com/PRIVATE?key=PRIVATE',
+    'Invalid input /Users/demo/PRIVATE', 'Invalid input PRIVATE@example.com',
+    'Invalid input sk-PRIVATE', 'Invalid input sk-PRIVATEabcdefghijk', 'Invalid input at PRIVATE (source.js:1:2)',
+    'Invalid input; trace: PRIVATE', 'Invalid input; client_secret: PRIVATE',
+    'Invalid input accessToken: PRIVATE', 'Invalid input refresh_token: PRIVATE', 'Invalid input X-Api-Key: PRIVATE',
+    'Invalid input password: PRIVATE', 'Invalid input, request: PRIVATE',
+    'Invalid input\\n    at PRIVATE (source.js:1:2)',
+  ])('keeps the reason and drops unsafe text %#', async message => {
+    const result = await finish('turn/error', { code: 'token=PRIVATE', message, additionalDetails: 'PRIVATE' })
+    expect(result.errorMessage).toContain('Invalid input')
+    expect(result.errorMessage).not.toMatch(/PRIVATE|[\r\n\u2028]|example\.com|Users|abcdefghijk/)
+  })
+
+  it('distinguishes an embedded upstream error from a request dump', async () => {
+    const json = JSON.stringify({ message: 'Invalid input', code: 'BadInput' })
+    const wrapped = await finish('turn/error', 'upstream error: ' + json)
+    expect(wrapped.errorMessage).toBe('BadInput · Invalid input')
+    const request = await finish('turn/error', 'HTTP 400 request body: ' + json)
+    expect(request.errorMessage).toBe('HTTP 400')
+    const plain = await finish('turn/failed', { error: false, message: 'ECONNRESET' })
+    expect(plain.errorMessage).toBe('ECONNRESET')
+  })
+
+  it('preserves safe request reasons and ignores private metadata even in the category field', async () => {
+    const error = { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid request: field X is required' }
+    const result = await finish('turn/error', error)
+    expect(result.errorMessage).toBe('HTTP 400 · INVALID_ARGUMENT · Invalid request: field X is required')
+    const metadata = { code: 'sk-test', type: 'request_id', message: 'HTTP 401\nPRIVATE' }
+    expect((await finish('turn/failed', metadata)).errorMessage).toBe('HTTP 401')
+  })
+
+  it('bounds long messages, keeps the HTTP status and never splits a surrogate pair', async () => {
+    const error = { status: 400, message: 'Invalid input ' + '🌙'.repeat(10_000) }
+    const { errorMessage } = await finish('turn/error', error)
+    expect(errorMessage).toMatch(/^HTTP 400 · Invalid input .+…$/)
+    expect(errorMessage!.length).toBeLessThanOrEqual(240)
+    expect(errorMessage).not.toMatch(/[\uD800-\uDFFF]/u)
+  })
+
+  it('preserves successful completion and gives interruption priority over sanitized errors', async () => {
+    const success = await finish('turn/completed', undefined, 'completed')
+    expect(success.status).toBe('completed')
+    expect(success).not.toHaveProperty('errorMessage')
+    const error = { message: 'Stopped', additionalDetails: 'PRIVATE' }
+    expect(await finish('turn/completed', error, 'cancelled')).toMatchObject({
+      status: 'interrupted', errorMessage: 'Stopped',
+    })
+    expect(await finish('turn/aborted', error)).not.toHaveProperty('errorMessage')
+  })
+})
+
 describe('CodexRuntimeClient', () => {
   it('streams reasoning, tool execution, usage, and text in a normal turn', async () => {
     const transport = new MockTransport((msg, t) => {
