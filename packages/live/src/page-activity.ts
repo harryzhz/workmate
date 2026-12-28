@@ -4,7 +4,7 @@ import type { DefaultTreeAdapterTypes as Tree } from 'parse5'
 import { hasCssInteraction } from './page-css.js'
 
 const MAX_CALL_DEPTH = 24
-const MAX_VISITED_SOURCE = 200_000
+const STARTUP_BUDGET = 200_000
 const gesture = /^(?:click|dblclick|input|beforeinput|change|wheel|contextmenu|focus(?:in|out)?|blur|scroll|drag\w*|drop|key\w+|mouse\w+|pointer\w+|touch\w+)$/
 const paint = /^(?:fill|stroke|fillRect|strokeRect|fillText|strokeText|drawImage|putImageData|drawArrays|drawElements)$/
 const graphic = /^(?:img|input|button|textarea|select|progress|meter|rect|path|circle|ellipse|polygon|polyline|line|use)$/
@@ -16,6 +16,10 @@ type Reference = {
   members?: Map<string, Reference | undefined>
   observer?: Reference
   context?: boolean
+  // A new element is detached (null) until inserted. Its container may
+  // itself be a new element that is mounted later in the startup sequence.
+  container?: Reference | null
+  items?: (Reference | undefined)[]
 }
 
 class Scope {
@@ -74,10 +78,27 @@ export class PageActivity {
   private readonly active = new Set<AnyNode>()
   private readonly values = new WeakMap<AnyNode, Reference>()
   private readonly handlers = new WeakMap<AnyNode, boolean>()
-  private remaining = MAX_VISITED_SOURCE
+  private readonly pending = new Set<Reference>()
+  // Charge function spans and individual attachment edges against a shared limit.
+  private remaining = STARTUP_BUDGET
 
   inspect(tree: Program) {
     recursive(tree, new Scope(), this.visitors)
+    for (const element of this.pending) {
+      let current: Reference | null | undefined = element
+      const seen = new Set<Reference>()
+      while (current && !seen.has(current) && this.remaining-- > 0) {
+        seen.add(current)
+        current = current.container
+      }
+      if (current === undefined) { this.interactive = true; break }
+    }
+  }
+
+  private bindHandler(receiver: Reference | undefined, handler: Reference | undefined) {
+    if (!this.hasHandler(handler)) return
+    if (receiver?.container !== undefined) this.pending.add(receiver)
+    else this.interactive = true
   }
 
   private hasHandler(ref?: Reference) {
@@ -145,26 +166,50 @@ export class PageActivity {
     if (name === 'addEventListener') {
       const event = first && key(first.node)
       if (event === 'load' || event === 'DOMContentLoaded') this.follow(second, [], visit)
-      else if (event && gesture.test(event) && this.hasHandler(second)) this.interactive = true
+      else if (event && gesture.test(event)) this.bindHandler(receiver, second)
     } else if (/^(?:requestAnimationFrame|setTimeout|setInterval)$/.test(name)) {
       this.follow(first, [], visit)
     } else if (member && /^(?:forEach|map)$/.test(name)) {
-      if (receiver?.node.type !== 'ArrayExpression') this.follow(first, [], visit)
-      else if (callable(first?.node)) {
-        for (const item of receiver.node.elements) {
-          if (item) this.follow(first, [this.ref(item, receiver.scope)], visit)
-          if (this.remaining < first.node.end - first.node.start) break
-        }
-      }
+      const items = this.iterate(receiver, first, visit)
+      if (name === 'map') this.values.set(node, { node, scope, items })
+    } else if (name === 'push' && receiver?.items) {
+      receiver.items.push(...args)
+    } else if (member && /^(?:createElement|createElementNS)$/.test(name)) {
+      this.values.set(node, { node, scope, container: null })
     } else if (name === 'observe') {
       this.follow(receiver?.observer, [], visit)
     } else if (member && name === 'getContext') {
       this.values.set(node, { node, scope, context: true })
     } else if (member && paint.test(name) && receiver?.context) {
       this.canvas = this.renders = true
-    } else if (member && /^(?:append|appendChild|prepend|insertBefore|replaceChildren|replaceWith)$/.test(name)) {
+    } else if (member && /^(?:append|appendChild|prepend|insertBefore|replaceChildren|replaceChild|replaceWith|before|after)$/.test(name)) {
       this.renders = true
+      this.mount(name, receiver, node.arguments, scope)
     }
+  }
+
+  private mount(name: string, receiver: Reference | undefined, args: AnyNode[], scope: Scope) {
+    const container = /^(?:before|after|replaceWith)$/.test(name) ? receiver?.container : receiver
+    for (const arg of args) {
+      const children = arg.type === 'SpreadElement' ? this.ref(arg.argument, scope)?.items : [this.ref(arg, scope)]
+      for (const child of children ?? []) {
+        if (this.remaining-- <= 0) return
+        if (child?.container !== undefined) child.container = container
+      }
+      if (/^(?:insertBefore|replaceChild|appendChild)$/.test(name)) break
+    }
+  }
+
+  private iterate(receiver: Reference | undefined, fn: Reference | undefined, visit: WalkerCallback<Scope>) {
+    if (!callable(fn?.node) || this.active.has(fn.node)) return []
+    if (!receiver?.items) return [this.follow(fn, [], visit)]
+    const result = []
+    const length = receiver.items.length
+    for (let i = 0; i < length; i++) {
+      if (this.remaining < fn.node.end - fn.node.start || this.active.size >= MAX_CALL_DEPTH) break
+      result.push(this.follow(fn, [receiver.items[i]], visit))
+    }
+    return result
   }
 
   private readonly visitors: RecursiveVisitors<Scope> = {
@@ -180,6 +225,15 @@ export class PageActivity {
       if (!node.argument) return
       visit(node.argument, scope)
       scope.result.value = this.ref(node.argument, scope)
+    },
+    ArrayExpression: (node, scope, visit) => {
+      const items = []
+      for (const item of node.elements) {
+        if (!item) continue
+        visit(item, scope)
+        items.push(this.ref(item, scope))
+      }
+      this.values.set(node, { node, scope, items })
     },
     ObjectExpression: (node, scope, visit) => {
       const members = new Map<string, Reference | undefined>()
@@ -198,7 +252,7 @@ export class PageActivity {
       const name = key(node.left.property, node.left.computed)
       const receiver = this.ref(node.left.object, scope)
       if (receiver && name) (receiver.members ??= new Map()).set(name, value)
-      if (name.startsWith('on') && gesture.test(name.slice(2)) && this.hasHandler(value)) this.interactive = true
+      if (name.startsWith('on') && gesture.test(name.slice(2))) this.bindHandler(receiver, value)
       if (/^(?:textContent|innerText|nodeValue)$/.test(name)) this.renders = true
     },
     CallExpression: (node, scope, visit) => this.call(node, scope, visit),

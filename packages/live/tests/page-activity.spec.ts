@@ -13,6 +13,9 @@ const onClick = 'function paint(){ctx.fillRect(0,0,el.width,50)}el.addEventListe
 const bare = (code: string) => canvas + script(controls + onClick + code)
 const button = (code: string) => buttons + script('const b=document.querySelector("button"),o=document.querySelector("output");' + code)
 const update = 'o.textContent=String(Number(o.textContent)+1)'
+const create = 'const child=document.createElement("button");child.textContent="前进";'
+const listen = 'child.addEventListener("click",()=>{' + update + '});'
+const group = 'const box=document.createElement("div");'
 const bind = 'b.addEventListener("click",run)'
 const setup = 'function connect(){' + bind + '}'
 const action = 'const run=()=>{' + update + '};'
@@ -67,6 +70,11 @@ describe('new page startup paths', () => {
     ['aliased handler', action + 'const show=run;b.onclick=show'],
     ['shadowed name in unused block', action + '{const run=()=>{}}' + bind],
     ['array callback', '[b].forEach(el=>el.addEventListener("click",()=>{' + update + '}))'],
+    ['new button mounted first', create + 'document.body.append(child);' + listen],
+    ['new button bound first', create + listen + 'document.body.appendChild(child)'],
+    ['buttons mounted as a group', group + 'for(const v of [1,2]){' + create + listen + 'box.appendChild(child)}document.body.append(box)'],
+    ['buttons accumulated in a list', 'const list=[];' + create + listen + 'list.push(child);document.body.append(...list)'],
+    ['spread mapped buttons', 'const buttons=[1,2].map(v=>{' + create + listen + 'return child});document.body.append(...buttons)'],
     ['event names in a list', action + '["input","click"].forEach(name=>b.addEventListener(name,run))'],
     ['local registration helper', 'const on=(event,f)=>b.addEventListener(event,f);' + action + 'on("click",run)'],
   ])('keeps a working %s', (_, code) => {
@@ -96,6 +104,11 @@ describe('new page startup paths', () => {
     ['void handler', 'b.onclick=()=>void 0'],
     ['local constant only', 'function run(){const x=1}' + bind],
     ['after return', action + 'function init(){return;' + bind + '}init()'],
+    ['handler on an unmounted button', create + listen],
+    ['detached subtree', group + create + listen + 'box.append(child)'],
+    ['unrelated insertion', group + create + listen + 'document.body.append(box)'],
+    ['detached property handler', create + 'child.onclick=()=>{' + update + '}'],
+    ['circular insertion', group + create + listen + 'box.append(child);child.append(box)'],
     ['empty list', action + '[].forEach(el=>el.onclick=run)'],
     ['recursive initializer', action + 'function init(){init()}init()'],
   ])('rejects a button with %s', (_, code) => {
