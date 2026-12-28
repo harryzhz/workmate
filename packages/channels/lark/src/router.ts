@@ -588,7 +588,7 @@ interface ResolvedGroupRoutingContext {
 }
 
 interface ActiveThreadEvaluation {
-  readonly mentionRouteKey?: string
+  readonly threadRouteKey: string
   readonly hasWorkerSession: boolean
   readonly hasEphemeralThread: boolean
   readonly existingThreadTrigger?: string
@@ -1057,24 +1057,29 @@ function evaluateActiveThreadState(
       msg.rootId &&
       runtime.isRouteBoundToNativeThread?.(buildRouteKey(bot.larkAppId, msg.chatId, msg.rootId)),
   )
+  const peers = groupCtx.group?.collab
+  const requiresParticipation = Boolean((msg.rootId || msg.threadId) &&
+    ((peers?.enabled && peers.peers.length) || runtime.hasOtherGroupBot?.()))
+  // A delivered reminder can take over the native topic while its original message root stays bound.
+  const owner = requiresParticipation && msg.threadId?.startsWith('omt_')
+    ? runtime.getThreadRouteOwner?.(buildRouteKey(bot.larkAppId, msg.chatId, msg.threadId))
+    : undefined
+  const threadRouteKey = owner ?? groupCtx.threadRouteKey
   const hasWorkerSession =
-    !mainStreamRootAlreadyPromoted && runtime.hasActiveSessionForRoute(groupCtx.threadRouteKey)
+    !mainStreamRootAlreadyPromoted && runtime.hasActiveSessionForRoute(threadRouteKey)
   const hasEphemeralThread =
     !mainStreamRootAlreadyPromoted &&
     !hasWorkerSession &&
-    Boolean(runtime.hasEphemeralRouterThread?.(groupCtx.threadRouteKey))
-  const existingThreadTrigger = runtime.getRouteTrigger?.(groupCtx.threadRouteKey)
-  const hasThreadReplied = runtime.hasRouteReplied?.(groupCtx.threadRouteKey) ?? true
+    Boolean(runtime.hasEphemeralRouterThread?.(threadRouteKey))
+  const existingThreadTrigger = runtime.getRouteTrigger?.(threadRouteKey)
+  const hasThreadReplied = runtime.hasRouteReplied?.(threadRouteKey) ?? true
   const allowSubstituteFollowup =
     bot.substituteMode.activeThreadFollowup &&
     isSubstituteChatAllowed(bot.substituteMode, msg.chatId) &&
     isSubstituteSenderAllowed(bot.substituteMode, msg.senderOpenId, msg.senderType) &&
     matchesSubstituteTextFilters(bot.substituteMode, msg, { checkInclude: false }).ok
-  const peers = groupCtx.group?.collab
-  const requiresParticipation = Boolean((msg.rootId || msg.threadId) &&
-    ((peers?.enabled && peers.peers.length) || runtime.hasOtherGroupBot?.()))
   const participation = requiresParticipation && !mainStreamRootAlreadyPromoted
-    ? runtime.getThreadParticipation?.(groupCtx.threadRouteKey)
+    ? runtime.getThreadParticipation?.(threadRouteKey)
     : undefined
   const mentionRouteKey = typeof participation === 'object' ? participation.mentionRouteKey : undefined
   const listenerReady = existingThreadTrigger !== 'listener' || hasThreadReplied || !!mentionRouteKey
@@ -1100,7 +1105,7 @@ function evaluateActiveThreadState(
   const matchesSubstituteTarget = matchesSubstituteRule(bot.substituteMode, msg).ok
 
   return {
-    ...(mentionRouteKey ? { mentionRouteKey } : {}),
+    threadRouteKey: mentionRouteKey ?? threadRouteKey,
     hasWorkerSession,
     hasEphemeralThread,
     ...(existingThreadTrigger ? { existingThreadTrigger } : {}),
@@ -1148,7 +1153,7 @@ function routeActiveThreadFollowup(
 
   const clean = replaceMentionKeysWithNames(msg.text, msg.mentions)
   const cmd = parseSlashCommand(clean)
-  const threadRouteKey = state.mentionRouteKey ?? groupCtx.threadRouteKey
+  const { threadRouteKey } = state
   const activeThreadReplyMode: GroupReplyMode = msg.threadId
     ? 'new-topic'
     : state.existingThreadTrigger === 'listener' && groupCtx.group?.listener
@@ -1192,7 +1197,7 @@ function routeActiveThreadFollowup(
   return buildAgentDecision(defaults, {
     trigger: 'active-thread',
     routeKey: activeRouteKey,
-    ...(forksEphemeralToNewTopic ? { ephemeralHandoffRouteKey: groupCtx.threadRouteKey } : {}),
+    ...(forksEphemeralToNewTopic ? { ephemeralHandoffRouteKey: threadRouteKey } : {}),
     sessionMode: 'thread',
     replyMode: activeThreadReplyMode,
     cotEnabled: !mentionsOtherPeers && defaults.cotEnabled,

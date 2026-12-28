@@ -1843,7 +1843,8 @@ export class TurnReplyDelivery {
     if (msg.chatType !== 'group' || decision.sessionMode !== 'thread') return []
     const scopes = new Set<string>()
     if (sent?.rootId) scopes.add(sent.rootId)
-    if (sent?.threadId) scopes.add(sent.threadId)
+    const threadId = sent?.threadId ?? msg.threadId
+    if (threadId) scopes.add(threadId)
     if (decision.replyMode === 'new-topic' && !msg.threadId && msg.messageId) {
       scopes.add(msg.messageId)
     }
@@ -1851,6 +1852,14 @@ export class TurnReplyDelivery {
       scopes.add(sent.messageId)
     }
     return [...scopes].map((scope) => buildRouteKey(bot.larkAppId, msg.chatId, scope))
+  }
+
+  // Only an explicit rebind (e.g. a delivered reminder) may move an existing alias.
+  canAttachReplyAliases(routeKey: string, aliasKeys: readonly string[]): boolean {
+    return aliasKeys.every(key => {
+      const owner = this.host.store.getBinding(key)
+      return !owner || owner.routeKey === routeKey
+    })
   }
 
   private syncReplyRouteAliases(
@@ -1869,7 +1878,9 @@ export class TurnReplyDelivery {
         existing.chatId !== msg.chatId || existing.larkAppId !== bot.larkAppId)) {
       return { routeKey: decision.routeKey }
     }
+    const aliasKeys = this.collectReplyAliasKeys(bot, msg, decision, sent)
     let targetRouteKey = existing?.routeKey ?? decision.routeKey
+    if (!this.canAttachReplyAliases(targetRouteKey, aliasKeys)) return { routeKey: targetRouteKey }
     let promotedFromScope: string | undefined
     if (existing && sent?.threadId) {
       const existingNativeThreads = [existing.routeKey, ...(existing.aliasRouteKeys ?? [])]
@@ -1897,7 +1908,7 @@ export class TurnReplyDelivery {
         }
       }
     }
-    for (const aliasKey of this.collectReplyAliasKeys(bot, msg, decision, sent)) {
+    for (const aliasKey of aliasKeys) {
       this.host.store.bindRouteAlias(targetRouteKey, aliasKey)
     }
     return {

@@ -109,6 +109,7 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 
 export interface InflightCancelEntry {
   readonly humanThreadMention?: boolean
+  readonly replayMentionIds?: Set<string>
   readonly botId: string
   readonly chatId: string
   readonly chatType: string
@@ -766,6 +767,7 @@ export class TurnStateRegistry {
       readonly pageTurn?: PageRecord
       readonly routingPage?: RoutingPage
       readonly humanThreadMention?: boolean
+      readonly replayMentionIds?: readonly string[]
       readonly routeKey?: string
       readonly threadId?: string
       readonly rootId?: string
@@ -776,6 +778,9 @@ export class TurnStateRegistry {
   ): () => void {
     const entry: InflightCancelEntry = {
       humanThreadMention: meta?.humanThreadMention,
+      ...(meta?.replayMentionIds?.length && {
+        replayMentionIds: new Set(meta.replayMentionIds.filter(id => !this.isMessageRecalled(botId, id, Date.now(), chatId))),
+      }),
       botId,
       chatId,
       chatType,
@@ -1069,6 +1074,8 @@ export class TurnStateRegistry {
       turn.cancelController?.abort(reason)
     }
     for (const entry of [...this.inflightCancels]) {
+      // Retire the original mention for this replay even after the recall cache expires.
+      if (entry.botId === botId && (!chatId || entry.chatId === chatId)) entry.replayMentionIds?.delete(messageId)
       const source = this.pageInputs.get(entry.controller)?.()
       const affected = matchesPageSource(source, botId, messageId, pageChat, deleting)
       if (affected) this.withdrawnSources.add(entry.controller)

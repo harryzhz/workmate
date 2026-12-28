@@ -462,7 +462,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     store2.close()
   })
 
-  it.each([true, false])('requires a same-batch human mention to recover before the first reply (mention=%s)', async (withMention) => {
+  function openUnansweredReplay(mentionCount: number, manualTurnControl = false) {
     const dir = makeTempDir()
     const before = new LarkBridgeStore(dir)
     const now = Date.now()
@@ -482,11 +482,12 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
         workingDir: dir, agentPreset: 'standard', trigger: 'mention', hasReplied: true,
         createdAtMs: now - 3_000, lastActivityMs: now - 1_000,
       })
-      if (withMention) {
+      for (let index = 0; index < mentionCount; index++) {
+        const messageId = `om_call_${index}`
         before.upsertPendingTurn({
-          ...pending, id: 'pt-call', messageId: 'om_call', trigger: 'mention', startedAtMs: now - 2_000,
+          ...pending, id: `pt-call-${index}`, messageId, trigger: 'mention', startedAtMs: now - 2_000 + index,
           inboundMsg: makeMsg({
-            ...topic, messageId: 'om_call', text: '@_bot 核对发布结果',
+            ...topic, messageId, text: '@_bot 核对发布结果',
             mentions: [{ key: '@_bot', openId: 'ou_bot_res', name: 'ResBot' }],
           }),
         })
@@ -500,13 +501,18 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     }
 
     const store = new LarkBridgeStore(dir)
-    const host = createFakeHostContext({ workerReply: () => '核对完成' })
+    const host = createFakeHostContext({ manualTurnControl, workerReply: () => '核对完成' })
     const manager = new LarkBridgeManager(host.ctx, {
       dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
       maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
     }, store)
     const { transport, sentReplies } = createFakeTransport()
     manager.connections.transports.set(target.botId, { config: store.getBot(target.botId)!, transport })
+    return { now, topic, target, store, host, manager, transport, sentReplies }
+  }
+
+  it.each([true, false])('requires a same-batch human mention to recover before the first reply (mention=%s)', async (withMention) => {
+    const { now, topic, target, store, host, manager, sentReplies } = openUnansweredReplay(withMention ? 1 : 0)
     try {
       const recovered = await manager.recoverStalePendingTurns(undefined, now)
       await manager.inbound.waitForRecoveries()
@@ -520,6 +526,58 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
         expect(sentReplies).toMatchObject([{ replyToMessageId: 'om_extra', text: '核对完成' }])
       }
     } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+
+  it.each([1, 2])('stops admitting supplements when the last of %i replayed mentions is withdrawn', async count => {
+    const { now, topic, target, store, host, manager, transport, sentReplies } = openUnansweredReplay(count, true)
+    const { botId, chatId } = target
+    const bot = store.getBot(botId)!
+    store.upsertBot({ ...bot, receivedReactionEmoji: 'NONE', router: { enabled: false } })
+    const recall = (index: number) => manager.inbound.handleMessageRecalled(botId, transport, {
+      botId, chatId, larkAppId: bot.larkAppId, messageId: `om_call_${index}`, recallType: 'message_owner',
+    })
+    const send = (messageId: string) => manager.inbound.handleInbound(
+      botId, transport, makeMsg({ ...topic, messageId, text: messageId }),
+    )
+    const queued = (id: string) => manager.inbound.listActiveTurnSummaries()
+      .some(turn => turn.messageId === id && turn.trigger === 'active-thread')
+    try {
+      expect(await manager.recoverStalePendingTurns(undefined, now)).toBe(count + 1)
+      await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
+      let valid: Promise<void> | undefined
+      if (count === 2) {
+        recall(0)
+        valid = send('om_valid')
+        await vi.waitFor(() => expect(queued('om_valid')).toBe(true))
+      }
+      recall(count - 1)
+      let finished = false
+      const denied = send('om_withdrawn').then(() => { finished = true })
+      await vi.waitFor(() => expect(finished || queued('om_withdrawn')).toBe(true))
+      expect(sentReplies).toHaveLength(0)
+      expect(queued('om_withdrawn')).toBe(false)
+      await denied
+      host.resolveNextTurn('核对完成')
+      if (valid) {
+        await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
+        host.resolveNextTurn('<no_reply/>')
+        await valid
+      }
+      await manager.inbound.waitForRecoveries()
+      expect(host.submittedWorkerPrompts).toHaveLength(count)
+      expect(host.submittedWorkerPrompts.join('\n')).not.toContain('om_withdrawn')
+      expect(sentReplies).toHaveLength(1)
+      const afterReply = send('om_after_reply')
+      await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
+      host.resolveNextTurn('<no_reply/>')
+      await afterReply
+      expect(host.submittedWorkerPrompts.at(-1)).toContain('om_after_reply')
+    } finally {
+      host.resolveNextTurn('核对完成')
+      await manager.inbound.waitForRecoveries()
       await manager.stop()
       store.close()
     }

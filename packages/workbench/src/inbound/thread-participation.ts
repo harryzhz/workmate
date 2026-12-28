@@ -18,19 +18,24 @@ export function confirmedReplyId(
   return sent.messageId
 }
 
-export function isHumanThreadMention(
-  msg: InboundLarkMessage,
-  trigger: string,
-  replaySources?: readonly InboundLarkMessage[],
-): boolean {
-  if (msg.chatType !== 'group' || msg.senderType !== 'user' || msg.localBusSynthetic) return false
-  if (trigger === 'mention') return true
-  return trigger === 'active-thread' && !!replaySources?.some(source =>
-    source.senderType === 'user' && !source.localBusSynthetic && source.botId === msg.botId &&
+function isHumanGroupMessage(msg: InboundLarkMessage): boolean {
+  return msg.chatType === 'group' && msg.senderType === 'user' && !msg.localBusSynthetic
+}
+
+export function isHumanThreadMention(msg: InboundLarkMessage, trigger: string): boolean {
+  return trigger === 'mention' && isHumanGroupMessage(msg)
+}
+
+// A replay merges mentions into the last message. Only the original senders' messages can grant participation.
+export function replayMentionIds(msg: InboundLarkMessage, sources?: readonly InboundLarkMessage[]) {
+  if (!sources || !isHumanGroupMessage(msg)) return
+  return sources.filter(source =>
+    isHumanGroupMessage(source) && source.botId === msg.botId && source.messageId !== msg.messageId &&
     source.larkAppId === msg.larkAppId && source.chatId === msg.chatId &&
     (msg.threadId && source.threadId ? msg.threadId === source.threadId :
       (source.rootId ?? source.messageId) === (msg.rootId ?? msg.messageId)) &&
     source.botOpenId && source.mentions.some(m => m.openId === source.botOpenId))
+    .map(source => source.messageId)
 }
 
 export function threadParticipation(
@@ -73,7 +78,8 @@ export function threadParticipation(
     return { mentionRouteKey: routeKey }
   }
   for (const entry of registry.listInflightCancels()) {
-    if (!entry.humanThreadMention || entry.botId !== bot.id || entry.chatId !== msg.chatId ||
+    if ((!entry.humanThreadMention && !entry.replayMentionIds?.size) ||
+        entry.botId !== bot.id || entry.chatId !== msg.chatId ||
         !isGroupTopicEligible(entry) || entry.controller.signal.aborted || !entry.routeKey?.startsWith(prefix) ||
         registry.isMessageRecalled(bot.id, entry.messageId, Date.now(), msg.chatId)) continue
     if (entry.threadId && msg.threadId && entry.threadId !== msg.threadId) continue

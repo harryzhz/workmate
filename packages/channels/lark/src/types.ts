@@ -1382,6 +1382,8 @@ export interface RoutingRuntimeContext {
   readonly getRouteTrigger?: (routeKey: string) => string | undefined
   readonly hasRouteReplied?: (routeKey: string) => boolean
   readonly hasOtherGroupBot?: () => boolean
+  /** Current primary route for a native topic, which can move independently of its original root. */
+  readonly getThreadRouteOwner?: (threadKey: string) => string | undefined
   /** Multi-bot follow-ups require a delivery receipt or a live human mention on this thread. */
   readonly getThreadParticipation?: (routeKey: string) =>
     'confirmed' | { readonly mentionRouteKey: string } | undefined

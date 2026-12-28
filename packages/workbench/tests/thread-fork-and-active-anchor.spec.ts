@@ -327,6 +327,74 @@ describe('Thread fork isolation & executing-turn reply anchor', () => {
     }
   })
 
+  it.each([false, true])('keeps the reminder session when old replies arrive late (previously confirmed = %s)', async confirmed => {
+    const dir = makeTempDir()
+    const topic = { chatId: 'oc_team', rootId: 'om_root', threadId: 'omt_native' }
+    const { store, runtime, manager, sendReply, inbound, close } = await openThreadBridge(dir, topic)
+    try {
+      const botId = 'alpha'
+      const larkAppId = 'cli_alpha'
+      const { chatId } = topic
+      store.upsertBot({
+        id: botId, name: botId, larkAppId, larkAppSecret: 'sec_test', defaultWorkingDir: dir,
+        agentPreset: 'standard', receivedReactionEmoji: 'NONE', router: { enabled: false },
+        sendIntermediateMessages: true,
+      })
+      store.upsertGroup({
+        botId, chatId, enabled: true, sessionMode: 'thread', replyFormat: 'text',
+        collab: { enabled: true, peers: [{ openId: 'ou_remote', name: 'Remote' }] },
+      })
+      const root = 'cli_alpha:oc_team:om_root'
+      const native = 'cli_alpha:oc_team:omt_native'
+      const reminder = 'cli_alpha:oc_team:om_reminder'
+      const binding = {
+        botId, larkAppId, chatId, chatType: 'group' as const, workspaceName: 'ws', agentPreset: 'standard',
+        workingDir: dir, createdAtMs: Date.now(), lastActivityMs: Date.now(),
+      }
+      store.upsertBinding({
+        ...binding, routeKey: root, sessionId: 'original', trigger: 'mention', aliasRouteKeys: [native],
+      }, confirmed ? 'om_first' : undefined)
+
+      const receipt = Promise.withResolvers<void>()
+      sendReply.mockImplementationOnce(async () => {
+        await receipt.promise
+        return { messageId: 'om_progress', rootId: 'om_promoted', threadId: topic.threadId }
+      })
+      const pending = inbound(botId, 'om_called', {
+        text: '@_bot 核对', mentions: [{ key: '@_bot', openId: 'ou_alpha', name: 'alpha' }],
+      })
+      const gate = await runtime.waitForNextTurn()
+      try {
+        expect(gate.sessionId).toBe('original')
+        gate.emitIntermediate('正在核对')
+        await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(1))
+        await manager.sessions.replaceRouteBinding({
+          ...binding, routeKey: reminder, sessionId: 'current', trigger: 'reminder',
+        }, 'om_sent')
+        expect(store.bindRouteAlias(reminder, native)).toBe(true)
+        runtime.setAutoReply(() => '<no_reply/>')
+        const follow = inbound(botId, 'om_follow')
+        await vi.waitFor(() => expect(runtime.submittedBySession.get('current')).toHaveLength(1))
+        await follow
+      } finally {
+        receipt.resolve()
+        gate.resolve('核对完成')
+        await pending
+      }
+
+      expect(sendReply).toHaveBeenCalledTimes(2)
+      expect(store.getBinding(native)?.sessionId).toBe('current')
+      expect(store.getBinding(root)?.sessionId).toBe('original')
+      expect(Boolean(store.getBinding(root)?.threadReplyConfirmed)).toBe(confirmed)
+      expect(store.getBinding('cli_alpha:oc_team:om_promoted')).toBeUndefined()
+      await inbound(botId, 'om_after', { rootId: undefined })
+      expect(runtime.submittedBySession.get('current')).toHaveLength(2)
+      expect(runtime.submittedBySession.get('original')).toHaveLength(1)
+    } finally {
+      await close()
+    }
+  })
+
   it('does not count a silent peer handoff or an unrelated CLI send as speaking in the thread', async () => {
     const dir = makeTempDir()
     const topic = { chatId: 'oc_team', rootId: 'om_request', threadId: 'omt_request' }

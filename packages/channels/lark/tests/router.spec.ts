@@ -1620,6 +1620,31 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(mdWithBracket.zh_cn.content[0]![0]!.tag).toBe('md')
   })
 
+  it('uses the current native owner for multi-bot follow-ups and commands, without borrowing a stale root reply', () => {
+    const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
+    const msg = createMessage({ rootId: 'om_root', threadId: 'omt_topic' })
+    const root = 'cli_dsh_app:oc_team_dev:om_root'
+    const current = 'cli_dsh_app:oc_team_dev:om_current'
+    const runtime = {
+      hasActiveSessionForRoute: () => true,
+      hasOtherGroupBot: () => true,
+      getThreadRouteOwner: () => current,
+      getThreadParticipation: (key: string) => key === root ? 'confirmed' as const : undefined,
+    }
+    const command = { ...msg, text: '/new' }
+    expect(decideLarkRouting(bot, msg, runtime).action).toBe('ignore')
+    expect(decideLarkRouting(bot, command, runtime).action).toBe('ignore')
+    expect(decideLarkRouting(bot, command, {
+      ...runtime, getThreadParticipation: () => 'confirmed',
+    })).toMatchObject({ action: 'command', routeKey: current })
+    expect(decideLarkRouting(bot, msg, {
+      ...runtime, hasOtherGroupBot: () => false,
+    })).toMatchObject({ trigger: 'active-thread', routeKey: root })
+    expect(decideLarkRouting(bot, msg, {
+      ...runtime, getThreadRouteOwner: () => undefined,
+    })).toMatchObject({ trigger: 'active-thread', routeKey: root })
+  })
+
   it('requires participation only for automatic multi-bot follow-ups, including unmentioned commands', () => {
     const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
     const msg = createMessage({ rootId: 'om_root', threadId: 'omt_a' })

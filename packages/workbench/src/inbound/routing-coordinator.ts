@@ -201,6 +201,7 @@ export class TurnRoutingCoordinator {
       getRouteTrigger: (key) => bindingFor(key)?.trigger ?? this.host.triage?.context.getEphemeralThreadTrigger(key),
       hasRouteReplied: (key) => bindingFor(key)?.hasReplied !== false,
       hasOtherGroupBot: () => this.host.store.hasOtherGroupBot?.(bot, msg.chatId) ?? false,
+      getThreadRouteOwner: (key) => bindingFor(key)?.routeKey ?? this.host.triage?.context.resolveEphemeralPrimary(key),
       getThreadParticipation: (key) => {
         const binding = bindingFor(key)
         const quick = binding ? undefined : this.host.triage?.context.getEphemeralThread(key)
