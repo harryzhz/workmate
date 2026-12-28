@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig } from '@workmate/channel-lark'
+import { compileStreamingPage } from '@workmate/live/stream-page'
 import { describe, expect, it, vi } from 'vitest'
 import type { LarkBridgeManager } from '../src/bridge-manager.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
@@ -29,6 +30,26 @@ describe('Live admission and delivery', () => {
     expect(liveReminder(bot, id, 'peer-ask')).toBeUndefined()
     expect(liveReminder({ ...bot, enabled: false }, id, 'p2p')).toBeUndefined()
     expect(liveReminder({ ...bot, experimental: { ...bot.experimental, live: false } }, id, 'active-thread')).toBeUndefined()
+  })
+
+  it.each(['对比两条路线', '/page 显示下载进度和剩余百分比'])('guides early interaction and final recalculation for %s', text => {
+    const hint = liveReminder(bot, id, 'mention', text)
+    expect(hint).toMatch(/草稿不执行页面脚本.*完整 CSS.*闭合.*围栏结束前/)
+    expect(hint).toMatch(/同名 radio.*checked.*label\[for\].*:checked ~ .*非空结果/)
+    expect(hint).toMatch(/直接读数和线性比例.*直接子元素.*--wm-ratio.*非线性.*终稿/)
+    expect(hint).toMatch(/辅助读数.*留空.*绑定事件后立即.*当前值.*重算.*图形/)
+    expect(hint).toMatch(/只有 Web 同次授权.*飞书预览结束即清空.*初始值/)
+  })
+
+  it('provides a self-contained range example that previews before the closing fence', () => {
+    const hint = liveReminder(bot, id, 'mention', '/page 展示进度')
+    const example = hint?.match(/<div>.*?data-wm-range.*?<\/div>/)?.[0]
+    const frame = compileStreamingPage(['进度', '```workmate-page', example].join('\n'))
+    expect(frame).toMatchObject({ kind: 'streaming', hasScriptPending: false })
+    if (frame?.kind !== 'streaming') return
+    expect(frame.markup).toMatch(/<output for="([A-Za-z][\w-]*)">(\d+)<\/output>%<input [^>]*id="\1"[^>]*value="\2"/)
+    expect(frame.markup).not.toContain('disabled')
+    expect(liveReminder(bot, id, 'mention', '/page')).not.toContain('data-wm-range')
   })
 
   it('requires Owner access and rechecks the current bot and ownership on every read', async () => {

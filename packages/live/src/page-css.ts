@@ -18,12 +18,14 @@ function hidden(node: Element) {
 function controls(elements: Element[]) {
   const labeled = new Set<Element>()
   const ids = new Map<string, Element>()
+  const duplicates = new Set<string>()
   const wrapped = new Map<Element, Element>()
   const options = new Map<Element, Element[]>()
   const disabled = (node: Element) => attr(node, 'disabled') !== undefined
   for (const node of elements) {
     const id = attr(node, 'id')
-    if (id && !ids.has(id)) ids.set(id, node)
+    if (id && ids.has(id)) duplicates.add(id)
+    else if (id) ids.set(id, node)
     if (/^(?:input|button|select|textarea|meter|output|progress)$/.test(node.tagName) && attr(node, 'type') !== 'hidden') {
       const label = ancestor(node, el => el.tagName === 'label')
       if (label && !wrapped.has(label)) wrapped.set(label, node)
@@ -42,7 +44,7 @@ function controls(elements: Element[]) {
     if (input && label.childNodes.some(n => 'value' in n ? !!n.value.trim() : isElement(n) && !hidden(n))) labeled.add(input)
   }
 
-  return (el: Element, name: string, option?: Match) => {
+  const usable = (el: Element, name: string, option?: Match) => {
     if (disabled(el) || ancestor(el, disabled) || ancestor(el, hidden)) return false
     const type = attr(el, 'type')?.toLowerCase()
     if (name === 'checked' && !option) {
@@ -57,6 +59,7 @@ function controls(elements: Element[]) {
     if (name.startsWith('focus')) return /^(?:button|input|select|textarea)$/.test(el.tagName) || attr(el, 'tabindex') !== undefined
     return /^(?:input|select|textarea)$/.test(el.tagName) && attr(el, 'readonly') === undefined
   }
+  return { usable, labeled, duplicates }
 }
 
 // Match only simple local selectors. Unsupported syntax cannot establish an interaction.
@@ -77,7 +80,7 @@ function simple(raw: string): Match | undefined {
   return el => (!tag || tag === '*' || el.tagName === tag) && tests.every(test => test(el))
 }
 
-function part(raw: string, usable: ReturnType<typeof controls>, elements: Element[]): Match | undefined {
+function part(raw: string, usable: ReturnType<typeof controls>['usable'], elements: Element[]): Match | undefined {
   if (!raw) return
   const trigger = state.exec(raw)
   if (!trigger) return simple(raw)
@@ -133,8 +136,7 @@ function* selectors(styles: string[]) {
   }
 }
 
-export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
-  if (!styles.some(css => state.test(css))) return false
+function descendants(roots: Tree.ChildNode[]) {
   const elements: Element[] = []
   function collect(node: Tree.ChildNode) {
     if (!isElement(node)) return
@@ -142,20 +144,130 @@ export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
     for (const child of node.childNodes) collect(child)
   }
   roots.forEach(collect)
-  const usable = controls(elements)
+  return elements
+}
+
+function* interactions(elements: Element[], styles: string[], usable = controls(elements).usable) {
   // Bound selector work independently of the page source and DOM limits.
   let budget = 65536
   for (const parts of selectors(styles)) {
     let matches = new Set<Element>()
     for (let j = 0; j < parts.length; j += 2) {
       budget -= elements.length
-      if (budget < 0) return false
+      if (budget < 0) return
       const match = part(parts[j]!, usable, elements)
       if (!match) { matches.clear(); break }
       matches = follow(elements, matches, parts[j - 1] ?? '', match)
       if (!matches.size) break
     }
-    if (matches.size) return true
+    if (matches.size) yield { parts, matches }
   }
-  return false
+}
+
+export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
+  return styles.some(css => state.test(css)) && !interactions(descendants(roots), styles).next().done
+}
+
+// An option needs a distinct, non-empty result. The publication gate still
+// accepts other CSS interactions, including ones unsuitable for a partial page.
+function choiceResults(elements: Element[], styles: string[]) {
+  const { usable, labeled, duplicates } = controls(elements)
+  const targets = new Map<Element, string>()
+  for (const { parts, matches } of interactions(elements, styles, usable)) {
+    const id = /^(?:input)?#([a-z][\w-]{0,47}):checked$/i.exec(parts[0]!)?.[1]
+    if (!id || !['+', '~'].includes(parts[1]!)) continue
+    for (const node of matches) {
+      if (node.tagName === 'label' || ancestor(node, el => el.tagName === 'label' || hidden(el))) continue
+      const previous = targets.get(node)
+      targets.set(node, previous === undefined || previous === id ? id : '')
+    }
+  }
+  const ready = new Set<string>()
+  for (const [node, id] of targets) {
+    if (id && !hidden(node) && hasContent(node)) ready.add(id)
+  }
+  return { targets, ready, labeled, duplicates }
+}
+
+function enableChoices(elements: Element[], styles: string[], groups: Map<string, Element[]>,
+  disabled: Set<Element>, panels: Set<Element>) {
+  const { targets, ready, labeled, duplicates } = choiceResults(elements, styles)
+  for (const group of groups.values()) {
+    if (group.length < 2 || group.filter(el => attr(el, 'checked') !== undefined).length !== 1) continue
+    const panel = parent(group[0]!)
+    if (!closedPanel(panel)) continue
+    if (group.every(el => {
+      const id = attr(el, 'id')
+      return id && !duplicates.has(id) && labeled.has(el) && ready.has(id) && parent(el) === panel
+    })) {
+      panels.add(panel)
+      for (const el of group) disabled.delete(el)
+    }
+  }
+  return targets
+}
+
+function hasContent(node: Element): boolean {
+  if (/^(?:input|button|label|style|script)$/.test(node.tagName)) return false
+  if (/^(?:img|meter|progress)$/.test(node.tagName)) return true
+  return node.childNodes.some(child => 'value' in child ? !!child.value.trim() :
+    isElement(child) && !hidden(child) && hasContent(child))
+}
+
+// parse5 closes unfinished elements at EOF. A local panel is ready only
+// after its actual closing tag, even when the surrounding page is still open.
+function closedPanel(panel?: Element): panel is Element {
+  return !!panel && panel.tagName !== 'body' && (!panel.sourceCodeLocation || !!panel.sourceCodeLocation.endTag)
+}
+
+// Preserve IDs and structure, even when the number is wrapped in formatting.
+// A slot containing controls, media or CSS results is not a numeric placeholder.
+function auxiliaryText(node: Element, results?: Map<Element, string>) {
+  const text: Tree.TextNode[] = []
+  function inline(el: Element): boolean {
+    if (results?.has(el)) return false
+    for (const child of el.childNodes) {
+      if ('value' in child) text.push(child)
+      if (isElement(child) && (!/^(?:span|b|i|strong|em|small|sup|sub|code)$/.test(child.tagName) || !inline(child))) return false
+    }
+    return true
+  }
+  return inline(node) && text.some(child => /[0-9]/.test(child.value)) ? text : []
+}
+
+export function previewControls(roots: Tree.ChildNode[], styles: string[]): { disabled: Set<Element>; pending: Set<Tree.TextNode> } {
+  const disabled = new Set<Element>()
+  const pending = new Set<Tree.TextNode>()
+  const groups = new Map<string, Element[]>()
+  const panels = new Set<Element>()
+  const elements = descendants(roots)
+  for (const input of elements) {
+    if (input.tagName !== 'input') continue
+    const type = attr(input, 'type')?.toLowerCase()
+    if (type === 'range') {
+      const panel = parent(input)
+      if (!closedPanel(panel) || attr(input, 'data-wm-range') !== '') disabled.add(input)
+      else panels.add(panel)
+      continue
+    }
+    if (type !== 'radio') continue
+    disabled.add(input)
+    const name = attr(input, 'name')
+    if (!name?.trim()) continue
+    const group = groups.get(name) ?? []
+    group.push(input)
+    groups.set(name, group)
+  }
+  const results = groups.size ? enableChoices(elements, styles, groups, disabled, panels) : undefined
+
+  // Named auxiliary numeric slots are filled by the final script. Leave
+  // units, CSS-driven results and directly associated outputs untouched.
+  for (const panel of panels) {
+    for (const node of panel.childNodes) {
+      if (!isElement(node) || !['small', 'output'].includes(node.tagName) ||
+          !attr(node, 'id') || attr(node, 'for') !== undefined) continue
+      for (const text of auxiliaryText(node, results)) pending.add(text)
+    }
+  }
+  return { disabled, pending }
 }
