@@ -10,7 +10,6 @@ import {
   buildReplyPost,
   buildRouteKey,
   extractRouteScope,
-  isLarkMessageRecalledError,
   isSilentReplySentinel,
   liveReplyText,
   pageFooter,
@@ -42,6 +41,7 @@ import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { FinalReplyError, recordClaimedReplyFailure } from './reply-failure.js'
 import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
 import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
 import {
@@ -128,7 +128,7 @@ interface BatchReplyOutcome {
   readonly isSilentSkip: boolean
 }
 
-interface DeliverBatchReplyParams {
+export interface DeliverBatchReplyParams {
   readonly input: SettleBatchReplyInput & { readonly preparedModelLabel?: string }
   readonly latestItem: QueuedWorkerTurnItem
   readonly deliveryItem: QueuedWorkerTurnItem
@@ -875,10 +875,8 @@ export class TurnReplyDelivery {
     })
   }
 
-  private async sendFinalBatchReplyOrHandleRecall(
-    input: DeliverBatchReplyParams['input'],
-    deliveryItem: QueuedWorkerTurnItem,
-    outcome: BatchReplyOutcome,
+  private async sendFinalBatchReply(
+    params: DeliverBatchReplyParams,
     fallbackText: string | undefined,
   ): Promise<
     | { readonly cancelled: true; readonly settlement: BatchSettlementDecision }
@@ -889,11 +887,11 @@ export class TurnReplyDelivery {
         readonly sentReply?: SendLarkReplyResult
       }
   > {
+    const { input, deliveryItem, outcome } = params
     const {
       bot,
       transport,
       groupConfig,
-      resolvedChatName,
       acquired,
       batchItems,
       effectiveDecision,
@@ -927,6 +925,11 @@ export class TurnReplyDelivery {
           preparedModelLabel: input.preparedModelLabel,
           pendingQuestion: outcome.pendingQuestion,
           notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem, { batchItems }),
+          finalInterruption: () => {
+            if (this.host.isDisposed() || this.registry.isTurnRecalled(bot.id, deliveryItem) ||
+                this.registry.getTurnDisabledScope(bot.id, deliveryItem)) return 'cancelled'
+            return this.registry.isBatchUserCancelled(batchItems) ? 'stopped' : undefined
+          },
           ...(deliveryItem.senderName ? { senderName: deliveryItem.senderName } : {}),
           ...(explicitOriginHuman || deliveryItem.originHuman
             ? { originHuman: explicitOriginHuman ?? deliveryItem.originHuman }
@@ -945,7 +948,7 @@ export class TurnReplyDelivery {
         this.host.store.recordEvent({
           botId: bot.id, chatId: deliveryItem.msg.chatId, routeKey: effectiveDecision.routeKey,
           sessionId: acquired.sessionId, traceId: deliveryItem.traceId, kind: 'lifecycle',
-          summary: '提问已结束或投递已取消，跳过剩余富文本',
+          summary: '回复投递已取消，跳过剩余内容',
         })
         return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey) }
       }
@@ -957,42 +960,16 @@ export class TurnReplyDelivery {
       }
     } catch (err) {
       this.clearBatchPendingHandoffs(batchItems)
-      // Settlement already claimed the batch. A second claim in general error
-      // handling would drop this audit and a generic retry could duplicate text.
-      if (err instanceof LiveDeliveryError) {
-        const durationMs = Date.now() - startedMs
-        const target = { botId: bot.id, chatId: deliveryItem.msg.chatId, sessionId: acquired.sessionId }
-        this.host.store.recordEvent({
-          ...target, traceId: deliveryItem.traceId, routeKey: effectiveDecision.routeKey, durationMs,
-          kind: err.retired ? 'lifecycle' : 'error', summary: err.message,
-        })
-        if (!err.retired) this.host.store.recordMetric({
-          ...target, chatType: deliveryItem.msg.chatType, trigger: effectiveDecision.trigger,
-          agentPreset: effectiveDecision.agentPreset, latencyMs: durationMs, kind: 'error',
-          errorSummary: err.message, errorCode: inferErrorCodeFromSummary(err.message),
-        })
-        const settlement = err.retired
-          ? this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey)
-          : this.computePostSettleDisposition(acquired, effectiveDecision, false)
-        return { cancelled: true, settlement }
+      if (!(err instanceof FinalReplyError || err instanceof LiveDeliveryError)) throw err
+      // The batch was claimed before sending. Do not re-enter runtime failure handling.
+      const result = recordClaimedReplyFailure(this.host, this.hydrator, params, err)
+      if (result === 'cancelled') {
+        return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey) }
       }
-      if (!isLarkMessageRecalledError(err)) throw err
-      deliveryItem.activeTurn.reactionRemoved = true
-      this.host.store.recordEvent({
-        botId: bot.id,
-        chatId: deliveryItem.msg.chatId,
-        ...(resolvedChatName ? { chatName: resolvedChatName } : {}),
-        routeKey: effectiveDecision.routeKey,
-        sessionId: acquired.sessionId,
-        traceId: deliveryItem.traceId,
-        durationMs: Date.now() - startedMs,
-        kind: 'lifecycle',
-        summary: '目标消息已撤回（230006），已取消回复投递',
-      })
-      return {
-        cancelled: true,
-        settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey),
-      }
+      const settlement = err instanceof FinalReplyError
+        ? this.computeDefaultFailureSettlement(acquired, effectiveDecision.routeKey, deliveryItem.activeTurn, params.intermediateSentCount)
+        : this.computePostSettleDisposition(acquired, effectiveDecision, false)
+      return { cancelled: true, settlement }
     }
   }
 
@@ -1030,7 +1007,6 @@ export class TurnReplyDelivery {
     const {
       input,
       latestItem,
-      deliveryItem,
       outcome,
       intermediateSentCount,
       replySender,
@@ -1057,10 +1033,8 @@ export class TurnReplyDelivery {
     let deliveredRouteKey = effectiveDecision.routeKey
     let sentReply: SendLarkReplyResult | undefined
     if (hasFinalText || (!cardAlreadyDelivered && intermediateSentCount === 0)) {
-      const sendResult = await this.sendFinalBatchReplyOrHandleRecall(
-        input,
-        deliveryItem,
-        outcome,
+      const sendResult = await this.sendFinalBatchReply(
+        params,
         interceptedSilentSentinel ? UNEXPECTED_SILENT_SENTINEL_FALLBACK : undefined,
       )
       if (sendResult.cancelled) return sendResult
@@ -1604,6 +1578,7 @@ export class TurnReplyDelivery {
     session?: Session,
     collabMeta?: {
       readonly notice?: ReplyNotice
+      readonly finalInterruption?: ReplyNotice['interruption']
       readonly preparedModelLabel?: string
       readonly pendingQuestion?: boolean
       readonly startedMs?: number
@@ -1685,6 +1660,7 @@ export class TurnReplyDelivery {
       warn: message => this.host.ctx.logger.warn(message),
     }, item.activeTurn) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
+      finalInterruption: collabMeta?.finalInterruption,
       botId: bot.id,
       transport,
       chatId: msg.chatId,
