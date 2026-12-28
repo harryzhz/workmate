@@ -4,9 +4,10 @@ import { InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransp
 import { BridgeDatabase } from '../src/storage/database.js'
 import { LiveService } from '../src/live/service.js'
 import { deliverLive, retirePreviewCard, sendPreviewCard } from '../src/live/delivery.js'
+import { quantityPage } from './live-page-fixture.js'
 
 const entry = { origin: 'https://example.org', id: 'a'.repeat(32) }
-const proposal = { seq: 7, program: '<input type="range" min="1" max="10">' }
+const proposal = { seq: 7, program: quantityPage }
 const signature = '署名'
 const labels = '📌 话题 · 署名 · 模型'
 const longText = '正文'.repeat(3800)

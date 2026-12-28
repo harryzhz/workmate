@@ -3,7 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
 import { hasVisibleText, isSilentReplySentinel, trimInvisibleText } from '@workmate/channel-lark'
-import { projectReplyBlocks, publicReplyBlocks } from '@workmate/live'
+import { projectReplyBlocks, publicReplyBlocks, type PageFormatIssue } from '@workmate/live'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 import { subscribeAssistantStream, type AssistantStreamOptions } from './assistant-text-stream.js'
 import {
@@ -272,7 +272,7 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
 }
 
 // A rejected or incomplete page still requires a reply without session access.
-type PageMarker = { program?: never; seq?: number }
+type PageMarker = { program?: never; seq?: number; issue?: PageFormatIssue }
 export type LiveProposal = { program: string; seq: number } | PageMarker
 
 /**
@@ -469,7 +469,7 @@ export class TurnFinalReplyTracker {
 
     // Some runtimes split the conclusion and private fences across text blocks.
     const projected = projectReplyBlocks(texts)
-    const page = projected.pageDetected ? { seq: eventSeqOf(event) } : undefined
+    const page = projected.pageDetected ? { seq: eventSeqOf(event), issue: projected.pageIssue } : undefined
     const nonEmptyTexts = projected.texts.map(trimInvisibleText)
 
     // Ignore purely invisible/reasoning trailing assistant messages so they neither erase

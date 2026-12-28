@@ -1,5 +1,6 @@
 import { parse, tokenizer, type AnyNode, type Expression } from 'acorn'
 import { fullAncestor } from 'acorn-walk'
+import type { PageActivity } from './page-activity.js'
 
 // No ambient browser globals. All other free identifiers are shadowed outside the
 // guest's scope, including browser-specific APIs we haven't encountered before.
@@ -73,7 +74,7 @@ export function safeScriptPrefix(source: string, inspect: (value: string) => boo
 
 // WebKit can run srcdoc on the host's event loop. Insert checks at syntax-tree
 // boundaries, never in strings, comments or by rewriting the condition's value.
-export function pageScript(source: string, inspect: (value: string) => boolean) {
+export function pageScript(source: string, inspect: (value: string) => boolean, activity?: PageActivity) {
   const code = '"use strict";\n' + source
   const tree = parse(code, { ecmaVersion: 2022, sourceType: 'script' })
   const shadow = new Set<string>()
@@ -85,6 +86,7 @@ export function pageScript(source: string, inspect: (value: string) => boolean) 
   }
   fullAncestor(tree, (node, _, ancestors) => {
     if (++count > 10000 || ancestors.length > 96) allowed = false
+    if (allowed) activity?.observe(node, ancestors)
     switch (node.type) {
       case 'Identifier':
         if (forbidden(node.name)) allowed = false

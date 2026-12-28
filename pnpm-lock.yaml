@@ -106,6 +106,9 @@ importers:
       '@workmate/channel-lark':
         specifier: workspace:*
         version: link:../channels/lark
+      '@workmate/live':
+        specifier: workspace:*
+        version: link:../live
       '@workmate/workbench':
         specifier: workspace:*
         version: link:../workbench

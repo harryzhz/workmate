@@ -47,9 +47,11 @@ async function mount(options: { sidebar?: boolean; initial?: LiveResponse; conte
     disconnect = disconnect
   })
   const tokens = new Map([['--dsw-alias-label-primary', 'CanvasText'], ['--dsw-alias-accent-primary', 'Highlight']])
-  vi.spyOn(win, 'getComputedStyle').mockReturnValue({
+  const resolved = new Map<string, string>()
+  vi.spyOn(win, 'getComputedStyle').mockImplementation(node => ({
     getPropertyValue: (key: string) => tokens.get(key) ?? '',
-  } as CSSStyleDeclaration)
+    color: resolved.get((node as HTMLElement).style.color) ?? '',
+  } as CSSStyleDeclaration))
   const create = document.createElement.bind(document)
   vi.spyOn(document, 'createElement').mockImplementation((name: string) => {
     const el = create(name)
@@ -87,7 +89,7 @@ async function mount(options: { sidebar?: boolean; initial?: LiveResponse; conte
     const node = Array.from(document.querySelectorAll('button')).find(el => el.textContent === label)
     node!.click()
   })
-  return { draw, request, frame, nonce, send, click, changed: () => changed(), tokens, dark, motion, tick, signal, disconnect }
+  return { draw, request, frame, nonce, send, click, changed: () => changed(), tokens, resolved, dark, motion, tick, signal, disconnect }
 }
 
 it.each([true, false])('posts only local theme changes and remounts privately on reset (sidebar=%s)', async sidebar => {
@@ -126,6 +128,27 @@ it.each([true, false])('posts only local theme changes and remounts privately on
   expect(nonce()).not.toBe(key)
   expect(build.mock.calls[1]![2].colorScheme).toBe('dark')
   expect(request.mock.calls.map(([body]) => body)).toEqual([{ op: 'read' }])
+})
+
+it('delivers resolved canvas colours on theme changes and preserves transparency and wide gamut', async () => {
+  const { frame, send, tokens, resolved, dark, changed } = await mount()
+  const first = frame()
+  send({ type: 'ready' })
+  dark.matches = true
+  tokens.set('--dsw-alias-accent-primary', 'LinkText')
+  resolved.set('CanvasText', 'rgb(240, 242, 244)')
+  resolved.set('LinkText', 'color(srgb 0.5 0.75 1)')
+  resolved.set('GrayText', 'rgba(128, 128, 128, 0.75)')
+  resolved.set('ButtonBorder', 'color(display-p3 0.6 0.8 0.9)')
+  changed()
+  expect(first.contentWindow!.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+    type: 'theme', theme: expect.objectContaining({
+      colorScheme: 'dark', ink: '#f0f2f4', accent: '#80bfff',
+      muted: 'rgba(128, 128, 128, 0.75)', border: 'color(display-p3 0.6 0.8 0.9)',
+    }),
+  }), '*')
+  expect(frame()).toBe(first)
+  expect(document.body.children).toHaveLength(1)
 })
 
 it('ignores forged peers and malformed sizes, clamps the height and discards the previous generation', async () => {

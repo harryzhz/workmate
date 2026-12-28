@@ -6,9 +6,10 @@ import { createPreviewTurn, discardPreview, finishPage } from '../src/live/previ
 import { LiveService } from '../src/live/service.js'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { deferred, pendingPageFixture } from './live-pending-fixture.js'
+import { quantityPage } from './live-page-fixture.js'
 
 const card = { messageId: 'early', chatId: 'room', rootId: 'question', larkAppId: 'app' }
-const proposal = { seq: 7, program: '<label>数量<input></label>' }
+const proposal = { seq: 7, program: quantityPage }
 
 function fixture(withdrawnInput = false) {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })

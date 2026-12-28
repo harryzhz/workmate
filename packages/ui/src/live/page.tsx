@@ -28,6 +28,7 @@ function mount() {
       body { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
         font: 14px/1.55 var(--dsw-font-family); margin: 0; }
       main { --page-inset: clamp(12px, 2vw, 32px); padding: var(--page-inset); }
+      main:has(.wm-sandbox) { --page-inset: 4px; padding-inline: clamp(8px, 1.25vw, 20px); }
       main .wm-sandbox iframe {
         min-height: clamp(180px, calc(100dvh - 2 * var(--page-inset) - 40px), 2400px);
       }

@@ -5,6 +5,41 @@ import { compileFrame, frameDocument, type PageTheme } from './frame-document.js
 const HEARTBEAT_MS = 1000
 const WATCHDOG_MS = 3000
 
+// System colours in canvas paint styles can resolve against the light palette
+// even in a dark document. Resolve them in CSS first, batching all style reads.
+function resolvePalette(colors: Record<string, string>, scheme: PageTheme['colorScheme']) {
+  const palette = document.createElement('span')
+  palette.hidden = true
+  palette.style.colorScheme = scheme
+  const swatches = Object.entries(colors).map(([name, value]) => {
+    const swatch = document.createElement('span')
+    swatch.style.color = value
+    palette.appendChild(swatch)
+    return { name, swatch }
+  })
+  document.body.appendChild(palette)
+  try {
+    for (const { name, swatch } of swatches) {
+      const resolved = window.getComputedStyle(swatch).color
+      if (resolved) colors[name] = canvasColor(resolved)
+    }
+  } finally {
+    palette.remove()
+  }
+}
+
+// Opaque sRGB also works in older drawings which append a hex alpha channel.
+// Retain transparent and wide-gamut colours in their computed representation.
+function canvasColor(value: string) {
+  const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(value)
+  const srgb = /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value)
+  const components = rgb ?? srgb
+  if (!components) return value
+  const bytes = components.slice(1).map(n => Math.round(Number(n) * (rgb ? 1 : 255)))
+  if (!bytes.every(n => n >= 0 && n <= 255)) return value
+  return '#' + bytes.map(n => n.toString(16).padStart(2, '0')).join('')
+}
+
 function pageTheme(frame: HTMLIFrameElement, dark: boolean, reducedMotion: boolean): PageTheme {
   const style = window.getComputedStyle(frame)
   const token = (name: string) => style.getPropertyValue('--dsw-' + name).trim()
@@ -14,7 +49,8 @@ function pageTheme(frame: HTMLIFrameElement, dark: boolean, reducedMotion: boole
   const bg = color('bg-base') || 'Canvas'
   const ink = color('label-primary') || 'CanvasText'
   const accent = color('accent-primary') || color('state-business-primary') || color('border-focus') || 'Highlight'
-  return {
+  const colorScheme = scheme === 'dark' || (scheme !== 'light' && dark) ? 'dark' : 'light'
+  const colors = {
     bg, ink, accent,
     surface: color('bg-layer-1') || color('bg-layer1') || 'color-mix(in srgb, ' + bg + ' 96%, ' + ink + ')',
     muted: color('label-secondary') || 'GrayText',
@@ -22,10 +58,12 @@ function pageTheme(frame: HTMLIFrameElement, dark: boolean, reducedMotion: boole
     ok: color('state-success-primary') || accent,
     warn: color('state-warn-primary') || ink,
     danger: color('state-error-primary') || ink,
+  }
+  resolvePalette(colors, colorScheme)
+  return {
+    ...colors, colorScheme, reducedMotion,
     font: token('font-family') || style.fontFamily || 'system-ui, sans-serif',
     mono: token('font-markdown-code-font-family') || token('font-family-mono') || 'ui-monospace, monospace',
-    colorScheme: scheme === 'dark' || (scheme !== 'light' && dark) ? 'dark' : 'light',
-    reducedMotion,
   }
 }
 

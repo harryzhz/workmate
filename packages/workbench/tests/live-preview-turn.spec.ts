@@ -9,8 +9,8 @@ import { finishPage } from '../src/live/preview-turn.js'
 import { LiveService } from '../src/live/service.js'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { runTurnAndCollectReply } from '../src/turn-runner.js'
+import { quantityPage as program } from './live-page-fixture.js'
 
-const program = '<label>数量<input value="2"></label><script>const limit = 3</script>'
 const head = '说明\n```workmate-page\n'
 const full = head + program + '\n```'
 const receipt = { messageId: 'early', rootId: 'question', chatId: 'room', larkAppId: 'app' }
@@ -116,7 +116,7 @@ it.each(['/page 数量', '数量变化'])('binds %s to the admitted submission a
   const events = vi.fn()
   expect(h.subscribe(events)).toBeDefined()
   expect(JSON.stringify(events.mock.calls)).toContain('数量')
-  expect(JSON.stringify(events.mock.calls)).not.toContain('limit')
+  expect(JSON.stringify(events.mock.calls)).not.toContain('addEventListener')
   h.delta(2, '\n```')
   h.end()
   expect(await result).toBe('说明')

@@ -13,8 +13,8 @@ import { discardPreview, finishPage } from '../src/live/preview-turn.js'
 import { LiveService } from '../src/live/service.js'
 import { servePreview } from '../src/routes/live-stream.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { quantityPage as program } from './live-page-fixture.js'
 
-const program = '<input type="range">'
 const fence = '说明\n```workmate-page\n'
 const receipt = { messageId: 'early', chatId: 'room', larkAppId: 'app', parentId: 'anchor', previewHash: 'fixture' }
 

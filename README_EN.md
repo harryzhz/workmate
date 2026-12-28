@@ -139,6 +139,10 @@ Enable **WorkMate Pages** in the partner’s experimental settings. Direct chats
 
 Send `/page Help me practice binary search`, start with `交互页：` or `交互演示：`, or ask naturally. When an answer combining multiple questions includes interactive content, WorkMate sends the full text and footer without publishing a page or linking to the session. Feishu receives the full answer as a card or rich-text post, with the configured footer. Only the last part of a long answer includes **打开交互页** (Open interactive page) and the footer. Supported desktop clients open the chat sidebar. Mobile clients open the same answer. Configure a root URL reachable from the client. If generation fails or the URL is unusable, the text remains available.
 
+**Preflight** checks for incomplete or duplicate pages, private content, unsafe code, obvious blank pages and missing interactions. WorkMate can remove a redundant SVG namespace or a simple CSS comment, or rename an unambiguous local `top` constant. It checks the result again after one repair pass. A rejected page leaves the text and a short explanation. An uncertain receipt never triggers a duplicate send.
+
+Run `workmate page check < reply.md` offline with public text followed by a single final `workmate-page` fence. The command reports repairs or actionable errors without executing the script. Verify the initial view and interaction results in a browser.
+
 **Feishu sidebar previews** require a separate **生成时实时预览** (Live preview) setting. It defaults to off. Direct chats use the partner setting, and groups can override it under **Experimental**. Turning it on shares work in progress with the recipients of that answer. Previews require Pages and card replies, a single question from a person in a new session, and a confirmed source and audience. Existing sessions, combined questions, quotes, images and private memories use the usual reply flow.
 
 - Send `/page` with a question to open the sidebar early. For natural questions, WorkMate waits for the first validated frame. Text-only answers to natural questions get no preview card.
