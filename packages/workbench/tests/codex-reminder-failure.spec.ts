@@ -67,11 +67,38 @@ const httpEnvelope = (status: string, message: string) =>
   ({ message: 'HTTP ' + status + ': ' + JSON.stringify({ error: { message } }) })
 
 const header = 'Authorization: Bearer SENSITIVE_HEADER'
+const basicHeader = 'Authorization: Basic SENSITIVE_HEADER'
 const pairedHeader = 'Authorization: Bearer SENSITIVE_LABEL'
 const diagnostics = 'Diagnostics: token SENSITIVE_HEADER'
 const unauthorized = 'HTTP 401 Unauthorized.'
 const serverResponse = "Server's response: " + unauthorized
 const hangUp = { message: 'socket hang up' }
+
+const transportErrors = [
+  { code: 400, phrase: 'Bad Request', detail: 'Invalid value "SENSITIVE_EXAMPLE" for API key.', status: 'archived' },
+  { code: 401, phrase: 'Unauthorized', detail: 'The access token has expired.', status: 'archived' },
+  { code: 403, phrase: 'Forbidden', detail: 'This API key lacks permission.', status: 'archived' },
+  { code: 429, phrase: 'Too Many Requests', detail: 'API key quota exceeded.', status: 'scheduled' },
+  { code: 503, phrase: 'Service Unavailable', detail: 'Token refresh failed.', status: 'scheduled' },
+].flatMap(({ code, phrase, detail, status }) => {
+  const inner = status === 'archived' ? hangUp : { message: 'busy' }
+  const source = 'HTTP ' + code
+  const short = source + ': ' + detail
+  const standard = source + ' ' + phrase + ': '
+  const body = { message: detail, error: inner }
+  const variants = [
+    nested(inner, short),
+    nested(inner, standard + detail),
+    nested(inner, 'unexpected status ' + code + ' ' + phrase + ': ' + detail),
+    { message: standard + JSON.stringify(body) },
+    { status: code, ...body },
+  ]
+  const standalone = status === 'scheduled' ? [short, standard + detail] : []
+  return [
+    ...variants.map(error => ({ source, status, error, expected: source + ' · ' + inner.message })),
+    ...standalone.map(message => ({ source, status, error: { message }, expected: source })),
+  ]
+})
 
 const unauthorizedErrors = [
   { message: 'Request timed out. ' + serverResponse },
@@ -79,6 +106,7 @@ const unauthorizedErrors = [
     .map(response => ({ message: 'Request timed out. ' + response + ' ' + header })),
   nested(hangUp, serverResponse),
   nested(hangUp, serverResponse + ' ' + header),
+  ...[basicHeader, header].map(auth => ({ message: unauthorized + ' ' + auth })),
   ...["'", '’'].flatMap(apostrophe => [
     { message: 'Request timed out. Gateway' + apostrophe + 's response: ' + unauthorized + ' ' + pairedHeader },
     nested(hangUp, 'Upstream' + apostrophe + 's response: ' + unauthorized + ' ' + pairedHeader),
@@ -119,8 +147,19 @@ const privateValues = [
     dotted, 'The string ' + dotted, '"' + dotted + '"', 'SENSITIVE_PRIMARY.' + word,
     code + '.SENSITIVE_PRIMARY', 'SENSITIVE_PRIMARY.' + code,
     ...['NEUTRAL', ...paired].map(prefix => prefix + '.SENSITIVE_SPECIMEN'),
+    ...['NEUTRAL', 'Basic', 'Bearer'].flatMap(scheme => {
+      const value = word + '.' + scheme + '.SENSITIVE_SPECIMEN'
+      return scheme === 'NEUTRAL' ? ['The string ' + value] : ['The string ' + value, 'The string "' + value + '"']
+    }),
   ].map(value => ({ source: 'credential value', message, status, wrapper: value + ' was used as an API key.' }))
 })
+
+const privateErrors = [
+  ...privateSources.flatMap(([source, template]) => privateSignals.map(([signal, message, status]) => ({
+    source, message, status, wrapper: template.replace('%s', signal),
+  }))),
+  ...privateValues,
+].map(({ source, message, status, wrapper }) => ({ source, status, error: nested({ message }, wrapper), expected: message }))
 
 describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex and reminder execution', method => {
   it.each([
@@ -213,7 +252,7 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     { keep: '429', error: outerStatus(429, 'throttled') },
     { keep: '503', error: outerStatus(503, 'upstream rejected') },
     ...[
-      '', '. ' + header, '\n' + header, '. ' + diagnostics,
+      '', '. ' + header, '. ' + basicHeader, '\n' + header, '. ' + diagnostics,
       ' https://example.com/test?token=SENSITIVE_URL', ' while refreshing the access token',
       '. ' + header + ' ' + unauthorized,
       '. Supplied "SENSITIVE.HTTP 401" as a credential. ' + header,
@@ -243,18 +282,13 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     expect((await attempt()).result).toMatchObject({ status: 'archived', resolution: 'error', retryCount: 1 })
   })
 
-  it.each([
-    ...privateSources.flatMap(([source, template]) => privateSignals.map(([signal, message, status]) => ({
-      source, message, status, wrapper: template.replace('%s', signal),
-    }))),
-    ...privateValues,
-  ])('ignores private signals inside $source %#', async ({ message, status, wrapper }) => {
-    const { attempt } = await setupReminder(method, nested({ message }, wrapper))
+  it.each([...transportErrors, ...privateErrors])('keeps only trusted signals for $source %#', async ({ error, status, expected }) => {
+    const { attempt } = await setupReminder(method, error)
     const { result, summary } = await attempt()
     expect(result.status).toBe(status)
     expect(result.retryCount ?? 0).toBe(status === 'scheduled' ? 1 : 0)
     if (status === 'scheduled') expect(Date.parse(result.scheduledAt) - result.updatedAtMs).toBe(120_000)
-    expect(summary).toBe(message)
+    expect(summary).toBe(expected)
   })
 
   it.each([

@@ -228,6 +228,41 @@ describe('Codex terminal notifications', () => {
       expect((await finish(method, { message: 'Request timed out. ' + message, error: inner })).errorMessage).toBe('Timed out · busy')
     })
 
+    it.each([
+      ['HTTP 429 Too Many Requests', 'The string Forbidden.Bearer.HIDDEN was used as an API key.', 'HTTP 429'],
+      ['unexpected status 401 Unauthorized', 'ECONNRESET.Basic.HIDDEN was used as an API key.', 'HTTP 401'],
+      ['Request failed with status code 403 Forbidden', 'The token has expired.', 'HTTP 403'],
+      ['HTTP/1.1 502 Bad Gateway', 'The access token has expired.', 'HTTP 502'],
+      ['HTTP 503 Service Unavailable', 'Token refresh failed.', 'HTTP 503'],
+    ])('retains the same transport status before plain and JSON errors %#', async (heading, message, expected) => {
+      for (const body of [message, ' ' + message, JSON.stringify({ message })]) {
+        const result = await finish(method, heading + ':' + body)
+        expect(result.errorMessage).toBe(expected)
+      }
+    })
+
+    it.each([
+      ['Request timed out. HTTP 401 Unauthorized: The access token expired.', 'HTTP 401'],
+      ['Request timed out. HTTP 401 Unauthorized: API key expired.', 'HTTP 401'],
+      ['HTTP 503:Token refresh failed.', 'HTTP 503'],
+      ['Upstream rejected. HTTP 503 Service Unavailable: API key quota exceeded.', 'HTTP 503'],
+      ['Request timed out. Authorization: Basic HIDDEN was used as an API key.', 'Timed out'],
+      ['Request timed out. Bearer HIDDEN status code 401', 'Timed out'],
+      ['Permission denied. Authorization: Bearer HIDDEN status 503', 'Permission denied'],
+    ])('preserves an independent error before a credential %#', async (message, expected) => {
+      expect((await finish(method, { message })).errorMessage).toBe(expected)
+    })
+
+    it.each([
+      '503:opaque', '401:Bearer.HIDDEN', '502:Basic:HIDDEN', '401-HIDDEN', '429/HIDDEN', 'Forbidden.BaSiC.HIDDEN', 'ETIMEDOUT.bEaReR.HIDDEN',
+      'Forbidden.Basic:HIDDEN', 'ECONNRESET.Bearer=HIDDEN', 'Unauthorized.authorization:HIDDEN',
+      'The string 503.Bearer.HIDDEN', 'The string 401.Basic.HIDDEN',
+    ])('does not let any segment of a credential introduce a classification %#', async value => {
+      const message = value + ' was used as an API key.'
+      const error = { message, error: { message: 'busy' } }
+      expect((await finish(method, error)).errorMessage).toBe('busy')
+    })
+
     it('preserves the decisive classification even beyond the display limit', async () => {
       const message = 'request timed out ' + 'x'.repeat(500) + ' Permission denied'
       const { errorMessage } = await finish(method, { message })

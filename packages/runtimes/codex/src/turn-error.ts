@@ -6,7 +6,7 @@ import { asRecord, type JsonRecord } from '@workmate/runtime-shared-stdio'
 const MAX_INPUT = 8192
 const MAX_LAYERS = 6
 const MAX_SUMMARY = 240
-const HTTP_PREFIX = /^(?:(?:(?:unexpected|request +failed +with) +)?(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|code) *[:=]? *)?([45]\d\d)(?=$|[\s:,-]|[.!?](?:\s|$))[ :,-]*/i
+const HTTP_PREFIX = /^(?:(?:(?:unexpected|request +failed +with) +)?(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|error|code) *[:=]? *)?([45]\d\d)(?=$|[\s:：,]|[.!?-](?:\s|$))/i
 const REQUEST_FIELDS = ['messages', 'input', 'inputs', 'prompt', 'instructions', 'tools', 'contents', 'role', 'content']
 const REQUEST_LABEL = /(?<!\binvalid )(?<!\bbad )\brequest\s*[:：=]|\brequest[ _-]?(?:id|body|headers?|payload|data)\b|请求(?:体|正文|内容|参数|头|\s*[:：=])/i
 const DIAGNOSTIC = /\b(?:response[ _-]?body|additional[ _-]?details|trace(?:[ _-]?id)?|stack(?:[ _-]?trace)?|headers?|payload|prompt|body|url|debug|diagnostics?)\s*[:：=]/i
@@ -93,31 +93,54 @@ function maskQuotedValues(text: string): string {
   return result + text.slice(start)
 }
 
-// A credential value may contain punctuation and even look like an entire error. Remove
-// its subject as a unit, retaining only independent sentences or a transport heading.
-function beforeCredentialSubject(prefix: string): string {
+// Only a complete heading may be detached before inspecting the payload. A bare
+// number or status-like word inside a supplied value is not framing.
+function transportHeading(text: string): { status: string; body: string } | undefined {
+  const prefix = HTTP_PREFIX.exec(text)
+  if (!prefix) return undefined
+  const code = prefix[1]!
+  let tail = text.slice(prefix[0].length).replace(/^[ \t]+/, '')
+  const phrase = STATUS_CODES[code]
+  const standard = phrase && tail.slice(0, phrase.length).toLowerCase() === phrase.toLowerCase()
+  if (standard) tail = tail.slice(phrase.length).replace(/^[ \t]+/, '')
+
+  // An explicit transport label or standard phrase permits a compact colon separator.
+  // Without either, a colon within a continuous value does not establish a status.
+  const separator = prefix[0] !== code || standard
+    ? /^[:：][ \t]*|^[.!?,;-](?=\s|$)[ \t]*/.exec(tail)
+    : /^[:：](?=\s|[{"\[]|$)[ \t]*/.exec(tail)
+  if (!separator && !/^[{"\r\n\u2028\u2029]/.test(tail)) return undefined
+  return { status: 'HTTP ' + code, body: tail.slice(separator?.[0].length ?? 0) }
+}
+
+// Preserve any independent heading in the same sentence as the discarded subject.
+function beforeCredentialSubject(line: string, subjectEnd: number): string {
   let start = 0
+  const prefix = line.slice(0, subjectEnd)
   for (const boundary of prefix.matchAll(new RegExp(SENTENCE_END, 'g'))) start = boundary.index + boundary[0].length
-  const heading = HTTP_PREFIX.exec(prefix.slice(start))?.[0]
-  if (heading?.includes(':')) start += heading.length
-  return prefix.slice(0, start)
+  // Inspect the complete token. Slicing at a credential word can manufacture a delimiter.
+  const heading = transportHeading(line.slice(start))
+  return prefix.slice(0, start) + (heading?.status ?? '')
 }
 
 function credentialContext(line: string, credential: RegExpExecArray): string {
   const end = credential.index + credential[0].length
   const prefix = line.slice(0, credential.index)
-  const header = /^\s*[:：=]/.test(line.slice(end)) || /^(?:basic|bearer)$/i.test(credential[0])
+  const suffix = line.slice(end)
+  const fieldStart = !prefix || /\s$/.test(prefix)
+  const scheme = /^(?:basic|bearer)$/i.test(credential[0]) && /^[ \t]+\S/.test(suffix)
+  const header = fieldStart && (scheme || /^\s*[:：=]/.test(suffix))
   if (!header) {
     const role = VALUE_ROLE.exec(line)
     if (role && !SENTENCE_END.test(line.slice(end, role.index))) {
-      return beforeCredentialSubject(line.slice(0, Math.min(role.index, credential.index)))
+      return beforeCredentialSubject(line, Math.min(role.index, credential.index))
     }
   }
   const keyFailure = KEY_FAILURE.exec(line.slice(0, end))
   if (keyFailure) return line.slice(0, keyFailure.index) + 'Invalid API key'
   if (header) return prefix
   const operation = /\b(?:while|when|during|before|after|\w+ing)\s+[^.!?;]*$/i.exec(prefix)
-  return operation ? prefix.slice(0, operation.index) : beforeCredentialSubject(prefix)
+  return operation ? prefix.slice(0, operation.index) : beforeCredentialSubject(line, credential.index)
 }
 
 function trustedText(text: string): { line: string; restricted: boolean } {
@@ -135,9 +158,10 @@ function trustedText(text: string): { line: string; restricted: boolean } {
 
 function readErrorText(text: string, statuses: Set<string>): ErrorText {
   const { line, restricted } = trustedText(text)
+  // Unframed status hints are only usable after removing the complete credential subject.
   const prefix = HTTP_PREFIX.exec(line)
   if (prefix) statuses.add('HTTP ' + prefix[1])
-  const prose = safeProse(line.slice(prefix?.[0].length ?? 0))
+  const prose = safeProse(prefix ? line.slice(prefix[0].length).replace(/^[ :,-]+/, '') : line)
   if (!prose) return {}
   return {
     reason: restricted ? leadingCategory(prose) : prose,
@@ -205,21 +229,17 @@ export function summarizeTurnError(value: unknown, fallback = '运行时执行�
     }
     if (typeof value !== 'string') return
     const text = value.slice(0, MAX_INPUT).trim().replace(/^(?:(?:upstream|api|server) )?error:\s*/i, '')
-    const prefix = HTTP_PREFIX.exec(text)
-    let body = text.slice(prefix?.[0].length ?? 0)
-    const phrase = prefix && STATUS_CODES[prefix[1]!]
-    if (phrase && body.toLowerCase().startsWith(phrase.toLowerCase() + ':')) {
-      body = body.slice(phrase.length + 1).replace(/^ +/, '')
-    }
+    const heading = transportHeading(text)
+    if (heading) statuses.add(heading.status)
+    const body = heading?.body ?? text
     const envelope = body.trimStart()
     if (envelope.startsWith('"') || envelope.startsWith('{')) {
       const parsed = value.length <= MAX_INPUT ? parseEnvelope(envelope) : undefined
       if (parsed !== undefined || envelope.startsWith('{')) {
-        if (prefix) statuses.add('HTTP ' + prefix[1])
         return visit(parsed, depth + 1)
       }
     }
-    texts.push(readErrorText(text, statuses))
+    texts.push(readErrorText(body, statuses))
   }
 
   visit(value, 0)
