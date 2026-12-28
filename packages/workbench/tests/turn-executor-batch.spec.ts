@@ -5,7 +5,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
-import type { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
+import { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
 import type { TurnRoutingCoordinator } from '../src/inbound/routing-coordinator.js'
 import { formatBatchInboundAuditSummary } from '../src/inbound/turn-batch-helpers.js'
 import { InboundTurnExecutor, resolveBatchSwarmPolicy } from '../src/inbound/turn-executor.js'
@@ -95,6 +95,7 @@ interface FakeNativeAgentHarness {
 }
 
 function createTurnExecutorHarness(options?: {
+  readonly realDelivery?: boolean
   readonly initialTeamMode?: boolean
   readonly onFollowup?: (info: {
     readonly harness: FakeNativeAgentHarness
@@ -232,6 +233,11 @@ function createTurnExecutorHarness(options?: {
       getGroup: vi.fn(() => ({ enabled: true })),
       getEffectiveGroup: vi.fn(() => ({ enabled: true })),
       getBinding: vi.fn(() => undefined),
+      getBindingBySessionId: vi.fn(),
+      touchBinding: vi.fn(),
+      touchManagedSession: vi.fn(),
+      markBindingReplied: vi.fn(),
+      bindRouteAlias: vi.fn(),
       upsertPendingTurn: vi.fn(),
       deletePendingTurn: vi.fn(),
       listPendingTurns: vi.fn(() => []),
@@ -290,6 +296,7 @@ function createTurnExecutorHarness(options?: {
     async () => () => [{ type: 'text', text: 'hydrated prompt' }],
   )
   const hydrator = {
+    recordSentLarkMessage: vi.fn(),
     resolveTelemetrySender: vi.fn(() => ({})),
     resolveSenderName: vi.fn(async () => 'Demo User'),
     isMessageAlreadyInRouteSession: vi.fn(() => false),
@@ -300,7 +307,7 @@ function createTurnExecutorHarness(options?: {
   const closeBatchCot = vi.fn(async () => {})
   const settleBatchReply = vi.fn(async () => ({ dispose: false, archive: false }))
   const handleBatchFailure = vi.fn(async () => ({ dispose: false, archive: false }))
-  const delivery = {
+  const delivery = options?.realDelivery ? new TurnReplyDelivery(host, registry, hydrator) : {
     createTurnCotController: vi.fn(),
     createIntermediateDeliveryHandler: vi.fn(() => vi.fn(async () => {})),
     closeBatchCot,
@@ -339,6 +346,7 @@ function createTurnExecutorHarness(options?: {
       prepareBatchPrompt,
       ensureCleanSessionTitle,
       recordEvent,
+      recordMetric,
       closeBatchCot,
       settleBatchReply,
       handleBatchFailure,
@@ -614,6 +622,70 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
 
     expect(hSuppress.defaultCreated.harness.teamEnabledHistory).toEqual([false])
     expect(readSessionTeamMode(hSuppress.defaultCreated.harness.session)).toBe(true)
+  })
+
+  it.each([
+    ['post refusal', false, 1, 'error', '发送失败'],
+    ['card timeout', true, 1, 'error', '回执未知'],
+    ['post timeout', false, 1, 'error', '回执未知'],
+    ['missing receipt', true, 1, 'error', '回执未知'],
+    ['fallback refusal', true, 2, 'error', '发送失败'],
+    ['fallback timeout', true, 2, 'error', '回执未知'],
+    ['success', false, 1, 'reply', '已回复'],
+    ['fallback success', true, 2, 'reply', '已回复'],
+    ['recall', false, 1, 'lifecycle', '撤回'],
+    ['runtime', true, 1, 'error', 'upstream 503'],
+  ] as const)('settles %s exactly once through the executor', async (mode, useCard, sends, kind, summary) => {
+    const release = vi.fn()
+    const h = createTurnExecutorHarness({
+      realDelivery: true,
+      runtimeLimiterAcquire: { acquire: async () => ({ waitMs: 0, release }) } as unknown as InboundPipelineHost['runtimeLimiter'],
+      onFollowup: mode === 'runtime' ? ({ harness, userMsg }) => {
+        harness.emit({ type: 'turn/start', data: { turn: 1 } } as SessionEvent)
+        harness.emit({ type: 'user/message', data: { id: userMsg.id, turn: 1 } } as unknown as SessionEvent)
+        harness.emit({ type: 'turn/end', data: { turn: 1, reason: {
+          kind: 'error', error: { message: 'upstream 503' },
+        } } } as unknown as SessionEvent)
+      } : undefined,
+    })
+    const { transport, host, spies, registry } = h
+    const send = vi.mocked(transport.sendReply)
+    const rejection = (code: number) => Object.assign(new Error('private-diagnostic'), { code })
+    if (mode.startsWith('fallback')) send.mockRejectedValueOnce(rejection(230099))
+    if (mode.endsWith('refusal')) send.mockRejectedValueOnce(rejection(230001))
+    if (mode.endsWith('timeout')) send.mockImplementationOnce(async options => {
+      options.onAttemptState?.('attempted')
+      options.onAttemptState?.('rejected')
+      options.onAttemptState?.('attempted')
+      throw new Error('card error: private-diagnostic')
+    })
+    if (mode === 'missing receipt') send.mockResolvedValueOnce({ messageId: '  ' })
+    if (mode === 'recall') send.mockRejectedValueOnce(rejection(230006))
+
+    await h.executor.runAgentTurn(makeBot(), transport, makeMsg(), makeDecision({ useCard }), undefined, 'trace_final')
+
+    expect(send).toHaveBeenCalledTimes(sends)
+    expect(spies.recordEvent.mock.calls.map(([event]) => event.kind)).toEqual(['inbound', kind])
+    expect(spies.recordEvent.mock.calls.at(-1)![0]).toMatchObject({
+      traceId: 'trace_final', summary: expect.stringContaining(summary),
+    })
+    const metrics = spies.recordMetric.mock.calls.map(([metric]) => metric)
+    expect(metrics.map(m => m.kind)).toEqual(kind === 'lifecycle' ? ['inbound'] : ['inbound', kind === 'reply' ? 'replied' : 'error'])
+    if (kind === 'error' && mode !== 'runtime') {
+      expect(metrics[1]).toMatchObject({ errorCode: 'delivery_error', errorSummary: expect.stringContaining(summary) })
+      expect(JSON.stringify([metrics, spies.recordEvent.mock.calls, vi.mocked(h.ctx.logger.warn).mock.calls]))
+        .not.toContain('private-diagnostic')
+    }
+    if (mode === 'runtime') expect(send.mock.calls[0]![0].text).toContain('执行异常')
+    expect(host.store.markBindingReplied).toHaveBeenCalledTimes(kind === 'reply' ? 1 : 0)
+    expect(spies.markTierTargetCooldown).toHaveBeenCalledTimes(mode === 'runtime' ? 1 : 0)
+    expect(release).toHaveBeenCalledOnce()
+    expect(spies.finishBatch).toHaveBeenCalledOnce()
+    expect(spies.releaseTurnSlot).toHaveBeenCalledOnce()
+    expect(spies.markTurnFinished).toHaveBeenCalledOnce()
+    expect(registry.countActiveUnsettled()).toBe(0)
+    expect(registry.listInflightCancels()).toHaveLength(0)
+    expect(registry.getExecutingTurnContext(h.defaultCreated.acquired.sessionId)).toBeUndefined()
   })
 
   it('4) skips tier cooldown on TurnAbortedError, triggers cooldown on runtime errors, and always releases lease, slot, and queue feedback in finally', async () => {

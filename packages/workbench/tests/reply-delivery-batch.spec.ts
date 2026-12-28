@@ -1852,6 +1852,159 @@ it.each(['batch', 'steer'])('does not suppress the normal mention fallback on a 
   expect(await h.settle('<no_reply/>')).toEqual([UNEXPECTED_SILENT_SENTINEL_FALLBACK])
 })
 
+describe('ordinary final reply receipts', () => {
+  function batch() {
+    const h = createHarness()
+    const recipient = h.makeItem({ messageId: 'source', traceId: 'trace_source' })
+    const tail = h.makeItem({ messageId: 'withdrawn', traceId: 'trace_tail' })
+    Object.assign(tail.msg, { senderOpenId: 'other' })
+    tail.activeTurn.cancelledByRecall = true
+    const batchItems = [recipient, tail]
+    for (const item of batchItems) {
+      item.activeTurn.pendingHandoff = { targetPeer: { botId: 'peer' }, summary: 'next' } as never
+    }
+    const settle = () => h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems, effectiveDecision: makeDecision({ useCard: true, model: 'demo-model' }),
+      replyText: LONG_PROGRESS, startedMs: Date.now() - 500, queueWaitMs: 20, execMs: 325,
+    })
+    return { ...h, recipient, batchItems, settle, send: vi.mocked(h.transport.sendReply) }
+  }
+
+  it.each(['rejected', 'timeout', 'missing'] as const)(
+    'settles concurrent calls once after an acknowledged post and a %s post', async mode => {
+      const h = batch()
+      h.send.mockRejectedValueOnce(CARD_REJECTED()).mockResolvedValueOnce({ messageId: 'first' })
+        .mockImplementationOnce(async () => {
+          // A second settler arrives while the next part is still in flight.
+          await h.settle()
+          if (mode === 'missing') return {}
+          throw mode === 'rejected' ? CARD_REJECTED() : Error('private-diagnostic')
+        })
+      await h.settle()
+      expect(h.send).toHaveBeenCalledTimes(3)
+      expect(h.send.mock.calls[0]![0].replyToMessageId).toBe('source')
+      expect(h.send.mock.calls[2]![0].replyToMessageId).toBe('first')
+      const events = h.mocks.recordEvent.mock.calls.map(([event]) => event)
+      expect(events.map(e => e.kind)).toEqual(['lifecycle', 'error'])
+      expect(events[1]).toMatchObject({
+        traceId: 'trace_source', sessionId: 'sess_1', summary: expect.stringContaining('部分送达，已确认 1 段'),
+      })
+      expect(events[1].summary).toContain(mode === 'rejected' ? '发送失败' : '回执未知')
+      expect(events[1].durationMs).toBeGreaterThanOrEqual(500)
+      expect(h.mocks.recordMetric).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        kind: 'error', errorCode: 'delivery_error', errorSummary: events[1].summary, model: 'demo-model',
+        latencyMs: events[1].durationMs, queueWaitMs: 20, execMs: 325, senderId: h.recipient.msg.senderOpenId,
+      }))
+      expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+      expect(h.mocks.recordWorkerReply).not.toHaveBeenCalled()
+      expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+      for (const item of h.batchItems) expect(item.activeTurn.pendingHandoff).toBeUndefined()
+      expect(h.registry.countActiveUnsettled()).toBe(0)
+      expect(h.host.store.deletePendingTurn).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it.each(['stop', 'recall', 'disable'])('does not fall back after %s while the card is in flight', async mode => {
+    const h = batch()
+    let retryTarget: string | undefined = 'sentinel'
+    h.send.mockImplementationOnce(async options => {
+      if (mode === 'disable') h.setBot(undefined)
+      else h.recipient.cancelController.abort(mode === 'stop' ? new TurnAbortedError('user', 'stop') : undefined)
+      retryTarget = options.resolveRetryTarget!()
+      throw CARD_REJECTED()
+    })
+    await h.settle()
+    expect(retryTarget).toBeUndefined()
+    expect(h.send).toHaveBeenCalledOnce()
+    expect(h.mocks.recordEvent.mock.calls.map(([e]) => e.kind)).toEqual(['lifecycle', 'lifecycle'])
+    expect(h.mocks.recordMetric).not.toHaveBeenCalled()
+    expect(h.mocks.markBindingReplied).not.toHaveBeenCalled()
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.registry.countActiveUnsettled()).toBe(0)
+  })
+
+  it('checks cancellation again between claiming the batch and sending the first card', async () => {
+    const h = batch()
+    vi.spyOn(h.host, 'sessionWebUrl').mockImplementationOnce(() => {
+      h.recipient.cancelController.abort(new TurnAbortedError('user', 'stop'))
+      return 'https://example.org/session'
+    })
+    await h.settle()
+    expect(h.send).not.toHaveBeenCalled()
+    expect(h.mocks.recordMetric).not.toHaveBeenCalled()
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.mocks.recordEvent.mock.calls.map(([event]) => event.kind)).toEqual(['lifecycle', 'lifecycle'])
+  })
+
+  it('never treats a local retry target lookup failure as a rejected card', async () => {
+    const h = batch()
+    const storage = Object.assign(Error('lookup failed'), { code: 230099 })
+    h.send.mockImplementationOnce(async options => {
+      options.onAttemptState?.('attempted')
+      options.onAttemptState?.('rejected')
+      vi.mocked(h.host.store.getBot).mockImplementationOnce(() => { throw storage })
+      options.resolveRetryTarget!()
+      throw Error('expected the lookup to fail')
+    })
+    await expect(h.settle()).rejects.toBe(storage)
+    expect(h.send).toHaveBeenCalledOnce()
+    expect(h.mocks.recordMetric).not.toHaveBeenCalled()
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+  })
+
+  it.each(['before', 'after', 'audit'])('propagates a storage error %s delivery without relabelling it', async phase => {
+    const h = createHarness()
+    const err = Object.assign(new Error('store unavailable'), { code: 230006 })
+    const fail = () => { throw err }
+    if (phase === 'before') vi.mocked(h.host.store.touchBinding).mockImplementationOnce(fail)
+    if (phase === 'after') vi.mocked(h.host.store.bindRouteAlias).mockImplementationOnce(fail)
+    if (phase === 'audit') {
+      vi.mocked(h.transport.sendReply).mockRejectedValueOnce(Error('timeout'))
+      h.mocks.recordEvent.mockImplementationOnce(fail)
+    }
+    await expect(h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [h.makeItem()], effectiveDecision: makeDecision(), replyText: 'done', startedMs: Date.now(),
+    })).rejects.toBe(err)
+    expect(h.transport.sendReply).toHaveBeenCalledTimes(phase === 'before' ? 0 : 1)
+    expect(h.mocks.recordEvent).toHaveBeenCalledTimes(phase === 'audit' ? 1 : 0)
+    expect(h.mocks.recordMetric).not.toHaveBeenCalled()
+  })
+
+  it('records an unconfirmed final reply once after hot reload and releases the live turn', async () => {
+    const h = createHarness()
+    const { agent, ctx, listeners } = pageSession(undefined, 'completed', pageMessage(2, 'answer'))
+    const release = vi.fn()
+    Object.assign(h.host.ctx, ctx)
+    Object.assign(h.host.sessions, {
+      markTurnRegistered: vi.fn(), markTurnFinished: vi.fn(), acquireTurnSlot: async () => release,
+    })
+    const decision = makeDecision()
+    const msg = makeMsg()
+    const lead = {
+      id: 'pending', botId: 'bot_1', chatId: msg.chatId, sessionId: 'sess_1', messageId: msg.messageId,
+      routeKey: decision.routeKey, replyMode: decision.replyMode, trigger: decision.trigger, traceId: 'trace_resume',
+      allowSilentEmptyReply: false, startedAtMs: Date.now(), inboundMsg: msg, targetTurn: 1,
+    }
+    vi.mocked(h.transport.sendReply).mockRejectedValueOnce(Error('timeout'))
+    await runLiveTurnReattach({ ...h, onReattachNotFoundReplay: () => false }, {
+      bot: makeBot(), transport: h.transport, liveAgent: agent, sessionId: lead.sessionId,
+      lead, members: [lead], decision, groupConfig: undefined, skipFirstIntermediates: 0, nowMs: Date.now(),
+    })
+    expect(h.transport.sendReply).toHaveBeenCalledOnce()
+    expect(h.mocks.recordEvent.mock.calls.map(([e]) => e.kind)).toEqual(['lifecycle', 'error'])
+    expect(h.mocks.recordEvent.mock.calls.at(-1)![0]).toMatchObject({ traceId: lead.traceId, summary: expect.stringContaining('回执未知') })
+    expect(h.mocks.recordMetric).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: 'error' }))
+    expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    expect(h.registry.listInflightCancels()).toHaveLength(0)
+    expect(h.registry.getExecutingTurnContext(lead.sessionId)).toBeUndefined()
+    expect(h.registry.countActiveUnsettled()).toBe(0)
+    expect(listeners.size).toBe(0)
+    expect(release).toHaveBeenCalledOnce()
+  })
+})
+
 describe('TurnReplyDelivery batch settlement and failure handling contracts', () => {
   it('closes a pending question’s activity bubble without a misleading silent notice', async () => {
     const h = createHarness()
@@ -2378,13 +2531,16 @@ describe('Live Feishu delivery', () => {
     const text = tracker.result()
     expect(text).toBe(split ? ordinary.replace('\n\n', '\n') : ordinary)
     expect(normalizeReplyText(normalizeReplyText(text))).toBe(text)
-    const result = h.delivery.settleBatchReply({
+    await h.delivery.settleBatchReply({
       bot, transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
       batchItems: [h.makeItem()], effectiveDecision: makeDecision({ useCard: mode !== 'post' }),
       replyText: text, startedMs: Date.now(),
     })
-    if (mode === 'timeout') await expect(result).rejects.toThrow('network timeout')
-    else await result
+    if (mode === 'timeout') {
+      expect(h.mocks.recordEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        kind: 'error', summary: expect.stringContaining('回执未知'),
+      }))
+    }
     expect(sendReply).toHaveBeenCalledTimes(mode === 'fallback' ? 2 : 1)
     for (const [i, [payload]] of sendReply.mock.calls.entries()) {
       const body = JSON.stringify(i === 0 && mode !== 'post' ? payload.card : payload.post)
