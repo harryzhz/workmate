@@ -960,6 +960,25 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     }
   })
 
+  it('scans audits once and uses the session index to backfill v44 participation', () => {
+    const db = new BridgeDatabase(':memory:')
+    try {
+      const migration = ALL_MIGRATIONS.find(m => m.version === 44)!
+      const update = migration.sql.split(';').find(sql => sql.includes('UPDATE session_bindings'))!
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${update}`).all() as Array<{
+        id: number
+        parent: number
+        detail: string
+      }>
+      const scans = plan.filter(step => /^SCAN e\b/.test(step.detail))
+      expect(scans).toHaveLength(1)
+      expect(plan.find(step => step.id === scans[0]?.parent)?.detail).toMatch(/^LIST SUBQUERY/)
+      expect(plan.some(step => step.detail.includes('idx_bindings_session (session_id=?)'))).toBe(true)
+    } finally {
+      db.close()
+    }
+  })
+
   it('upgrades only proven thread replies and rejects late delivery after a binding is replaced', () => {
     const dir = makeTempDir()
     const legacy = new BridgeDatabase(join(dir, DB_FILENAME), {
@@ -972,12 +991,20 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
         (route_key, session_id, bot_id, lark_app_id, chat_id, workspace_name, agent_preset,
          working_dir, trigger, has_replied, created_at_ms, last_activity_ms)
         VALUES (?, ?, 'alpha', 'cli_a', 'oc_team', 'demo', 'standard', '~', ?, ?, 100, 200)`)
-      for (const name of ['silent', 'sent', 'other', 'outbound']) insert.run(key(name), name, 'peer-collab', 1)
+      for (const name of ['silent', 'sent', 'other', 'outbound', 'blank', 'foreign']) {
+        insert.run(key(name), name, 'peer-collab', 1)
+      }
+      insert.run(key('direct'), 'shared', 'peer-collab', 1)
+      insert.run(key('shadow'), 'shared', 'peer-collab', 1)
       insert.run(key('mentioned'), 'mentioned', 'mention', 1)
       insert.run(key('heard'), 'heard', 'listener', 0)
       insert.run(key('answered'), 'answered', 'listener', 1)
       insert.run(key('created'), 'created', 'schedule', null)
-      legacy.prepare('INSERT INTO binding_aliases VALUES (?, ?)').run(alias, key('sent'))
+      const addAlias = legacy.prepare('INSERT INTO binding_aliases VALUES (?, ?)')
+      addAlias.run(alias, key('sent'))
+      addAlias.run(key('direct'), key('shadow'))
+      const foreignAlias = 'cli_b:oc_team:omt_native'
+      addAlias.run(foreignAlias, key('foreign'))
       const audit = legacy.prepare(`INSERT INTO audit_events
         (id, timestamp_ms, bot_id, chat_id, route_key, session_id, trace_id, kind, summary)
         VALUES (?, 150, ?, 'oc_team', ?, ?, ?, 'reply', 'ok')`)
@@ -985,15 +1012,18 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       audit.run('two', 'beta', key('other'), 'other', 'tr_other')
       audit.run('three', 'alpha', key('outbound'), 'outbound', null)
       audit.run('four', 'alpha', key('silent'), 'other', 'tr_wrong_session')
+      audit.run('five', 'alpha', key('direct'), 'shared', 'tr_direct')
+      audit.run('six', 'alpha', foreignAlias, 'foreign', 'tr_foreign')
+      audit.run('seven', 'alpha', key('blank'), 'blank', ' \t\n')
     } finally {
       legacy.close()
     }
     const store = new LarkBridgeStore(dir)
     try {
-      for (const name of ['silent', 'other', 'outbound', 'mentioned', 'heard']) {
+      for (const name of ['silent', 'other', 'outbound', 'mentioned', 'heard', 'shadow', 'foreign', 'blank']) {
         expect(store.getBinding(key(name))?.threadReplyConfirmed).toBeFalsy()
       }
-      for (const name of ['sent', 'answered', 'created']) {
+      for (const name of ['sent', 'answered', 'created', 'direct']) {
         expect(store.getBinding(key(name))?.threadReplyConfirmed).toBe(true)
       }
       const prior = store.getBinding(alias)!

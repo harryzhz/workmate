@@ -11,14 +11,20 @@ export const THREAD_PARTICIPATION_MIGRATION: SqlMigration = {
     WHERE coalesce(b.chat_type, 'group') = 'group' AND b.trigger <> 'p2p'
       AND (b.trigger IN ('schedule', 'reminder')
         OR (b.trigger = 'listener' AND b.has_replied = 1)
-        OR EXISTS (
-          SELECT 1 FROM audit_events e
-          WHERE e.bot_id = b.bot_id AND e.chat_id = b.chat_id AND e.session_id = b.session_id
-            AND e.kind = 'reply' AND e.trace_id <> '' AND e.timestamp_ms >= b.created_at_ms
-            AND (e.route_key = b.route_key OR EXISTS (
-              SELECT 1 FROM binding_aliases a
-              WHERE a.alias_route_key = e.route_key AND a.primary_route_key = b.route_key
-            ))
+        -- Keep the audit scan outside the binding loop, even for a single busy bot.
+        OR b.rowid IN (
+          SELECT hit.rowid FROM audit_events e
+          CROSS JOIN session_bindings hit INDEXED BY idx_bindings_session
+          WHERE e.kind = 'reply' AND e.session_id <> ''
+            AND trim(e.trace_id, char(9, 10, 11, 12, 13, 32)) <> ''
+            AND hit.session_id = e.session_id AND hit.bot_id = e.bot_id AND hit.chat_id = e.chat_id
+            AND e.timestamp_ms >= hit.created_at_ms
+            AND instr(e.route_key, hit.lark_app_id || ':' || hit.chat_id || ':') = 1
+            -- Resolve direct routes before aliases, as RuntimeRepo.resolvePrimaryRouteKey does.
+            AND hit.route_key = coalesce(
+              (SELECT d.route_key FROM session_bindings d WHERE d.route_key = e.route_key),
+              (SELECT a.primary_route_key FROM binding_aliases a WHERE a.alias_route_key = e.route_key)
+            )
         ));
   `,
 }
