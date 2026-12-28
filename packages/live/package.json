@@ -1,6 +1,6 @@
 {
   "name": "@workmate/live",
-  "version": "0.1.166",
+  "version": "0.1.167",
   "private": true,
   "sideEffects": false,
   "type": "module",
