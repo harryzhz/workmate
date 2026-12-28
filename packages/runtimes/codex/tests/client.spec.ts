@@ -87,6 +87,72 @@ describe('Codex terminal notifications', () => {
     expect(await finish(method, undefined)).toMatchObject({ status: 'failed', errorMessage: '运行时执行失败' })
   })
 
+  describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s error boundaries', method => {
+    it.each([
+      'Incorrect API key provided: HIDDEN_VALUE. Check the settings.',
+      'Invalid API key HIDDEN_VALUE', 'API Key：HIDDEN_VALUE', '授权失败，密钥为 HIDDEN_VALUE',
+      'Invalid input. The access token is HIDDEN_VALUE', 'Invalid input. Client secret was HIDDEN_VALUE',
+      'Invalid input; additional details: HIDDEN_VALUE', 'Invalid input. Stack trace: HIDDEN_VALUE',
+      'User supplied HIDDEN_VALUE as the API key', 'access_token_HIDDEN_VALUE', 'client_secret_HIDDEN_VALUE',
+    ])('drops credential descriptions and diagnostics %#', async message => {
+      const error = { status: 401, message, code: 'access_token_HIDDEN_CODE', type: 'client_secret_HIDDEN_TYPE' }
+      const { errorMessage } = await finish(method, error)
+      expect(errorMessage).toContain('HTTP 401')
+      expect(errorMessage).not.toContain('HIDDEN')
+    })
+
+    it('keeps only recognized categories even when a sibling looks like a public identifier', async () => {
+      const error = { code: 'arbitrary_identifier', type: 'InvalidParameter', message: 'Invalid input' }
+      expect((await finish(method, error)).errorMessage).toBe('InvalidParameter · Invalid input')
+      const network = { code: 'ECONNRESET', message: 'connection reset' }
+      expect((await finish(method, network)).errorMessage).toBe('ECONNRESET · connection reset')
+    })
+
+    it.each([
+      { model: 'demo', messages: [] }, { role: 'user', content: 'hidden' }, { input: 'hidden' },
+      { prompt: 'hidden' }, { contents: [] }, { tools: [] },
+    ])('does not read status, category or message from a request copy %#', async fields => {
+      const request = { ...fields, status: 429, code: 'BadInput', message: 'hidden', error: { message: 'hidden' } }
+      const error = { message: 'HTTP 400 Bad Request: ' + JSON.stringify(request) }
+      expect((await finish(method, error)).errorMessage).toBe('HTTP 400')
+    })
+
+    it.each([
+      'Invalid input. Request: hidden', 'Invalid input Request：hidden', 'Invalid input，请求体：hidden',
+      'Invalid input; request body was hidden', 'Invalid input; request payload: hidden', 'Invalid input. Request body: {"message":"hidden"}',
+    ])('keeps the reason before an inline request %#', async text => {
+      expect((await finish(method, text)).errorMessage).toMatch(/^Invalid input\.?$/)
+    })
+
+    it.each([
+      'Invalid request: field X is required', 'Invalid value for messages[3].role',
+      'Token limit exceeded', 'request timed out',
+    ])('keeps a safe validation or network reason %#', async message => {
+      expect((await finish(method, { message })).errorMessage).toBe(message)
+    })
+
+    it.each([
+      [{ status: 400, code: 'INVALID_ARGUMENT' }, 'request timed out', 'HTTP 400 · INVALID_ARGUMENT'],
+      [{ code: 'InvalidParameter' }, 'request timed out', 'InvalidParameter'],
+      [{ status: 429 }, 'throttled', 'HTTP 429'],
+      [{ status: 503 }, 'upstream rejected', 'HTTP 503'],
+    ] as const)('reads nested classification independently of the reason %#', async (error, message, prefix) => {
+      const result = await finish(method, { message: JSON.stringify({ error, message }) })
+      expect(result.errorMessage).toBe(prefix + ' · ' + message)
+    })
+
+    it('keeps conflicting HTTP signals and prefers the specific inner reason', async () => {
+      const result = await finish(method, {
+        status: 503, message: 'HTTP 400 Bad Request: {"error":{"message":"Invalid input"}}',
+      })
+      expect(result.errorMessage).toContain('HTTP 400')
+      expect(result.errorMessage).toContain('HTTP 503')
+      expect(result.errorMessage).toContain('Invalid input')
+      const nested = { statusCode: 400, message: 'bad request', error: { message: 'Invalid role' } }
+      expect((await finish(method, nested)).errorMessage).toBe('HTTP 400 · Invalid role')
+    })
+  })
+
   it('keeps trustworthy status and category fields across JSON layers', async () => {
     const error = {
       codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } },

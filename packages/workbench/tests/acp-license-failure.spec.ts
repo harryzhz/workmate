@@ -1,13 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
-import type { Agent, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createUserMessage, type ContentBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { ExternalAgent } from '../../runtimes/plugin/src/external-agent.js'
 import type { AcpRuntimePool, OpenedPooledSession } from '../../runtimes/plugin/src/runtime/acp-pool.js'
 import { createAcpRuntime } from '../../runtimes/plugin/src/runtime/acp-runtime.js'
 import { resolveRuntimeSpecs } from '../../runtimes/plugin/src/runtime/config.js'
@@ -15,41 +9,11 @@ import { licenseBanner } from '../../runtimes/plugin/tests/fixtures/acp-license.
 import { DreamingService } from '../src/dreaming-service.js'
 import { MemoryService } from '../src/memory-service.js'
 import { ProactiveReminderService } from '../src/reminder-service.js'
-import type { RuntimeCatalog } from '../src/runtime-catalog.js'
 import { ScheduleNotifier } from '../src/schedule-notifier.js'
-import { LarkBridgeStore } from '../src/store.js'
-import { runTurnAndCollectReply } from '../src/turn-runner.js'
-import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import type { LarkBridgeStore } from '../src/store.js'
+import { setupAutomationHost } from './automation-host-fixture.js'
 
 function setupAutomation(failAt = 1) {
-  const dataDir = mkdtempSync(join(tmpdir(), 'acp-license-'))
-  const ctx = new Context()
-  const sessions = new SessionStore(ctx)
-  const store = new LarkBridgeStore(dataDir)
-  onTestFinished(async () => {
-    await ctx.fiber.dispose()
-    store.close()
-    rmSync(dataDir, { recursive: true, force: true })
-  })
-  store.upsertBot({
-    id: 'demo',
-    name: 'Demo',
-    enabled: true,
-    larkAppId: 'cli_demo',
-    larkAppSecret: 'sec_test',
-    defaultWorkingDir: dataDir,
-    experimental: {
-      dreaming: {
-        enabled: true,
-        minNewSessions: 1,
-        maxSessionsPerRun: 0,
-        deepConsolidation: true,
-        maxRemindersPerRun: 1,
-      },
-      proactive: { remindersEnabled: true, reminderCreationMode: 'silent' },
-    },
-  })
-
   // Script the transport, keeping the real driver, agent, session events and collectors.
   let turns = 0
   const runTurn: OpenedPooledSession['handle']['runTurn'] = async (_prompt, handlers) => {
@@ -59,7 +23,7 @@ function setupAutomation(failAt = 1) {
     return { text, stopReason: 'end_turn' }
   }
   const spec = resolveRuntimeSpecs([]).find((s) => s.id === 'agy')!
-  const runtime = createAcpRuntime(spec, {
+  const fixture = setupAutomationHost(dataDir => createAcpRuntime(spec, {
     pool: {
       openSession: async () => ({
         appDataDir: dataDir,
@@ -67,53 +31,8 @@ function setupAutomation(failAt = 1) {
         handle: { sessionId: 'demo-acp', isOpen: true, runTurn },
       }),
     } as unknown as AcpRuntimePool,
-  })
-  const create = createAgentFactory(ctx, sessions, dataDir, runtime)
-  ctx.provide('agents')
-  ctx.set('agents', { create } as never)
-  const host = {
-    ctx,
-    store,
-    dataDir,
-    runtimes: {
-      resolveAgentLaunch: async () => ({ model: 'demo-model', mountPreset: vi.fn() }),
-    } as unknown as RuntimeCatalog,
-    workspaces: {
-      attachSession: vi.fn(), archiveSession: vi.fn(async () => true),
-    } as unknown as WorkspaceGrouping,
-    runTurn: (agent: Agent, content: ContentBlock[]) => runTurnAndCollectReply(ctx, agent, content),
-  }
-  return { host, create, sessions, turns: () => turns }
-}
-
-function createAgentFactory(
-  ctx: Context,
-  sessions: SessionStore,
-  dataDir: string,
-  runtime: ReturnType<typeof createAcpRuntime>,
-) {
-  return async ({ sessionId, setup }: CreateAgentOptions) => {
-    const session = sessions.create(sessionId, { meta: { cwd: dataDir } })
-    const inbox = { 'next-turn': [] as UserMessage[], 'next-step': [] as UserMessage[] }
-    const off = ctx.on('session/event', (source, event) => {
-      if (source !== session || event.type !== 'agent/inbox/spliced') return
-      const { target, start, removedCount, inserted } = event.data
-      inbox[target].splice(start, removedCount ?? 0, ...inserted)
-    }, { global: true })
-    const agent = new ExternalAgent({
-      rootCtx: ctx, id: session.id, session, runtime, lastTurn: 0, idleEvictMs: 0,
-      options: { provider: runtime.providerId, model: 'demo-model' },
-      projections: { inbox: () => inbox, modelSelection: () => ({ lastUsed: null, pending: null }) },
-    })
-    await setup?.(agent.ctx, agent)
-    return {
-      agent,
-      dispose: async () => {
-        off()
-        await agent.disposeExternal()
-      },
-    }
-  }
+  }))
+  return { ...fixture, turns: () => turns }
 }
 
 function expectOneFailure(store: LarkBridgeStore) {

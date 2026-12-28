@@ -120,40 +120,6 @@ function createFakeRootCtx(): Context {
 }
 
 describe('ExternalAgent model persistence and profile fallback on cold resume', () => {
-  it('records a single sanitized Codex failure in the session', async () => {
-    const spec = resolveRuntimeSpecs([]).find(s => s.id === 'codex')!
-    const script = join(makeTempDir('turn-error-'), 'app-server.cjs')
-    writeFileSync(script, `
-      const send = message => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }))
-      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
-        const { id, method } = JSON.parse(line)
-        if (id === undefined) return
-        send({ id, result: { thread: { id: 'test-thread' }, turn: { id: 'test-turn' } } })
-        if (method !== 'turn/start') return
-        const message = JSON.stringify({ error: { code: 'InvalidParameter', message: 'Invalid input' } })
-        const error = { status: 400, message, additionalDetails: 'PRIVATE_DETAILS' }
-        send({ method: 'turn/completed', params: { turn: { status: 'failed', error } } })
-      })
-    `)
-    const runtime = createCodexRuntime({ ...spec, command: process.execPath, commandCandidates: [], args: [script] })
-    const mem = createMemorySession('session-error', runtime.id)
-    const agent = new ExternalAgent({
-      rootCtx: createFakeRootCtx(), id: mem.session.id, runtime, idleEvictMs: 0,
-      options: { provider: runtime.providerId, model: spec.defaultModel },
-      session: mem.session, projections: mem.projections, lastTurn: 0,
-    })
-    try {
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'test' }] }))
-      await agent.whenIdle()
-      expect(mem.events.filter(e => e.type === 'turn/end')).toMatchObject([{
-        data: { reason: { kind: 'error', error: { message: 'HTTP 400 · InvalidParameter · Invalid input' } } },
-      }])
-      expect(JSON.stringify(mem.events)).not.toContain('PRIVATE_DETAILS')
-    } finally {
-      await agent.disposeExternal()
-    }
-  })
-
   it('propagates only explicit GPT effort disablement through the agent and Codex driver', async () => {
     const runtime = createCodexRuntime(resolveRuntimeSpecs([]).find((s) => s.id === 'codex')!)
     const mem = createMemorySession('session-refresh', runtime.id)
