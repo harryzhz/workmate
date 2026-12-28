@@ -44,6 +44,28 @@ describe('process-local page preview hub', () => {
     hub.dispose()
   })
 
+  it('retains the last verified frame across CSS budget exhaustion and still honors revocation', () => {
+    const hub = new LiveStreamHub()
+    const key = hub.open(new AbortController().signal)!
+    const listener = vi.fn()
+    hub.subscribe(key, listener, new AbortController().signal)
+    const rule = '#a:checked~output{display:block}'
+    const first = header + '<style>' + rule.repeat(80) + '</style><section><input type="radio" id="a" name="x">' +
+      '<output>当前值</output></section>'
+    hub.frame(key, first)
+    const held = hub.snapshot(key)
+    expect(held?.markup).toContain('当前值')
+    const dense = first + '<div>' + '<i></i>'.repeat(1400) + '</div>'
+    hub.frame(key, dense)
+    hub.frame(key, dense + '\n```')
+    expect(hub.snapshot(key)).toBe(held)
+    expect(listener).toHaveBeenCalledTimes(2)
+    hub.frame(key, dense + '<input onclick="bad()">')
+    expect(listener).toHaveBeenLastCalledWith({ type: 'revoke' })
+    expect(hub.snapshot(key)).toBeUndefined()
+    hub.dispose()
+  })
+
   it('clears a corrected block that no longer includes the page', () => {
     const hub = new LiveStreamHub()
     const key = hub.open(new AbortController().signal)!

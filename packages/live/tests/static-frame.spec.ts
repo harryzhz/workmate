@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { MAX_PAGE_BYTES, MAX_PROGRAM_ANSWER } from '../src/index.js'
-import { compilePage, readStaticFrame } from '../src/sandbox.js'
+import { checkPage, compilePage, readStaticFrame } from '../src/sandbox.js'
 import { compileStreamingPage } from '../src/stream-page.js'
 
 const frame = { kind: 'streaming', markup: '<p>静态预览</p>', styles: 'p{color:var(--wm-ink)}', hasScriptPending: false }
@@ -96,7 +96,7 @@ it('retains public markup and all published controls when preview feedback is wi
   expect(draft(html)).toContain('disabled')
   expect(draft(html)).toContain('公开示例')
   const result = compileStreamingPage(prefix + html + '\n```')
-  if (result?.kind !== 'complete') throw Error('Expected a complete page')
+  if (result?.kind !== 'complete' || !result.preview) throw Error('Expected a complete page with preview')
   expect(result.preview.markup).toBe(draft(html))
   expect(result.markup).not.toContain('disabled')
 })
@@ -118,7 +118,7 @@ it('keeps script-only selects at their initial value until the authorized page c
   const source = '<section>' + dropdown + details + '</section>'
   const script = '<script>document.querySelector("select").onchange=()=>{document.querySelector("output").textContent="更新"}</script>'
   const result = compileStreamingPage(prefix + source + script + '\n```')
-  if (result?.kind !== 'complete') throw Error('Expected a complete page')
+  if (result?.kind !== 'complete' || !result.preview) throw Error('Expected a complete page with preview')
   expect(draft(source)).toContain('disabled')
   expect(result.preview.markup).toBe(draft(source))
   expect(result.markup).not.toContain('disabled')
@@ -135,8 +135,9 @@ it('only enables the closed dropdown with a matching local option and a reachabl
   expect(draft(dropdownCss.replace('~', '+') + body.replace(details, '<i>说明</i>' + details))).toContain('<select id="kind" disabled')
 })
 
-const selectStyle = '<style>#kind:has(option[value="one"]:checked)+#low,' +
-  '#kind:has(option[value="more"]:checked)~#high{display:block}</style>'
+const selectRules = '#kind:has(option[value="one"]:checked)+#low,' +
+  '#kind:has(option[value="more"]:checked)~#high{display:block}'
+const selectStyle = '<style>' + selectRules + '</style>'
 const results = '<output id="low">已完成 25%</output><output id="high">已完成 65%</output>'
 const facts = '<small>任务总量 100 MB</small><small id="unit">百分比</small><output for="kind">单位 1%</output>'
 const more = '<section><input id="later" type="radio" name="trip"><label for="later">其它</label>' +
@@ -155,7 +156,7 @@ it.each(['small', 'output'])('defers only the %s auxiliary reading of a working 
   expect(draft(panel.replace(selectStyle, ''))).toContain(slot)
   expect(draft(panel.replace('value="more">', 'value="other">').replace('value="one">', 'value="none">'))).toContain(slot)
   const full = compileStreamingPage(prefix + source + '\n```')
-  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  if (full?.kind !== 'complete' || !full.preview) throw Error('Expected a complete page with preview')
   expect(readStaticFrame(full.preview)?.markup).toBe(markup)
   expect(full.markup).toContain(slot)
 })
@@ -172,7 +173,7 @@ it.each(['trip', 'other'])('keeps radio results and facts through an appended %s
     expect(markup.match(/<input[^>]* disabled/g)).toHaveLength(name === 'trip' ? 3 : 1)
   }
   const full = compileStreamingPage(prefix + original + extra + '\n```')
-  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  if (full?.kind !== 'complete' || !full.preview) throw Error('Expected a complete page with preview')
   expect(readStaticFrame(full.preview)?.markup).toBe(draft(original + extra))
   expect(full.preview.markup).toContain('文件大小 128 MB')
   expect(full.markup).toContain('多 12 分钟')
@@ -196,4 +197,73 @@ it('leaves independent numbers alone in a radio block that cannot be edited even
   const source = choices.replace('id="far"', 'id="far" disabled')
   expect(draft(source + more)).toContain('多 12 分钟')
   expect(draft(source + more).match(/<input[^>]* disabled/g)).toHaveLength(3)
+})
+
+const hours = Array.from({ length: 24 }, (_, i) => i)
+const hourRules = hours.map(i => '#h' + i + ':checked~#v' + i + '{display:block}').join('')
+const hourPanel = '<section>' + hours.map(i =>
+  '<input type="radio" name="hour" id="h' + i + '"' + (i ? '' : ' checked') + '><label for="h' + i + '">' + i + '</label>',
+).join('') + hours.map(i => '<small id="v' + i + '">' + i + ' 时</small>').join('') + '</section>'
+const progressRadios = '<input type="radio" name="step" id="start" checked><label for="start">起始</label>' +
+  '<input type="radio" name="step" id="now"><label for="now">当前</label>'
+const progressRules = '#start:checked~#low,#now:checked~#high{display:block}'
+
+it.each([
+  ['select', 'first'], ['select', 'last'], ['radio', 'first'], ['radio', 'last'],
+])('preserves %s results with the feedback rules %s as a dense chart grows', (type, order) => {
+  const select = type === 'select'
+  const rules = select ? selectRules : progressRules
+  const css = '<style>' + (order === 'first' ? rules + hourRules : hourRules + rules) + '</style>'
+  const main = '<section>' + (select ? dropdown : progressRadios) + results +
+    '<small id="left">剩余 <b id="pending">75</b>%</small>' + facts + '</section>'
+  const start = css + main + hourPanel + '<div>'
+  const count = (draft(start).match(/<[a-z]/g) ?? []).length + 1
+  const frame = (size: number) => start + '<i></i>'.repeat(size - count)
+  const source = frame(1501) + '</div>'
+  const verify = (markup: string) => {
+    expect(markup).toContain(results)
+    expect(markup).toContain('<b id="pending"></b>')
+    expect(markup).toContain(facts)
+    expect(markup).toContain('<small id="v23">23 时</small>')
+  }
+  for (const size of [1260, 1261, 1501]) verify(draft(frame(size)))
+  const full = compileStreamingPage(prefix + source + '\n```')
+  if (full?.kind !== 'complete' || !full.preview) throw Error('Expected pending preview')
+  expect(readStaticFrame(full.preview)).toEqual(full.preview)
+  verify(full.preview.markup)
+  expect(full.markup).toContain('<b id="pending">75</b>')
+})
+
+it('withholds an inconclusive frame instead of using partial matches, without rejecting its final page', () => {
+  const panel = '<section>' + dropdown + results + '<small id="left">剩余 75%</small></section>'
+  const wideRules = '#kind:has(option[value="one"]:checked)~output{display:block}'.repeat(80)
+  const html = selectStyle + panel + '<style>' + wideRules + '</style><div>' + '<i></i>'.repeat(1400) + '</div>'
+  expect(draft(selectStyle + panel)).not.toContain('剩余 75%')
+  expect(compileStreamingPage(prefix + html)).toBeUndefined()
+  const full = compileStreamingPage(prefix + html + '\n```')
+  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  expect(full.preview).toBeUndefined()
+  expect(readStaticFrame({ ...frame, styles: wideRules, markup: panel + '<div>' + '<i></i>'.repeat(1400) + '</div>' })).toBeUndefined()
+  expect(full.markup).toContain(results)
+  expect(full.markup).toContain('剩余 75%')
+  expect(compileStreamingPage(prefix + html + '<input onclick="bad()">')).toEqual({ kind: 'rejected' })
+})
+
+it('keeps sibling order and parent checks when looking up a result by ID', () => {
+  const style = '<style>' + progressRules + '</style>'
+  const high = '<output id="high">65%</output>'
+  const low = '<output id="low">25%</output>'
+  const reversed = '<section>' + high + progressRadios + low + '</section>'
+  const unrelated = '<section>' + progressRadios + low + '</section><aside>' + high + '</aside>'
+  for (const source of [reversed, unrelated]) {
+    expect(draft(style + source).match(/<input[^>]* disabled/g)).toHaveLength(2)
+  }
+})
+
+it('does not extend the publication budget for a late matching selector', () => {
+  const invalid = '#missing:checked~#low{display:block}'.repeat(60)
+  const body = '<section>' + progressRadios + results + '</section><div>' + '<i></i>'.repeat(1400) + '</div>'
+  const html = '<style>' + invalid + progressRules + '</style>' + body
+  expect(checkPage(html)).toEqual({ ok: false, reason: 'inactive' })
+  expect(checkPage('<style>' + progressRules + invalid + '</style>' + body).ok).toBe(true)
 })

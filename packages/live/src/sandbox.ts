@@ -256,7 +256,9 @@ export function compilePageSource(raw: string, complete: boolean, privacy: (text
 }
 
 function staticFrame(result: Approved) {
-  const { disabled, pending } = previewControls(result.roots, result.styles)
+  const controls = previewControls(result.roots, result.styles)
+  if (!controls) return
+  const { disabled, pending } = controls
   const previewAdapter: typeof defaultTreeAdapter = {
     ...defaultTreeAdapter,
     getAttrList(node) {

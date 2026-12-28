@@ -59,7 +59,7 @@ function controls(elements: Element[]) {
     if (name.startsWith('focus')) return /^(?:button|input|select|textarea)$/.test(el.tagName) || attr(el, 'tabindex') !== undefined
     return /^(?:input|select|textarea)$/.test(el.tagName) && attr(el, 'readonly') === undefined
   }
-  return { usable, labeled, duplicates }
+  return { usable, labeled, duplicates, ids }
 }
 
 // Match only simple local selectors. Unsupported syntax cannot establish an interaction.
@@ -147,18 +147,47 @@ function descendants(roots: Tree.ChildNode[]) {
   return elements
 }
 
-function* interactions(elements: Element[], styles: string[], usable = controls(elements).usable) {
-  // Bound selector work independently of the page source and DOM limits.
+const checkedId = /^(?:input)?#([a-z][\w-]{0,47}):checked$/i
+
+// Preview rules start at a choice control. A unique ID following ~ needs
+// only the trigger and the target, in document order. Keep the full list for
+// + (adjacency), ambiguous IDs and other selectors. Publication uses no index.
+function choiceCandidates(elements: Element[], { ids, duplicates }: ReturnType<typeof controls>) {
+  // Include options in the cost of :has(), even though only the select triggers it.
+  const inputs = elements.filter(el => el.tagName === 'input' || el.tagName === 'select' || el.tagName === 'option')
+  const order = new Map(elements.map((el, index) => [el, index]))
+  return (part: string, join: string, previous: Set<Element>) => {
+    if (!join) {
+      const id = checkedId.exec(part)?.[1]
+      if (!id || duplicates.has(id)) return inputs
+      const input = ids.get(id)
+      return input ? [input] : []
+    }
+    if (join !== '~' || previous.size !== 1 || !/^#[\w-]+$/.test(part)) return elements
+    const id = part.slice(1)
+    if (duplicates.has(id)) return elements
+    const target = ids.get(id)
+    const trigger = previous.values().next().value!
+    return target && order.get(trigger)! < order.get(target)! ? [trigger, target] : []
+  }
+}
+
+function* interactions(elements: Element[], styles: string[], usable = controls(elements).usable,
+  candidates?: ReturnType<typeof choiceCandidates>) {
+  // Charge every inspected candidate against one shared per-frame budget.
   let budget = 65536
   for (const parts of selectors(styles)) {
+    if (candidates && (!['+', '~'].includes(parts[1]!) || !/:checked\b/i.test(parts[0]!))) continue
     let matches = new Set<Element>()
     let triggers = matches
     for (let j = 0; j < parts.length; j += 2) {
-      budget -= elements.length
-      if (budget < 0) return
-      const match = part(parts[j]!, usable, elements)
+      const join = parts[j - 1] ?? ''
+      const scope = candidates ? candidates(parts[j]!, join, matches) : elements
+      budget -= scope.length
+      if (budget < 0) return 'exhausted' as const
+      const match = part(parts[j]!, usable, scope)
       if (!match) { matches.clear(); break }
-      matches = follow(elements, matches, parts[j - 1] ?? '', match)
+      matches = follow(scope, matches, join, match)
       if (!matches.size) break
       if (j === 0) triggers = matches
     }
@@ -181,15 +210,23 @@ function collectDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacen
     targets.set(node, '')
     panels.add(panel)
   }
+  const register = (node: Element, panel: Element) => {
+    const id = attr(node, 'id')
+    if (node.tagName === 'select' && id && !duplicates.has(id)) dropdowns.set(node, panel)
+  }
+  // With a single trigger the sibling relation was already proven by follow.
+  if (triggers.size === 1) {
+    const select = triggers.values().next().value!
+    const panel = parent(select)
+    if (panel && panels.has(panel)) register(select, panel)
+    return
+  }
   for (const panel of panels) {
     let result = false
     for (let i = panel.childNodes.length - 1; i >= 0; i--) {
       const node = panel.childNodes[i]!
       if (!isElement(node)) continue
-      if (result && node.tagName === 'select' && triggers.has(node)) {
-        const id = attr(node, 'id')
-        if (id && !duplicates.has(id)) dropdowns.set(node, panel)
-      }
+      if (result && triggers.has(node)) register(node, panel)
       result = (result && !adjacent) || (matches.has(node) && targets.has(node))
     }
   }
@@ -198,20 +235,23 @@ function collectDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacen
 // An option needs a distinct, non-empty result. The publication gate still
 // accepts other CSS interactions, including ones unsuitable for a partial page.
 function choiceResults(elements: Element[], styles: string[]) {
-  const { usable, labeled, duplicates } = controls(elements)
+  const indexed = controls(elements)
+  const { usable, labeled, duplicates } = indexed
   const targets = new Map<Element, string>()
   const dropdowns = new Map<Element, Element>()
   // A serialized draft may already have disabled its radios. Their :checked
   // CSS still renders a result, even though the selection cannot be edited.
   const matchesState: typeof usable = (el, name, option) => usable(el, name, option) ||
     (name === 'checked' && !option && el.tagName === 'input' && attr(el, 'type')?.toLowerCase() === 'radio')
-  for (const { parts, matches, triggers } of interactions(elements, styles, matchesState)) {
-    if (!['+', '~'].includes(parts[1]!)) continue
+  const scan = interactions(elements, styles, matchesState, choiceCandidates(elements, indexed))
+  let step = scan.next()
+  for (; !step.done; step = scan.next()) {
+    const { parts, matches, triggers } = step.value
     if (parts.length === 3 && /:has\(option\b[^()]*:checked\b/i.test(parts[0]!)) {
       collectDropdowns(triggers, matches, parts[1] === '+', duplicates, dropdowns, targets)
       continue
     }
-    const id = /^(?:input)?#([a-z][\w-]{0,47}):checked$/i.exec(parts[0]!)?.[1]
+    const id = checkedId.exec(parts[0]!)?.[1]
     if (!id) continue
     for (const node of matches) {
       if (node.tagName === 'label' || ancestor(node, el => el.tagName === 'label' || hidden(el))) continue
@@ -219,6 +259,8 @@ function choiceResults(elements: Element[], styles: string[]) {
       targets.set(node, previous === undefined || previous === id ? id : '')
     }
   }
+  // A partial target set cannot prove which numbers are safe to suppress.
+  if (step.value === 'exhausted') return
   const ready = new Set<string>()
   for (const [node, id] of targets) {
     if (id && !hidden(node) && hasContent(node)) ready.add(id)
@@ -230,7 +272,9 @@ type RadioGroups = Map<string, Map<Element | undefined, Element[]>>
 
 function enableChoices(elements: Element[], styles: string[], groups: RadioGroups,
   disabled: Set<Element>, panels: Set<Element>) {
-  const { targets, ready, labeled, duplicates, dropdowns, usable } = choiceResults(elements, styles)
+  const choices = choiceResults(elements, styles)
+  if (!choices) return
+  const { targets, ready, labeled, duplicates, dropdowns, usable } = choices
   for (const [select, panel] of dropdowns) {
     panels.add(panel)
     disabled.delete(select)
@@ -281,7 +325,12 @@ function auxiliaryText(node: Element, results?: Map<Element, string>) {
   return inline(node) && text.some(child => /[0-9]/.test(child.value)) ? text : []
 }
 
-export function previewControls(roots: Tree.ChildNode[], styles: string[]): { disabled: Set<Element>; pending: Set<Tree.TextNode> } {
+interface PreviewControls {
+  disabled: Set<Element>
+  pending: Set<Tree.TextNode>
+}
+
+export function previewControls(roots: Tree.ChildNode[], styles: string[]): PreviewControls | undefined {
   const disabled = new Set<Element>()
   const pending = new Set<Tree.TextNode>()
   const groups: RadioGroups = new Map()
@@ -308,8 +357,11 @@ export function previewControls(roots: Tree.ChildNode[], styles: string[]): { di
     byPanel.set(panel, options)
     groups.set(name, byPanel)
   }
-  const results = disabled.size > 0 && styles.some(css => state.test(css))
-    ? enableChoices(elements, styles, groups, disabled, panels) : undefined
+  let results: Map<Element, string> | undefined
+  if (disabled.size > 0 && styles.some(css => state.test(css))) {
+    results = enableChoices(elements, styles, groups, disabled, panels)
+    if (!results) return
+  }
 
   // Named auxiliary numeric slots are filled by the final script. Leave
   // units, CSS-driven results and directly associated outputs untouched.

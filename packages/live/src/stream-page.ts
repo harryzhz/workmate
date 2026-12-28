@@ -7,7 +7,8 @@ export function readStreamingPage(raw: string) {
   if (result !== 'rejected') return result
 }
 
-// Undefined is transient. Only a rejected result invalidates an earlier frame.
+// Undefined (including a missing preview on a complete fence) keeps the last
+// verified frame. Only a rejected result invalidates it within this page.
 export function compileStreamingPage(raw: string, privacy?: (text: string) => boolean) {
   const page = inspectPageFence(raw)
   if (!page) return

@@ -148,7 +148,7 @@ it('keeps range edits local across chunks and recomputes all readings on authori
   resize(230)
   send(draft(meter + '<p>继续生成</p>'))
   const result = compileStreamingPage(streamPrefix + source + '\n```')
-  if (result?.kind !== 'complete') throw Error('Expected a compiled page')
+  if (result?.kind !== 'complete' || !result.preview) throw Error('Expected a compiled page with preview')
   send(result.preview)
   expect(doc.querySelector('input')).toBe(input)
   expect(input.value).toBe('41')
@@ -309,7 +309,7 @@ it('retains the edited radio when a later namesake disables the group until auth
   selected.checked = true
   selected.dispatchEvent(new win.Event('change', { bubbles: true }))
   const full = compileStreamingPage(streamPrefix + source + '\n```')
-  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  if (full?.kind !== 'complete' || !full.preview) throw Error('Expected a complete page with preview')
   for (const frame of [draft(start + extra), full.preview]) {
     send(frame)
     expect(doc.getElementById('b')).toBe(selected)
