@@ -74,6 +74,25 @@ const unauthorized = 'HTTP 401 Unauthorized.'
 const serverResponse = "Server's response: " + unauthorized
 const hangUp = { message: 'socket hang up' }
 
+const headerErrors = [
+  { prefix: 'Request timed out', status: 'scheduled', expected: 'Timed out' },
+  { prefix: 'HTTP 429 Too Many Requests', status: 'scheduled', expected: 'HTTP 429 · Too Many Requests' },
+  { prefix: 'Permission denied', status: 'archived', expected: 'Permission denied · socket hang up' },
+  { prefix: 'HTTP 401 Unauthorized', status: 'archived', expected: 'HTTP 401 · socket hang up' },
+].flatMap(({ prefix, status, expected }) => {
+  const suffixes = [basicHeader, header].flatMap(auth => [' ' + auth, ' (' + auth + ')', ' ( ' + auth + ')'])
+  // Change only the spacing after the delimiter. A conflicting status in the payload must stay inert.
+  if (!prefix.startsWith('HTTP')) {
+    const fake = status === 'scheduled' ? ' HTTP 401 Unauthorized' : ' HTTP 503 Service Unavailable'
+    for (const space of ['', ' ']) suffixes.push(',' + space + header + fake, ';' + space + basicHeader + fake)
+  }
+  return suffixes.map(suffix => {
+    const message = prefix + suffix
+    const error = status === 'scheduled' ? { message } : nested(hangUp, message)
+    return { source: prefix + ' before authorization', status, error, expected }
+  })
+})
+
 const transportErrors = [
   { code: 400, phrase: 'Bad Request', detail: 'Invalid value "SENSITIVE_EXAMPLE" for API key.', status: 'archived' },
   { code: 401, phrase: 'Unauthorized', detail: 'The access token has expired.', status: 'archived' },
@@ -145,6 +164,7 @@ const privateValues = [
   const dotted = word + '.SENSITIVE_PRIMARY'
   return [
     dotted, 'The string ' + dotted, '"' + dotted + '"', 'SENSITIVE_PRIMARY.' + word,
+    'The string ' + word + '.Authorization.SENSITIVE_SUBJECT', word + ':authorization:SENSITIVE_SUBJECT',
     code + '.SENSITIVE_PRIMARY', 'SENSITIVE_PRIMARY.' + code,
     ...['NEUTRAL', ...paired].map(prefix => prefix + '.SENSITIVE_SPECIMEN'),
     ...['NEUTRAL', 'Basic', 'Bearer'].flatMap(scheme => {
@@ -282,7 +302,7 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     expect((await attempt()).result).toMatchObject({ status: 'archived', resolution: 'error', retryCount: 1 })
   })
 
-  it.each([...transportErrors, ...privateErrors])('keeps only trusted signals for $source %#', async ({ error, status, expected }) => {
+  it.each([...transportErrors, ...headerErrors, ...privateErrors])('keeps only trusted signals for $source %#', async ({ error, status, expected }) => {
     const { attempt } = await setupReminder(method, error)
     const { result, summary } = await attempt()
     expect(result.status).toBe(status)

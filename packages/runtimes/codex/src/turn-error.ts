@@ -10,6 +10,9 @@ const HTTP_PREFIX = /^(?:(?:(?:unexpected|request +failed +with) +)?(?:http(?:\/
 const REQUEST_FIELDS = ['messages', 'input', 'inputs', 'prompt', 'instructions', 'tools', 'contents', 'role', 'content']
 const REQUEST_LABEL = /(?<!\binvalid )(?<!\bbad )\brequest\s*[:：=]|\brequest[ _-]?(?:id|body|headers?|payload|data)\b|请求(?:体|正文|内容|参数|头|\s*[:：=])/i
 const DIAGNOSTIC = /\b(?:response[ _-]?body|additional[ _-]?details|trace(?:[ _-]?id)?|stack(?:[ _-]?trace)?|headers?|payload|prompt|body|url|debug|diagnostics?)\s*[:：=]/i
+const FIELD_SEPARATOR = /[ \t\p{Ps},;，；]/u
+const AUTHORIZATION_FIELD = /(?:proxy-)?authorization[ \t]*[:：=][ \t]*/gi
+const AUTHORIZATION_VALUE = /^(?:basic|bearer)[ \t]+\S/i
 const CREDENTIAL = /(?<![\w-])(?:[\w-]*(?:authorization|cookie|secret|password|api[ _-]?key|token(?![ _-]+(?:limit|usage|budget|count)))|credentials?|bearer|basic)(?![a-z0-9])|密钥|密码|令牌|凭据/i
 const UNSAFE_TAIL = /[\r\n\u2028\u2029]|\\[rn]|https?:\/\/|\bat\s+\S+\s*\(|(?:^|\s)(?!(?:status|code|error)\s*= *[45]\d\d\b)[\w-]+\s*=/i
 
@@ -93,6 +96,18 @@ function maskQuotedValues(text: string): string {
   return result + text.slice(start)
 }
 
+// Only a complete field can claim a wrapper or list separator. A scheme or field
+// name inside a continuous value must still go through credential subject removal.
+function authorizationBoundary(text: string): number {
+  for (const field of text.matchAll(AUTHORIZATION_FIELD)) {
+    if (!AUTHORIZATION_VALUE.test(text.slice(field.index + field[0].length))) continue
+    let start = field.index
+    while (start > 0 && FIELD_SEPARATOR.test(text[start - 1]!)) start--
+    if (start === 0 || start < field.index) return start
+  }
+  return -1
+}
+
 // Only a complete heading may be detached before inspecting the payload. A bare
 // number or status-like word inside a supplied value is not framing.
 function transportHeading(text: string): { status: string; body: string } | undefined {
@@ -104,8 +119,9 @@ function transportHeading(text: string): { status: string; body: string } | unde
   const standard = phrase && tail.slice(0, phrase.length).toLowerCase() === phrase.toLowerCase()
   if (standard) tail = tail.slice(phrase.length).replace(/^[ \t]+/, '')
 
-  // An explicit transport label or standard phrase permits a compact colon separator.
-  // Without either, a colon within a continuous value does not establish a status.
+  // A field separator belongs to the attached header even when there is no space.
+  if (authorizationBoundary(tail) === 0) return undefined
+  // Only an explicit transport label or standard phrase permits a compact colon separator.
   const separator = prefix[0] !== code || standard
     ? /^[:：][ \t]*|^[.!?,;-](?=\s|$)[ \t]*/.exec(tail)
     : /^[:：](?=\s|[{"\[]|$)[ \t]*/.exec(tail)
@@ -128,8 +144,7 @@ function credentialContext(line: string, credential: RegExpExecArray): string {
   const prefix = line.slice(0, credential.index)
   const suffix = line.slice(end)
   const fieldStart = !prefix || /\s$/.test(prefix)
-  const scheme = /^(?:basic|bearer)$/i.test(credential[0]) && /^[ \t]+\S/.test(suffix)
-  const header = fieldStart && (scheme || /^\s*[:：=]/.test(suffix))
+  const header = fieldStart && (AUTHORIZATION_VALUE.test(line.slice(credential.index)) || /^\s*[:：=]/.test(suffix))
   if (!header) {
     const role = VALUE_ROLE.exec(line)
     if (role && !SENTENCE_END.test(line.slice(end, role.index))) {
@@ -146,7 +161,8 @@ function credentialContext(line: string, credential: RegExpExecArray): string {
 function trustedText(text: string): { line: string; restricted: boolean } {
   const masked = maskQuotedValues(text)
   const restricted = masked !== text || CREDENTIAL.test(text)
-  let line = masked
+  const field = authorizationBoundary(masked)
+  let line = field < 0 ? masked : masked.slice(0, field)
   for (const boundary of [REQUEST_LABEL, DIAGNOSTIC, UNSAFE_TAIL]) {
     const index = line.search(boundary)
     if (index >= 0) line = line.slice(0, index)

@@ -263,6 +263,31 @@ describe('Codex terminal notifications', () => {
       expect((await finish(method, error)).errorMessage).toBe('busy')
     })
 
+    it.each([
+      ['Request timed out', 'Timed out'],
+      ['Permission denied', 'Permission denied'],
+      ['HTTP 401 Unauthorized', 'HTTP 401 · Unauthorized'],
+      ['HTTP 429 Too Many Requests', 'HTTP 429 · Too Many Requests'],
+    ])('keeps the same standalone summary across authorization field layouts %#', async (prefix, expected) => {
+      for (const [start, end] of [[' ', ''], [' (', ')'], [' ( ', ')'], ['[', ']'], ['（', '）'],
+        [',', ''], [', ', ''], [';', ''], ['; ', ''], ['，', ''], ['；', ''],
+        [',(', ')'], [', ( ', ')'], [';(', ')'], ['; ( ', ')'], [' [ ( ', ')]']] as const) {
+        for (const field of ['Authorization: Basic', 'aUtHoRiZaTiOn:\tBeArEr', 'Proxy-Authorization: Bearer']) {
+          const message = prefix + start + field + ' HIDDEN HTTP 401 HTTP 503' + end
+          expect((await finish(method, message)).errorMessage).toBe(expected)
+        }
+      }
+    })
+
+    it.each([
+      'ECONNRESET.Authorization: Basic', '503/Authorization: Bearer',
+      'Forbidden+Authorization: Bearer', '401:Authorization: Basic',
+      'ECONNRESET,Authorization:Basic.HIDDEN', 'Forbidden;Authorization:Bearer.HIDDEN',
+    ])('does not infer an independent field inside a credential %#', async value => {
+      const message = 'The string ' + value + ' HIDDEN was used as an API key.'
+      expect((await finish(method, { message, error: { message: 'busy' } })).errorMessage).toBe('busy')
+    })
+
     it('preserves the decisive classification even beyond the display limit', async () => {
       const message = 'request timed out ' + 'x'.repeat(500) + ' Permission denied'
       const { errorMessage } = await finish(method, { message })
