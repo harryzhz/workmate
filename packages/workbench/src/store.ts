@@ -97,7 +97,7 @@ import {
   type SummarizePeerCollabOptions,
 } from './storage/peer-collab-repo.js'
 import { purgeExpiredPendingAuthMeta } from './identity/identity-repo.js'
-import { RuntimeRepo } from './storage/runtime-repo.js'
+import { RuntimeRepo, type BindingDelivery } from './storage/runtime-repo.js'
 import {
   pruneExpiredSessionDirs,
   resolveDshSessionsRoot,
@@ -425,6 +425,13 @@ export class LarkBridgeStore {
     return discovered.has(key) || Boolean(this.configRepo.getGroup(botId, chatId))
   }
 
+  hasOtherGroupBot(bot: LarkBotConfig, chatId: string): boolean {
+    // Independent listeners can share a group even when collaboration is disabled.
+    return this.configRepo.listBots().some(other =>
+      other.id !== bot.id && other.enabled && other.larkAppId !== bot.larkAppId &&
+      this.isBotInChat(other.id, chatId) && isGroupEnabled(other, this.configRepo.getGroup(other.id, chatId)))
+  }
+
   getLocalPeerOpenIds(
     viewerBotId: string,
     chatId: string,
@@ -716,8 +723,8 @@ export class LarkBridgeStore {
     return this.runtimeRepo.listExternalSessionLinks(options)
   }
 
-  upsertBinding(binding: LarkSessionBinding): void {
-    this.runtimeRepo.upsertBinding(binding)
+  upsertBinding(binding: LarkSessionBinding, deliveredMessageId?: string): void {
+    this.runtimeRepo.upsertBinding(binding, deliveredMessageId)
     this.previewAccess?.recheck()
   }
 
@@ -736,8 +743,8 @@ export class LarkBridgeStore {
     this.runtimeRepo.touchBinding(routeKey, now)
   }
 
-  markBindingReplied(routeKey: string, now = Date.now()): void {
-    this.runtimeRepo.markBindingReplied(routeKey, now)
+  markBindingReplied(routeKey: string, now = Date.now(), delivery?: BindingDelivery): void {
+    this.runtimeRepo.markBindingReplied(routeKey, now, delivery)
   }
 
   deleteBinding(routeKey: string): LarkSessionBinding | undefined {

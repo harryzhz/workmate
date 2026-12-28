@@ -265,6 +265,17 @@ function seedBotAndGroup(store: LarkBridgeStore, workDir: string) {
   })
 }
 
+function seedMultiBotGroup(store: LarkBridgeStore, workDir: string) {
+  seedBotAndGroup(store, workDir)
+  store.upsertBot({
+    id: 'bot-peer', name: 'PeerBot', enabled: true, larkAppId: 'cli_peer',
+    larkAppSecret: 'sec_test_value', defaultWorkingDir: workDir, agentPreset: 'standard',
+  })
+  store.upsertGroup({
+    botId: 'bot-peer', chatId: 'oc_team_res', enabled: true, collab: { enabled: false },
+  })
+}
+
 function createFakeTransport(options: {
   readonly listMessages?: (opts: { chatId: string; threadId?: string; limit?: number }) => Promise<LarkHistoryMessage[]>
 } = {}) {
@@ -322,7 +333,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     const dir = makeTempDir()
     const workDir = makeTempDir('dsh-lark-wd-')
     const store1 = new LarkBridgeStore(dir)
-    seedBotAndGroup(store1, workDir)
+    seedMultiBotGroup(store1, workDir)
 
     let triageAction: 'quick_reply' | 'handoff' | 'silent' = 'quick_reply'
     const host1 = createFakeHostContext({
@@ -437,16 +448,81 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
         messageId: 'om_after_restart_followup',
         rootId: 'om_qr_1',
         threadId: 'omt_thread_2',
-        senderOpenId: 'ou_alex',
+        senderOpenId: 'ou_sam', // Excluded from passive listening, so only the delivered quick reply can admit this.
         text: '帮我查下最近错误日志',
         createTimeMs: Date.now() + 100,
       }),
     )
-    expect(host2.submittedWorkerPrompts.some((p) => p.includes('<triage_handoff_context>'))).toBe(true)
-    expect(host2.submittedWorkerPrompts.some((p) => p.includes('在的，有什么需要帮看的随时说～'))).toBe(true)
+    const followup = host2.submittedWorkerPrompts.find(p => p.includes('帮我查下最近错误日志'))
+    expect(followup).toContain('trigger="active-thread"')
+    expect(followup).toContain('<triage_handoff_context>')
+    expect(followup).toContain('在的，有什么需要帮看的随时说～')
 
     await manager2.stop()
     store2.close()
+  })
+
+  it.each([true, false])('requires a same-batch human mention to recover before the first reply (mention=%s)', async (withMention) => {
+    const dir = makeTempDir()
+    const before = new LarkBridgeStore(dir)
+    const now = Date.now()
+    const topic = { rootId: 'om_root', threadId: 'omt_thread_1', senderOpenId: 'ou_sam' }
+    const target = {
+      botId: 'bot-res', chatId: 'oc_team_res', sessionId: 'session-unacknowledged',
+      routeKey: 'cli_res_1:oc_team_res:om_root',
+    }
+    const pending = {
+      ...target, replyMode: 'new-topic', targetTurn: 1, status: 'interrupted',
+      allowSilentEmptyReply: false, interruptKind: 'graceful_shutdown', interruptedAtMs: now - 500,
+    } as const
+    try {
+      seedMultiBotGroup(before, dir)
+      before.upsertBinding({
+        ...target, larkAppId: 'cli_res_1', chatType: 'group', workspaceName: 'ws',
+        workingDir: dir, agentPreset: 'standard', trigger: 'mention', hasReplied: true,
+        createdAtMs: now - 3_000, lastActivityMs: now - 1_000,
+      })
+      if (withMention) {
+        before.upsertPendingTurn({
+          ...pending, id: 'pt-call', messageId: 'om_call', trigger: 'mention', startedAtMs: now - 2_000,
+          inboundMsg: makeMsg({
+            ...topic, messageId: 'om_call', text: '@_bot 核对发布结果',
+            mentions: [{ key: '@_bot', openId: 'ou_bot_res', name: 'ResBot' }],
+          }),
+        })
+      }
+      before.upsertPendingTurn({
+        ...pending, id: 'pt-extra', messageId: 'om_extra', trigger: 'active-thread', startedAtMs: now - 1_000,
+        inboundMsg: makeMsg({ ...topic, messageId: 'om_extra', text: '也检查回滚记录' }),
+      })
+    } finally {
+      before.close()
+    }
+
+    const store = new LarkBridgeStore(dir)
+    const host = createFakeHostContext({ workerReply: () => '核对完成' })
+    const manager = new LarkBridgeManager(host.ctx, {
+      dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+      maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    const { transport, sentReplies } = createFakeTransport()
+    manager.connections.transports.set(target.botId, { config: store.getBot(target.botId)!, transport })
+    try {
+      const recovered = await manager.recoverStalePendingTurns(undefined, now)
+      await manager.inbound.waitForRecoveries()
+      expect(recovered).toBe(withMention ? 2 : 1)
+      expect(store.listPendingTurns()).toHaveLength(0)
+      expect(host.submittedWorkerPrompts).toHaveLength(withMention ? 1 : 0)
+      if (withMention) {
+        expect(host.submittedWorkerPrompts[0]).toContain('核对发布结果')
+        expect(host.submittedWorkerPrompts[0]).toContain('也检查回滚记录')
+        expect(store.getBinding(`cli_res_1:oc_team_res:${topic.threadId}`)?.sessionId).toBe(target.sessionId)
+        expect(sentReplies).toMatchObject([{ replyToMessageId: 'om_extra', text: '核对完成' }])
+      }
+    } finally {
+      await manager.stop()
+      store.close()
+    }
   })
 
   it('backfills recent Feishu chat messages on cold start when triage context bucket is empty and avoids duplicate self-message', async () => {

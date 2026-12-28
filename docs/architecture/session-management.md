@@ -35,7 +35,7 @@ flowchart LR
 
 | 状态层 | 存储位置 | 键值映射 | 核心职责 |
 |---|---|---|---|
-| **活跃路由绑定 `bindings` + 别名索引 `binding_aliases`** | SQLite WAL 主库 `$WORKMATE_HOME/workmate/workmate.db`（外键级联） | 主键 `routeKey` → `LarkSessionBinding`（含关联 `aliasRouteKeys`）；`aliasRouteKey` → `primaryRouteKey` | 决定**会话复用**与**活跃话题免 `@` 续聊**的唯一索引；支持多飞书锚点（原引用根、升级后话题根、`omt_*` 话题 ID、`chat` 模式直发消息 ID）透明指向同一份主绑定，确保单点真相且 UI 会话列表不重复 |
+| **活跃路由绑定 `bindings` + 别名索引 `binding_aliases`** | SQLite WAL 主库 `$WORKMATE_HOME/workmate/workmate.db`（外键级联） | 主键 `routeKey` → `LarkSessionBinding`（含关联 `aliasRouteKeys`）；`aliasRouteKey` → `primaryRouteKey` | 用于查找可复用的会话与话题。多 Bot 群还会核对本伙伴的参与记录；支持多飞书锚点（原引用根、升级后话题根、`omt_*` 话题 ID、`chat` 模式直发消息 ID）透明指向同一份主绑定，确保单点真相且 UI 会话列表不重复 |
 | **受管会话台账 `managed_sessions`** | 同上（按 `lastActivityMs` 淘汰，上限 600 条） | `sessionId` → `LarkManagedSession` | 覆盖所有桥接创建的会话（含 `per_message`、已解绑会话、`schedule`、`reminder`、`dreaming`），支撑**超时兜底归档**与 **Dreaming 增量整理** |
 | **进程内句柄与并发控制** | `SessionCoordinator` 内存 `SessionActor`（5 态：`creating → idle → running → closing → archived`）与 `pendingAcquires` | `sessionId` → `SessionActor`（持有 `AgentHandle` 与 FIFO 串行队列）；`primaryRouteKey` → `Promise` | 按 `sessionId` 独占管理运行时句柄与回合串行化避免覆写泄漏；同路由并发首消息串行复用单次创建；`running` 期间阻塞空闲归档与抢占释放 |
 | **DSH 原生归属与溯源** | DSH Session 事件流 + `workspaceRegistry` | `sessionId` → `plugin:workmate/origin` & `workspaceId` | 挂载到目标工作区、经 `SessionTitleGuard` 维护会话标题净化、供定时任务/提醒反推来源群与话题、供启动期历史会话识别与归档 |
@@ -146,7 +146,7 @@ flowchart TD
     GRPGATE -- "是" --> B2{"分支 2: 是否直接 @Bot?"}
     B2 -- "是" --> B2OUT["人类: 斜杠命令 -> command / 其余 -> trigger=mention\n其他 Bot: 默认拦 bot_mention_blocked（已配 bot 监听可透传）\n群开 collab 且在白名单且未超 maxHops -> trigger=peer-collab"]
 
-    B2 -- "否" --> B3{"分支 3: 活跃话题免@续聊?\n有 rootId 或 threadId\n且 bindings/aliases 命中\n且 allowThreadFollowup 为真"}
+    B2 -- "否" --> B3{"分支 3: 活跃话题免@续聊?\n有 rootId 或 threadId\n且命中原话题或在途点名\n且通过续聊准入"}
     B3 -- "是" --> B3OUT["解析斜杠命令 -> command\n其余 -> trigger=active-thread\n强制 sessionMode=thread 复用原会话"]
 
     B3 -- "否" --> B4{"分支 4: 代答模式命中?\nsubstituteMode.enabled\n消息为 text/post、@目标本人之外\n且通过来源群/发言人/关键词过滤"}
@@ -159,13 +159,21 @@ flowchart TD
 
 ### 分支 3（`active-thread`）续聊准入矩阵
 
-当群内消息未直接 `@Bot`，但带有 `rootId` 或 `threadId` 且通过主 `routeKey` 或 `aliasRouteKeys` 命中活跃绑定时，放行条件取决于该绑定最初的 `trigger`：
+当群内消息未直接 `@Bot`，但带有 `rootId` 或 `threadId` 时，先按应用、群和话题查找主路由或别名。单 Bot 群沿用下表规则。
+
+**多 Bot 群只让参与本话题的伙伴免点名续聊。** 同群还有其他已启用且允许响应的本机伙伴，或生效的协作名单中有其他伙伴时，逐个核对以下条件。
+
+- 真人明确点名后，该伙伴处理期间可接收同话题补充。取消、撤回或执行结束后，在途资格失效。
+- 本伙伴已在这个话题发言，或已通过定时任务、提醒等发起话题，收到投递回执后可续聊。轻量快回沿用原有效期。消息根和原生话题 ID 可指向同一绑定，冲突的话题不能互借记录。
+- 仅入群、创建会话、收到交棒、旁听或静默都不算参与。已发言后再静默不清除原记录。未通过时，明确点名、独立监听和代答仍按各自规则处理。
+
+参与记录随话题绑定持久化，解绑或换会话时清除。升级时只沿用已有的定时任务、提醒、已回复的监听绑定，或能在本地回复审计中核对伙伴、群、会话和话题的记录。旧记录缺少证据时，重新点名即可继续。
 
 | 原绑定 `trigger` | `allowThreadFollowup` 放行条件 | 续聊是否允许空输出静默 |
 |---|---|---|
 | `mention` / `schedule` / `reminder` / `peer-collab` | `mentionTriggerMode === 'mention_and_active_thread'`（仅限人类发言；协作同伴间交互走显式 `peer-collab`） | 续聊与 `peer-collab` 轮次均允许静默（`workmate silence` / `<no_reply/>`）；显式人类 `@Bot` 仍禁静默 |
 | `substitute` | `bot.substituteMode.activeThreadFollowup === true` 且通过来源群、来源发言人与排除关键词过滤（不重复校验包含关键词） | 续聊轮次允许静默（`workmate silence` / `<no_reply/>`）；显式代答首轮仍禁静默 |
-| `listener` | **`binding.hasReplied !== false`**（持久化跨重启保留）且 `mentionTriggerMode === 'mention_and_active_thread'` | 是（继承 `listener.allowSilentEmptyReply`） |
+| `listener` | 已回复，或多 Bot 群内有真人点名正在处理，且 `mentionTriggerMode === 'mention_and_active_thread'` | 是（继承 `listener.allowSilentEmptyReply`） |
 
 ---
 

@@ -40,6 +40,7 @@ import {
   deliverRecoveredCompletedTurn,
   runLiveTurnReattach,
 } from './recovery-live-reattach.js'
+import { isHumanThreadMention } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
 import {
@@ -473,6 +474,7 @@ export class TurnRecoveryCoordinator {
       member.botId, member.chatId, msg?.chatType ?? (member.trigger === 'p2p' ? 'p2p' : 'group'),
       member.messageId, controller, {
         pageTurn, routeKey: member.routeKey, sessionId: member.sessionId, cotMessageId: member.cotMessageId,
+        humanThreadMention: msg && isHumanThreadMention(msg, member.trigger),
         rootId: msg?.rootId, threadId: msg?.threadId, senderOpenId: msg?.senderOpenId,
       },
     )
@@ -571,7 +573,7 @@ export class TurnRecoveryCoordinator {
       ? questionReplyDecision(bot, groupConfig, binding, item.inboundMsg, {
           routeKey: item.routeKey, sessionMode: 'thread', replyMode: item.replyMode,
         })
-      : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName)
+      : this.routing.resolveDecisionForMessage(bot, item.inboundMsg, groupConfig, knownChatName, { recovering: survivingMembers })
     if (decision.action !== 'agent') return false
     if (survivingMembers.some(m => isPinnedPage(m.inboundMsg?.pageDelivery)) &&
         (survivingMembers.length !== 1 || !samePageRecipient(item, bot, item.inboundMsg, decision.replyMode))) return false
@@ -1020,6 +1022,7 @@ export class TurnRecoveryCoordinator {
       replayMsg,
       groupConfig,
       knownChatName,
+      { recovering: peerItems },
     )
     if (rawDecision.action !== 'agent') return false
 

@@ -33,8 +33,9 @@ import { bindingHasNativeThread, type AgentDecision } from '../session-coordinat
 import { resolveExistingBindingDecision } from '../session-resume-policy.js'
 import { TRIAGE_AGENT_KEY } from '../storage/observability-repo.js'
 import type { LlmTriageService } from '../triage-service.js'
-import type { LarkSessionBinding } from '../types.js'
+import type { LarkPendingTurn, LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { confirmedReplyId, threadParticipation } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   disabledCancelSummary,
@@ -180,26 +181,30 @@ export class TurnRoutingCoordinator {
     msg: InboundLarkMessage,
     groupConfig: LarkGroupConfig | undefined,
     knownChatName: string | undefined,
-    options?: { readonly remotePriorHops?: number },
+    options?: { readonly remotePriorHops?: number; readonly recovering?: readonly LarkPendingTurn[] },
   ) {
+    // A native message can probe both root and thread aliases. Read each at most once per decision.
+    const bindings = new Map<string, LarkSessionBinding | undefined>()
+    const bindingFor = (key: string) => {
+      if (!bindings.has(key)) bindings.set(key, this.host.store.getBinding(key))
+      return bindings.get(key)
+    }
     const rawDecision = decideLarkRouting(bot, msg, {
       groupConfig,
       ...(knownChatName ? { chatName: knownChatName } : {}),
-      hasActiveSessionForRoute: (routeKey) => Boolean(this.host.store.getBinding(routeKey)),
-      isRouteBoundToNativeThread: (routeKey) => {
-        const binding = this.host.store.getBinding(routeKey)
+      hasActiveSessionForRoute: (key) => !!bindingFor(key),
+      isRouteBoundToNativeThread: (key) => {
+        const binding = bindingFor(key)
         return Boolean(binding && bindingHasNativeThread(binding))
       },
-      hasEphemeralRouterThread: (routeKey) =>
-        Boolean(this.host.triage?.context.hasEphemeralThread(routeKey)),
-      getRouteTrigger: (routeKey) =>
-        this.host.store.getBinding(routeKey)?.trigger ??
-        this.host.triage?.context.getEphemeralThreadTrigger(routeKey),
-      hasRouteReplied: (routeKey) => {
-        const binding = this.host.store.getBinding(routeKey)
-        if (binding) return binding.hasReplied !== false
-        if (this.host.triage?.context.hasEphemeralThread(routeKey)) return true
-        return true
+      hasEphemeralRouterThread: (key) => Boolean(this.host.triage?.context.hasEphemeralThread(key)),
+      getRouteTrigger: (key) => bindingFor(key)?.trigger ?? this.host.triage?.context.getEphemeralThreadTrigger(key),
+      hasRouteReplied: (key) => bindingFor(key)?.hasReplied !== false,
+      hasOtherGroupBot: () => this.host.store.hasOtherGroupBot?.(bot, msg.chatId) ?? false,
+      getThreadParticipation: (key) => {
+        const binding = bindingFor(key)
+        const quick = binding ? undefined : this.host.triage?.context.getEphemeralThread(key)
+        return threadParticipation(bot, msg, key, binding, quick, this.registry, options?.recovering)
       },
       ...(this.peerHops || options?.remotePriorHops !== undefined
         ? {
@@ -905,6 +910,7 @@ export class TurnRoutingCoordinator {
     if (decision.sessionMode === 'thread') {
       const aliasRouteKeys = this.delivery.collectReplyAliasKeys(bot, msg, decision, sent)
       this.host.triage!.context.recordEphemeralQuickReply({
+        ...(confirmedReplyId(msg, sent) ? { confirmedBotId: bot.id } : {}),
         routeKey: decision.routeKey,
         chatScopeKey,
         aliasRouteKeys,

@@ -1620,6 +1620,44 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     expect(mdWithBracket.zh_cn.content[0]![0]!.tag).toBe('md')
   })
 
+  it('requires participation only for automatic multi-bot follow-ups, including unmentioned commands', () => {
+    const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
+    const msg = createMessage({ rootId: 'om_root', threadId: 'omt_a' })
+    const groupConfig = LarkGroupConfigSchema.parse({
+      key: buildGroupKey(bot.id, msg.chatId), botId: bot.id, chatId: msg.chatId, enabled: true,
+      collab: { enabled: true, peers: [{ openId: 'ou_remote', name: 'Remote' }] },
+    })
+    const session = {
+      hasActiveSessionForRoute: () => true, getRouteTrigger: () => 'peer-collab', hasRouteReplied: () => true,
+    }
+    const multi = { ...session, groupConfig }
+    expect(decideLarkRouting(bot, msg, session)).toMatchObject({ trigger: 'active-thread' })
+    expect(decideLarkRouting(bot, msg, multi)).toMatchObject({ action: 'ignore' })
+    expect(decideLarkRouting(bot, { ...msg, text: '/new' }, multi)).toMatchObject({ action: 'ignore' })
+    const confirmed = { ...multi, getThreadParticipation: () => 'confirmed' as const }
+    expect(decideLarkRouting(bot, msg, confirmed)).toMatchObject({ trigger: 'active-thread' })
+    expect(decideLarkRouting(bot, { ...msg, senderType: 'bot' }, confirmed)).toMatchObject({ action: 'ignore' })
+    expect(decideLarkRouting(bot, msg, {
+      ...confirmed, groupConfig: { ...groupConfig, mentionTriggerMode: 'mention_only' },
+    })).toMatchObject({ action: 'ignore' })
+    expect(decideLarkRouting(bot, {
+      ...msg, mentions: [{ key: '@_a', openId: msg.botOpenId }], text: '@_a 请继续',
+    }, multi)).toMatchObject({ trigger: 'mention' })
+    expect(decideLarkRouting(bot, {
+      ...msg, mentions: [{ key: '@_a', openId: 'ou_owner' }], text: '@_a 请看看',
+    }, multi)).toMatchObject({ trigger: 'substitute' })
+    const listening = LarkGroupConfigSchema.parse({
+      ...groupConfig, listener: { enabled: true, prompt: '排查告警', scope: 'all', includeKeywords: ['告警'] },
+    })
+    expect(decideLarkRouting(bot, { ...msg, text: '告警' }, {
+      ...multi, groupConfig: listening, getRouteTrigger: () => 'listener', hasRouteReplied: () => false,
+    })).toMatchObject({ trigger: 'listener' })
+    expect(decideLarkRouting(bot, msg, {
+      ...multi, hasActiveSessionForRoute: () => false,
+      getThreadParticipation: () => ({ mentionRouteKey: 'cli_dsh_app:oc_team_dev:om_root' }),
+    })).toMatchObject({ trigger: 'active-thread', routeKey: 'cli_dsh_app:oc_team_dev:om_root' })
+  })
+
   it('guards listener threads from premature active-thread hijacking and preserves silent reply semantics after replying', () => {
     const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
     const dailyGroup = LarkGroupConfigSchema.parse({

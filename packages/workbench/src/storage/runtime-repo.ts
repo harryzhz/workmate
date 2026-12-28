@@ -1,4 +1,7 @@
 import {
+  buildRouteKey,
+  extractRouteScope,
+  isNativeThreadRouteKey,
   LarkReminderItemSchema,
   type LarkReminderItem,
   type SeenMessageEntry,
@@ -46,6 +49,14 @@ const SEEN_PRUNE_INTERVAL = 50
 const MAX_EXTERNAL_SESSION_LINKS = 5000
 const EXTERNAL_LINK_PRUNE_INTERVAL = 100
 
+export interface BindingDelivery {
+  readonly sessionId: string
+  readonly botId: string
+  readonly chatId: string
+  readonly confirmed: boolean
+  readonly threadId?: string
+}
+
 interface BindingRow {
   route_key: string
   session_id: string
@@ -68,6 +79,7 @@ interface BindingRow {
   trigger: string
   listener_name: string | null
   has_replied: number | null
+  thread_reply_confirmed: number
   created_at_ms: number
   last_activity_ms: number
   idle_close_ms: number | null
@@ -195,7 +207,7 @@ export class RuntimeRepo {
     return this.hydrateBinding(row, aliases)
   }
 
-  upsertBinding(binding: LarkSessionBinding): void {
+  upsertBinding(binding: LarkSessionBinding, deliveredMessageId?: string): void {
     this.db.transaction(() => {
       const prevRow = this.db
         .prepare('SELECT session_id FROM session_bindings WHERE route_key = ?')
@@ -223,8 +235,8 @@ export class RuntimeRepo {
              route_key, session_id, bot_id, bot_name, lark_app_id, chat_type, chat_id, chat_name,
              user_open_id, user_name, workspace_name, agent_preset, runtime_profile_id, model,
              reasoning_effort, runtime_pinned, routed_tier, working_dir, trigger, listener_name,
-             has_replied, created_at_ms, last_activity_ms, idle_close_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             has_replied, thread_reply_confirmed, created_at_ms, last_activity_ms, idle_close_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(route_key) DO UPDATE SET
              session_id = excluded.session_id,
              bot_id = excluded.bot_id,
@@ -246,6 +258,10 @@ export class RuntimeRepo {
              trigger = excluded.trigger,
              listener_name = excluded.listener_name,
              has_replied = excluded.has_replied,
+             thread_reply_confirmed = CASE
+               WHEN session_id = excluded.session_id AND bot_id = excluded.bot_id
+                 AND lark_app_id = excluded.lark_app_id AND chat_id = excluded.chat_id
+               THEN max(thread_reply_confirmed, excluded.thread_reply_confirmed) ELSE excluded.thread_reply_confirmed END,
              created_at_ms = excluded.created_at_ms,
              last_activity_ms = excluded.last_activity_ms,
              idle_close_ms = excluded.idle_close_ms`,
@@ -272,6 +288,7 @@ export class RuntimeRepo {
           binding.trigger ?? 'mention',
           binding.listenerName ?? null,
           typeof binding.hasReplied === 'boolean' ? (binding.hasReplied ? 1 : 0) : null,
+          deliveredMessageId?.trim() ? 1 : 0,
           binding.createdAtMs ?? Date.now(),
           binding.lastActivityMs ?? Date.now(),
           binding.idleCloseMs ?? null,
@@ -416,18 +433,26 @@ export class RuntimeRepo {
     })
   }
 
-  markBindingReplied(routeKey: string, now = Date.now()): void {
+  markBindingReplied(routeKey: string, now = Date.now(), delivery?: BindingDelivery): void {
     this.db.transaction(() => {
       const primaryKey = this.resolvePrimaryRouteKey(routeKey)
       const existing = this.db
-        .prepare('SELECT session_id FROM session_bindings WHERE route_key = ?')
-        .get(primaryKey) as { session_id?: string } | undefined
+        .prepare('SELECT session_id, bot_id, chat_id, lark_app_id FROM session_bindings WHERE route_key = ?')
+        .get(primaryKey) as Pick<BindingRow, 'session_id' | 'bot_id' | 'chat_id' | 'lark_app_id'> | undefined
       if (!existing?.session_id) return
-      this.db
-        .prepare(
-          'UPDATE session_bindings SET has_replied = 1, last_activity_ms = ? WHERE route_key = ?',
-        )
-        .run(now, primaryKey)
+      if (delivery && (existing.session_id !== delivery.sessionId ||
+        existing.bot_id !== delivery.botId || existing.chat_id !== delivery.chatId)) return
+      if (delivery?.confirmed && delivery.threadId?.startsWith('omt_') && /^omt?_/.test(extractRouteScope(primaryKey))) {
+        const key = buildRouteKey(existing.lark_app_id, delivery.chatId, delivery.threadId)
+        const keys = [primaryKey, ...this.listAliasesForPrimary(primaryKey)]
+        if (keys.some(k => isNativeThreadRouteKey(k) && k !== key)) return
+        if (!keys.includes(key) && (this.resolvePrimaryRouteKey(key) !== key || !this.bindRouteAlias(primaryKey, key))) return
+      }
+      this.db.prepare(`
+        UPDATE session_bindings SET has_replied = 1, last_activity_ms = ?,
+          thread_reply_confirmed = max(thread_reply_confirmed, ?)
+        WHERE route_key = ?
+      `).run(now, delivery?.confirmed ? 1 : 0, primaryKey)
       this.db
         .prepare(
           'UPDATE managed_sessions SET last_activity_ms = ? WHERE session_id = ? AND archived_at_ms IS NULL',
@@ -1452,6 +1477,7 @@ export class RuntimeRepo {
       workingDir: row.working_dir,
       trigger: row.trigger,
       ...(row.listener_name ? { listenerName: row.listener_name } : {}),
+      ...(row.thread_reply_confirmed === 1 ? { threadReplyConfirmed: true } : {}),
       ...(row.has_replied !== null ? { hasReplied: row.has_replied === 1 } : {}),
       createdAtMs: Number(row.created_at_ms),
       lastActivityMs: Number(row.last_activity_ms),

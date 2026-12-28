@@ -27,6 +27,7 @@ import type { TopicExecution } from '../topics/topic-execution.js'
 import { resolveCanonicalTopicAnchor } from '../topics/topic-service.js'
 import type { LarkPendingTurn } from '../types.js'
 import { resolveBatchOriginHuman, type BatchOriginHumanResolution } from './origin-human.js'
+import { confirmedReplyId, isHumanThreadMention } from './thread-participation.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
@@ -295,6 +296,8 @@ function prepareReattachContext(
       bi.cancelController,
       {
         pageTurn: bi.activeTurn,
+        humanThreadMention: boundDecision.sessionMode === 'thread' && isHumanThreadMention(bi.msg, bi.activeTurn.trigger),
+        sessionId,
         routeKey: bi.activeTurn.routeKey,
         ...(bi.msg.threadId ? { threadId: bi.msg.threadId } : {}),
         ...(bi.msg.rootId ? { rootId: bi.msg.rootId } : {}),
@@ -1140,7 +1143,11 @@ function recordRecoveredDeliveryOutcome(input: {
     return false
   }
 
-  host.store.markBindingReplied(turn.routeKey)
+  if (turn.sessionId) host.store.markBindingReplied(turn.routeKey, Date.now(), {
+    sessionId: turn.sessionId, botId: turn.botId, chatId: turn.chatId,
+    confirmed: !!turn.inboundMsg && !!confirmedReplyId(turn.inboundMsg, delivered.sentReply),
+    threadId: delivered.sentReply?.threadId ?? turn.inboundMsg?.threadId,
+  })
   host.store.recordMetric({
     botId: turn.botId,
     chatId: turn.chatId,

@@ -797,7 +797,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     const dir = makeTempDir('dsh-lark-v6-')
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(43)
+      expect(store.getStorageStats().schemaVersion).toBe(44)
       const dreamWatermarkCols = (
         store.db
           .prepare('PRAGMA table_info(dream_session_watermarks)')
@@ -960,6 +960,56 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     }
   })
 
+  it('upgrades only proven thread replies and rejects late delivery after a binding is replaced', () => {
+    const dir = makeTempDir()
+    const legacy = new BridgeDatabase(join(dir, DB_FILENAME), {
+      migrations: ALL_MIGRATIONS.filter(m => m.version <= 43),
+    })
+    const key = (name: string) => `cli_a:oc_team:om_${name}`
+    const alias = 'cli_a:oc_team:omt_native'
+    try {
+      const insert = legacy.prepare(`INSERT INTO session_bindings
+        (route_key, session_id, bot_id, lark_app_id, chat_id, workspace_name, agent_preset,
+         working_dir, trigger, has_replied, created_at_ms, last_activity_ms)
+        VALUES (?, ?, 'alpha', 'cli_a', 'oc_team', 'demo', 'standard', '~', ?, ?, 100, 200)`)
+      for (const name of ['silent', 'sent', 'other', 'outbound']) insert.run(key(name), name, 'peer-collab', 1)
+      insert.run(key('mentioned'), 'mentioned', 'mention', 1)
+      insert.run(key('heard'), 'heard', 'listener', 0)
+      insert.run(key('answered'), 'answered', 'listener', 1)
+      insert.run(key('created'), 'created', 'schedule', null)
+      legacy.prepare('INSERT INTO binding_aliases VALUES (?, ?)').run(alias, key('sent'))
+      const audit = legacy.prepare(`INSERT INTO audit_events
+        (id, timestamp_ms, bot_id, chat_id, route_key, session_id, trace_id, kind, summary)
+        VALUES (?, 150, ?, 'oc_team', ?, ?, ?, 'reply', 'ok')`)
+      audit.run('one', 'alpha', alias, 'sent', 'tr_sent')
+      audit.run('two', 'beta', key('other'), 'other', 'tr_other')
+      audit.run('three', 'alpha', key('outbound'), 'outbound', null)
+      audit.run('four', 'alpha', key('silent'), 'other', 'tr_wrong_session')
+    } finally {
+      legacy.close()
+    }
+    const store = new LarkBridgeStore(dir)
+    try {
+      for (const name of ['silent', 'other', 'outbound', 'mentioned', 'heard']) {
+        expect(store.getBinding(key(name))?.threadReplyConfirmed).toBeFalsy()
+      }
+      for (const name of ['sent', 'answered', 'created']) {
+        expect(store.getBinding(key(name))?.threadReplyConfirmed).toBe(true)
+      }
+      const prior = store.getBinding(alias)!
+      store.upsertBinding({ ...prior, sessionId: 'replacement' })
+      const proof = { sessionId: prior.sessionId, botId: prior.botId, chatId: prior.chatId, confirmed: true }
+      store.markBindingReplied(alias, 210, proof)
+      expect(store.getBinding(alias)?.threadReplyConfirmed).toBeFalsy()
+      store.markBindingReplied(alias, 220, { ...proof, sessionId: 'replacement', threadId: 'omt_other' })
+      expect(store.getBinding(alias)?.threadReplyConfirmed).toBeFalsy()
+      store.markBindingReplied(alias, 230, { ...proof, sessionId: 'replacement', threadId: 'omt_native' })
+      expect(store.getBinding(prior.routeKey)?.threadReplyConfirmed).toBe(true)
+    } finally {
+      store.close()
+    }
+  })
+
   it('migrates v22 database cleanly to v23 while preserving legacy pending_turns and persisting collab handoff state', () => {
     const dir = makeTempDir('workmate-mig-023-')
     const dbPath = join(dir, DB_FILENAME)
@@ -996,7 +1046,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(43)
+      expect(store.getStorageStats().schemaVersion).toBe(44)
       const afterUpgrade = store.listPendingTurns()
       expect(afterUpgrade).toHaveLength(1)
       expect(afterUpgrade[0]).toMatchObject({
@@ -1132,7 +1182,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: migrationsWithout025,
     })
     try {
-      expect(with024And026Only.getStats().schemaVersion).toBe(43)
+      expect(with024And026Only.getStats().schemaVersion).toBe(44)
       const tables = (
         with024And026Only
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1168,7 +1218,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
       migrations: ALL_MIGRATIONS,
     })
     try {
-      expect(withReal025Backfill.getStats().schemaVersion).toBe(43)
+      expect(withReal025Backfill.getStats().schemaVersion).toBe(44)
       const applied = withReal025Backfill.listAppliedMigrations()
       expect(applied.some((m) => m.version === 24 && m.name === '024_dream_session_watermarks')).toBe(
         true,
@@ -1267,7 +1317,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // 2. Opening with full LarkBridgeStore (ALL_MIGRATIONS v1..v26) MUST succeed losslessly.
     const upgradedStore = new LarkBridgeStore(dir)
     try {
-      expect(upgradedStore.getStorageStats().schemaVersion).toBe(43)
+      expect(upgradedStore.getStorageStats().schemaVersion).toBe(44)
       const applied = upgradedStore.db.listAppliedMigrations()
       expect(applied.some((m) => m.version === 3 && m.name === '003_bridge_memory')).toBe(true)
       expect(applied.some((m) => m.version === 23 && m.name === '023_pending_turn_collab_state')).toBe(
@@ -1343,7 +1393,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // First open applies migration 028 and defaults existing rows to delegate_creator_identity = 0
     const store1 = new LarkBridgeStore(dir)
     try {
-      expect(store1.getStorageStats().schemaVersion).toBe(43)
+      expect(store1.getStorageStats().schemaVersion).toBe(44)
       expect(
         store1.db
           .listAppliedMigrations()
@@ -1405,7 +1455,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
     // Re-opening store is idempotent at schema v28
     const store2 = new LarkBridgeStore(dir)
     try {
-      expect(store2.getStorageStats().schemaVersion).toBe(43)
+      expect(store2.getStorageStats().schemaVersion).toBe(44)
       expect(store2.getScheduleBinding('sched-legacy-v27')?.delegateCreatorIdentity).toBeUndefined()
     } finally {
       store2.close()
@@ -1602,7 +1652,7 @@ describe('SQLite WAL storage, atomic auto-migration & db CLI', () => {
 
     const store = new LarkBridgeStore(dir)
     try {
-      expect(store.getStorageStats().schemaVersion).toBe(43)
+      expect(store.getStorageStats().schemaVersion).toBe(44)
       expect(
         store.db
           .listAppliedMigrations()

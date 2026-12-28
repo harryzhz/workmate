@@ -35,6 +35,7 @@ import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
+import { isHumanThreadMention } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   applyPinnedBindingRuntime,
@@ -236,6 +237,8 @@ export class InboundTurnExecutor {
       msgCancelController,
       {
         routeKey: decision.routeKey,
+        humanThreadMention: decision.sessionMode === 'thread' &&
+          isHumanThreadMention(msg, decision.trigger, recovery?.batchSourceMsgs),
         ...((requested || pageDelivery) && { routingPage: { msg, replyMode: decision.replyMode, page: pageDelivery } }),
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
@@ -1334,6 +1337,11 @@ export class InboundTurnExecutor {
       boundDecision.sessionMode === 'thread' &&
       boundDecision.routeKey === decision.routeKey
     ) {
+      if (consumedHandoff.confirmedBotId === msg.botId) {
+        this.host.store.markBindingReplied(boundDecision.routeKey, Date.now(), {
+          botId: msg.botId, chatId: msg.chatId, sessionId: acquired.sessionId, confirmed: true,
+        })
+      }
       for (const aliasKey of consumedHandoff.aliasRouteKeys) {
         this.host.store.bindRouteAlias(boundDecision.routeKey, aliasKey)
       }

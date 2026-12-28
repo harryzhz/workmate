@@ -121,7 +121,10 @@ export interface LarkSessionBinding {
   readonly workingDir: string
   readonly trigger: string
   readonly listenerName?: string
+  /** Legacy listener lifecycle flag. Other triggers initialize it before delivery. */
   readonly hasReplied?: boolean
+  /** A confirmed outbound reply on this thread binding, independent of the trigger. */
+  readonly threadReplyConfirmed?: boolean
   readonly createdAtMs: number
   readonly lastActivityMs: number
   readonly idleCloseMs?: number

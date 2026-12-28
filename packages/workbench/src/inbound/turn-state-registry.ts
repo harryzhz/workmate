@@ -108,6 +108,7 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 }
 
 export interface InflightCancelEntry {
+  readonly humanThreadMention?: boolean
   readonly botId: string
   readonly chatId: string
   readonly chatType: string
@@ -764,6 +765,7 @@ export class TurnStateRegistry {
     meta?: {
       readonly pageTurn?: PageRecord
       readonly routingPage?: RoutingPage
+      readonly humanThreadMention?: boolean
       readonly routeKey?: string
       readonly threadId?: string
       readonly rootId?: string
@@ -773,6 +775,7 @@ export class TurnStateRegistry {
     },
   ): () => void {
     const entry: InflightCancelEntry = {
+      humanThreadMention: meta?.humanThreadMention,
       botId,
       chatId,
       chatType,

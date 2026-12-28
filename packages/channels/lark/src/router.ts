@@ -588,6 +588,7 @@ interface ResolvedGroupRoutingContext {
 }
 
 interface ActiveThreadEvaluation {
+  readonly mentionRouteKey?: string
   readonly hasWorkerSession: boolean
   readonly hasEphemeralThread: boolean
   readonly existingThreadTrigger?: string
@@ -1069,16 +1070,22 @@ function evaluateActiveThreadState(
     isSubstituteChatAllowed(bot.substituteMode, msg.chatId) &&
     isSubstituteSenderAllowed(bot.substituteMode, msg.senderOpenId, msg.senderType) &&
     matchesSubstituteTextFilters(bot.substituteMode, msg, { checkInclude: false }).ok
-  const allowThreadFollowup =
-    existingThreadTrigger === 'substitute'
-      ? allowSubstituteFollowup
-      : existingThreadTrigger === 'listener'
-        ? hasThreadReplied && groupCtx.mentionTriggerMode === 'mention_and_active_thread'
-        : groupCtx.mentionTriggerMode === 'mention_and_active_thread'
+  const peers = groupCtx.group?.collab
+  const requiresParticipation = Boolean((msg.rootId || msg.threadId) &&
+    ((peers?.enabled && peers.peers.length) || runtime.hasOtherGroupBot?.()))
+  const participation = requiresParticipation && !mainStreamRootAlreadyPromoted
+    ? runtime.getThreadParticipation?.(groupCtx.threadRouteKey)
+    : undefined
+  const mentionRouteKey = typeof participation === 'object' ? participation.mentionRouteKey : undefined
+  const listenerReady = existingThreadTrigger !== 'listener' || hasThreadReplied || !!mentionRouteKey
+  const triggerAllowsFollowup = existingThreadTrigger === 'substitute'
+    ? allowSubstituteFollowup
+    : listenerReady && groupCtx.mentionTriggerMode === 'mention_and_active_thread'
+  const allowThreadFollowup = triggerAllowsFollowup && (!requiresParticipation || !!participation)
   const isActiveThreadContext = Boolean(
     (msg.rootId || msg.threadId) &&
       !mainStreamRootAlreadyPromoted &&
-      (hasWorkerSession || hasEphemeralThread),
+      (hasWorkerSession || hasEphemeralThread || mentionRouteKey),
   )
   const allowSenderInActiveThread =
     msg.senderType !== 'bot' ||
@@ -1093,6 +1100,7 @@ function evaluateActiveThreadState(
   const matchesSubstituteTarget = matchesSubstituteRule(bot.substituteMode, msg).ok
 
   return {
+    ...(mentionRouteKey ? { mentionRouteKey } : {}),
     hasWorkerSession,
     hasEphemeralThread,
     ...(existingThreadTrigger ? { existingThreadTrigger } : {}),
@@ -1140,6 +1148,7 @@ function routeActiveThreadFollowup(
 
   const clean = replaceMentionKeysWithNames(msg.text, msg.mentions)
   const cmd = parseSlashCommand(clean)
+  const threadRouteKey = state.mentionRouteKey ?? groupCtx.threadRouteKey
   const activeThreadReplyMode: GroupReplyMode = msg.threadId
     ? 'new-topic'
     : state.existingThreadTrigger === 'listener' && groupCtx.group?.listener
@@ -1151,7 +1160,7 @@ function routeActiveThreadFollowup(
     return {
       action: 'command',
       command: cmd,
-      routeKey: groupCtx.threadRouteKey,
+      routeKey: threadRouteKey,
       workingDir: defaults.workingDir,
       workspaceName: defaults.workspaceName,
       replyMode: activeThreadReplyMode,
@@ -1174,7 +1183,7 @@ function routeActiveThreadFollowup(
     state.hasEphemeralThread
   const activeRouteKey = forksEphemeralToNewTopic
     ? buildRouteKey(bot.larkAppId, msg.chatId, msg.messageId)
-    : groupCtx.threadRouteKey
+    : threadRouteKey
   const steerMode = isExplicitSteer
     ? 'explicit'
     : isExplicitSwarm

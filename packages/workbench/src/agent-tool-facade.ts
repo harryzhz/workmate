@@ -22,9 +22,11 @@ import {
   type LarkReminderItem,
   type LarkReminderOrigin,
   type ReplyCardImage,
+  type SendLarkReplyResult,
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from './bot-connection-pool.js'
 import { classifyExecutingTurnActor } from './identity/turn-actor.js'
+import { confirmedReplyId } from './inbound/thread-participation.js'
 import type { InboundPipeline } from './inbound-pipeline.js'
 import type { ProactiveReminderService } from './reminder-service.js'
 import type {
@@ -686,17 +688,16 @@ export class AgentToolFacade {
     const receiveIdType: 'open_id' | 'chat_id' = userOpenId ? 'open_id' : 'chat_id'
     const receiveId = userOpenId ?? chatId
     const messageIds: string[] = []
-    const syncImplicitThreadAlias = (sent: { readonly threadId?: string } | undefined) => {
-      if (!usingImplicitReplyTo || !replyInThread || !sent?.threadId || !chatId || !ctxInfo.routeKey) {
-        return
+    const markOutboundDelivered = (sent: SendLarkReplyResult | undefined) => {
+      const sameTarget = usingImplicitReplyTo || (explicitReplyTo && explicitReplyTo === ctxInfo.replyToMessageId)
+      if (sameTarget && canonicalSessionId && chatId && chatId === ctxInfo.chatId &&
+          ctxInfo.botId === bot.id && ctxInfo.routeKey && ctxInfo.source === 'session_binding' &&
+          confirmedReplyId({ larkAppId: bot.larkAppId, chatId, threadId: ctxInfo.threadId }, sent)) {
+        this.host.store.markBindingReplied(ctxInfo.routeKey, Date.now(), {
+          sessionId: canonicalSessionId, botId: bot.id, chatId, confirmed: true,
+          threadId: sent?.threadId ?? ctxInfo.threadId,
+        })
       }
-      this.host.store.bindRouteAlias(
-        ctxInfo.routeKey,
-        buildRouteKey(bot.larkAppId, chatId, sent.threadId),
-      )
-    }
-    const markOutboundDelivered = (sent: { readonly messageId?: string; readonly threadId?: string } | undefined) => {
-      syncImplicitThreadAlias(sent)
       if (sent?.messageId) messageIds.push(sent.messageId)
       if (canonicalSessionId) {
         this.host.getReminders?.().markSessionOutboundSent?.(canonicalSessionId)
@@ -1293,7 +1294,7 @@ export class AgentToolFacade {
         createdAtMs: now,
         lastActivityMs: now,
         ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
-      })
+      }, confirmedReplyId({ larkAppId: bot.larkAppId, chatId: input.chatId }, sent))
       if (sent.threadId) {
         this.host.store.bindRouteAlias(
           buildRouteKey(bot.larkAppId, input.chatId, scopeId),
@@ -1535,6 +1536,7 @@ export class AgentToolFacade {
         scopeId,
         sessionId,
         threadId: sent.threadId,
+        deliveredMessageId: confirmedReplyId({ larkAppId: bot.larkAppId, chatId }, sent),
       })
     }
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}), deliveredMarkdown: markdown }
@@ -1548,6 +1550,7 @@ export class AgentToolFacade {
     readonly scopeId: string
     readonly sessionId: string
     readonly threadId: string | undefined
+    readonly deliveredMessageId?: string
   }): Promise<void> {
     const { item, bot, group, chatId, scopeId, sessionId, threadId } = input
     const now = Date.now()
@@ -1575,7 +1578,7 @@ export class AgentToolFacade {
       createdAtMs: now,
       lastActivityMs: now,
       ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
-    })
+    }, input.deliveredMessageId)
     if (threadId) {
       this.host.store.bindRouteAlias(
         reminderRouteKey,

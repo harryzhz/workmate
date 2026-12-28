@@ -41,6 +41,7 @@ import { UNVERIFIED_BOARD_APP_MIGRATION } from './036-unverified-board-app.js'
 import { TOPIC_CLOSURE_MIGRATION } from './041-topic-closure.js'
 import { LIVE_ANSWERS_MIGRATION } from './042-live-answers.js'
 import { OUTBOUND_CARD_SANITIZATION_MIGRATION } from './043-outbound-card-sanitization.js'
+import { THREAD_PARTICIPATION_MIGRATION } from './044-thread-participation.js'
 
 export type { SqlMigration }
 export {
@@ -83,6 +84,7 @@ export {
   TOPIC_CLOSURE_MIGRATION,
   LIVE_ANSWERS_MIGRATION,
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
+  THREAD_PARTICIPATION_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -125,6 +127,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   TOPIC_CLOSURE_MIGRATION,
   LIVE_ANSWERS_MIGRATION,
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
+  THREAD_PARTICIPATION_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [

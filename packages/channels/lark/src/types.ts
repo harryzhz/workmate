@@ -1381,6 +1381,10 @@ export interface RoutingRuntimeContext {
   readonly hasEphemeralRouterThread?: (routeKey: string) => boolean
   readonly getRouteTrigger?: (routeKey: string) => string | undefined
   readonly hasRouteReplied?: (routeKey: string) => boolean
+  readonly hasOtherGroupBot?: () => boolean
+  /** Multi-bot follow-ups require a delivery receipt or a live human mention on this thread. */
+  readonly getThreadParticipation?: (routeKey: string) =>
+    'confirmed' | { readonly mentionRouteKey: string } | undefined
   readonly getPeerCollabHopCount?: (threadAnchor: string) => number | undefined
 }
 
