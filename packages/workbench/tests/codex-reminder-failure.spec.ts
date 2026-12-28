@@ -63,6 +63,21 @@ const nested = (error: object, message: string) => ({ message: JSON.stringify({ 
 const outerStatus = (status: number, message: string) =>
   nested({ message }, 'Request failed with status code ' + status)
 
+const httpEnvelope = (status: string, message: string) =>
+  ({ message: 'HTTP ' + status + ': ' + JSON.stringify({ error: { message } }) })
+
+const header = 'Authorization: Bearer SENSITIVE_HEADER'
+const diagnostics = 'Diagnostics: token SENSITIVE_HEADER'
+
+const privateSignals = [
+  ['request', 'Request: SENSITIVE_BODY %s'],
+  ['diagnostics', 'Diagnostics: SENSITIVE_BODY %s'],
+  ['authorization header', header + ' %s'],
+  ['URL', 'https://example.com/test?token=SENSITIVE_URL.%s'],
+  ['stack', 'Stack trace: SENSITIVE_TRACE %s'],
+  ['quoted credential', 'Rejected value "SENSITIVE_PRIMARY.%s", supplied as an access token.'],
+] as const
+
 describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex and reminder execution', method => {
   it.each([
     { label: 'credential', error: { status: 401, message: 'Incorrect API key provided: SENSITIVE_VALUE' }, keep: 'HTTP 401' },
@@ -97,9 +112,25 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
       label: 'outer argument error', keep: 'request timed out',
       error: nested({ message: 'request timed out' }, 'Invalid argument: unsupported model'),
     },
+    ...[
+      { label: 'plain denial', suffix: '' },
+      { label: 'denied before authorization', suffix: ' ' + header },
+      { label: 'denied before diagnostics', suffix: ' ' + diagnostics },
+    ].map(({ label, suffix }) => ({
+      label, keep: 'Permission denied',
+      error: nested({ message: 'socket hang up' }, 'Upstream: Permission denied.' + suffix),
+    })),
+    ...[header, diagnostics].map(suffix => ({
+      label: '403 before ' + suffix.split(':')[0], keep: '403',
+      error: nested({ message: 'request timed out' }, 'Upstream returned status code 403. ' + suffix),
+    })),
     {
-      label: 'denied before diagnostics', keep: 'Permission denied',
-      error: nested({ message: 'socket hang up' }, 'Upstream: Permission denied. Diagnostics: token SENSITIVE_VALUE'),
+      label: 'explicit authentication failure', keep: 'Invalid API key',
+      error: nested({ message: 'socket hang up' }, 'Authentication failed: invalid API key'),
+    },
+    {
+      label: '400 with a network error in the request copy', keep: 'HTTP 400',
+      error: httpEnvelope('400 Bad Request', 'Invalid input. Request: SENSITIVE_BODY socket hang up'),
     },
     { label: 'denied', error: nested({ status: 503, message: 'upstream rejected' }, 'Permission denied'), keep: '503' },
     { label: 'forbidden', error: nested({ status: 503, message: 'upstream rejected' }, 'HTTP 403 Forbidden'), keep: '403' },
@@ -134,6 +165,14 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
   it.each([
     { keep: '429', error: outerStatus(429, 'throttled') },
     { keep: '503', error: outerStatus(503, 'upstream rejected') },
+    ...[
+      '', '. ' + header, '\n' + header, '. ' + diagnostics,
+      ' https://example.com/test?token=SENSITIVE_URL', ' while refreshing the access token',
+    ].map(suffix => ({ keep: 'timed out', error: { message: 'Request timed out' + suffix } })),
+    {
+      keep: 'HTTP 503',
+      error: httpEnvelope('503 Service Unavailable', 'Upstream is busy. Diagnostics: SENSITIVE_INPUT'),
+    },
     {
       keep: 'Timed out',
       error: nested({ message: 'busy' }, 'Request timed out. Request body: {"api_key":"SENSITIVE_VALUE","message":"Permission denied"}'),
@@ -143,28 +182,32 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     { keep: 'HTTP 429', error: nested({ status: 429 }, 'throttled') },
     { keep: 'HTTP 503', error: nested({ status: 503 }, 'upstream rejected') },
     { keep: 'ECONNRESET', error: { code: 'ECONNRESET', message: 'connection reset' } },
-  ])('retries $keep once after two minutes', async ({ error, keep }) => {
+  ])('retries $keep once after two minutes %#', async ({ error, keep }) => {
     const { attempt } = await setupReminder(method, error)
     const { result, summary } = await attempt()
     expect(result).toMatchObject({ status: 'scheduled', retryCount: 1 })
     expect(Date.parse(result.scheduledAt) - result.updatedAtMs).toBe(120_000)
-    expect(summary).toContain(keep)
+    expect(summary.toLowerCase()).toContain(keep.toLowerCase())
     expect((await attempt()).result).toMatchObject({ status: 'archived', resolution: 'error', retryCount: 1 })
   })
 
-  it.each(['Request', 'Diagnostics'])('ignores retry signals inside %s text', async label => {
-    for (const [code, message, status] of [
-      [503, 'Invalid input', 'archived'],
-      [401, 'socket hang up', 'scheduled'],
-    ] as const) {
-      const error = nested({ message }, label + ': SENSITIVE_BODY status code ' + code)
+  for (const [source, template] of privateSignals) {
+    it.each([
+      ['status code 503', 'Invalid input', 'archived'],
+      ['request timed out', 'Invalid input', 'archived'],
+      ['status code 401', 'socket hang up', 'scheduled'],
+      ['Permission denied', 'socket hang up', 'scheduled'],
+      ['invalid API key', 'socket hang up', 'scheduled'],
+    ] as const)('ignores %s inside ' + source, async (signal, message, status) => {
+      const error = nested({ message }, template.replace('%s', signal))
       const { attempt } = await setupReminder(method, error)
       const { result, summary } = await attempt()
       expect(result.status).toBe(status)
-      expect(summary).toContain(message)
-      expect(summary).not.toContain(String(code))
-    }
-  })
+      expect(result.retryCount ?? 0).toBe(status === 'scheduled' ? 1 : 0)
+      if (status === 'scheduled') expect(Date.parse(result.scheduledAt) - result.updatedAtMs).toBe(120_000)
+      expect(summary).toBe(message)
+    })
+  }
 
   it.each([
     { source: 'inner', error: nested({ status: 503 }, 'upstream rejected') },

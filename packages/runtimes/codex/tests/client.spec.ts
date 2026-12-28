@@ -160,6 +160,39 @@ describe('Codex terminal notifications', () => {
       expect((await finish(method, error)).errorMessage).toBe(label + ' · ' + reason)
     })
 
+    it.each([
+      ['Request timed out. Authorization: Bearer HIDDEN.401', 'Timed out'],
+      ['Network timeout while refreshing the access token', 'Network timeout'],
+      ['Upstream request failed: Permission denied. Authorization: Bearer HIDDEN', 'Permission denied'],
+      ['Connection to server timed out. Authorization: HIDDEN', 'Timed out'],
+      ['Request timed out. HTTP 401. Authorization: HIDDEN', 'HTTP 401'],
+      ['read ECONNRESET https://example.com/?token=HIDDEN', 'ECONNRESET'],
+      ['RPC error: status code 429. Diagnostics: token HIDDEN', 'HTTP 429'],
+      ['Request failed: invalid API key', 'Invalid API key'],
+      ['Upstream received status code 403. Authorization: Bearer HIDDEN', 'HTTP 403'],
+      ['Received status code 503. Cookie: HIDDEN', 'HTTP 503'],
+      ['Authentication failed: invalid_api_key HIDDEN', 'Invalid API key'],
+      ['Authentication failed: incorrect API key HIDDEN', 'Invalid API key'],
+      ['Upstream: Permission denied. Request body: HIDDEN token', 'Permission denied'],
+      ['socket hang up\nAuthorization: Bearer HIDDEN.status code 401', 'Socket hang up'],
+    ])('keeps only a trusted error label next to a credential %#', async (message, expected) => {
+      expect((await finish(method, { message })).errorMessage).toBe(expected)
+    })
+
+    it.each([
+      'Rejected HTTP 503, which is an expired access token',
+      'The string ECONNRESET was used as an API key',
+      'Invalid input. HIDDEN_PREFIX.ECONNRESET was used as a credential',
+      'Client supplied status code 429, which is an expired access token',
+      'Rejected "request timed out" as the supplied API key',
+      'Invalid value: service unavailable for password',
+      'Bearer HIDDEN.socket hang up',
+      'token=HIDDEN status code 503',
+    ])('never classifies a credential value as an error %#', async message => {
+      const error = { message, error: { message: 'Invalid input' } }
+      expect((await finish(method, error)).errorMessage).toBe('Invalid input')
+    })
+
     it('preserves the decisive classification even beyond the display limit', async () => {
       const message = 'request timed out ' + 'x'.repeat(500) + ' Permission denied'
       const { errorMessage } = await finish(method, { message })
