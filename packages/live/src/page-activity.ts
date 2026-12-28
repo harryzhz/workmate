@@ -15,7 +15,7 @@ type Reference = {
   scope: Scope
   members?: Map<string, Reference | undefined>
   observer?: Reference
-  context?: boolean
+  canvasTarget?: Reference
   // A new element is detached (null) until inserted. Its container may
   // itself be a new element that is mounted later in the startup sequence.
   container?: Reference | null
@@ -45,6 +45,7 @@ class Scope {
 
 function key(node: AnyNode, computed = false) {
   if (!computed && node.type === 'Identifier') return node.name
+  if (node.type === 'TemplateLiteral' && !node.expressions.length) return node.quasis[0]?.value.cooked ?? ''
   return node.type === 'Literal' && typeof node.value === 'string' ? node.value : ''
 }
 
@@ -78,27 +79,49 @@ export class PageActivity {
   private readonly active = new Set<AnyNode>()
   private readonly values = new WeakMap<AnyNode, Reference>()
   private readonly handlers = new WeakMap<AnyNode, boolean>()
-  private readonly pending = new Set<Reference>()
-  // Charge function spans and individual attachment edges against a shared limit.
+  private readonly bindings = new Map<Reference, Set<string>>()
+  private readonly painted = new Set<Reference>()
+  // Calls, loop bodies and attachment edges share a single traversal budget.
   private remaining = STARTUP_BUDGET
+  private conditional = false
 
   inspect(tree: Program) {
-    recursive(tree, new Scope(), this.visitors)
-    for (const element of this.pending) {
-      let current: Reference | null | undefined = element
-      const seen = new Set<Reference>()
-      while (current && !seen.has(current) && this.remaining-- > 0) {
-        seen.add(current)
-        current = current.container
-      }
-      if (current === undefined) { this.interactive = true; break }
+    const root = new Scope()
+    const globalRef = (): Reference => ({ node: tree, scope: root })
+    root.locals.set('window', globalRef())
+    root.locals.set('document', { ...globalRef(), members: new Map([['body', globalRef()], ['documentElement', globalRef()]]) })
+    recursive(tree, root, this.visitors)
+    // Both bindings and paints can precede insertion into the document.
+    for (const target of this.painted) {
+      if (!this.mounted(target)) continue
+      this.canvas = this.renders = true
+      break
+    }
+    for (const [target, events] of this.bindings) {
+      if (events.size && this.mounted(target)) { this.interactive = true; break }
     }
   }
 
-  private bindHandler(receiver: Reference | undefined, handler: Reference | undefined) {
-    if (!this.hasHandler(handler)) return
-    if (receiver?.container !== undefined) this.pending.add(receiver)
-    else this.interactive = true
+  private mounted(element: Reference) {
+    let current: Reference | null | undefined = element
+    const seen = new Set<Reference>()
+    while (current && !seen.has(current) && this.remaining-- > 0) {
+      seen.add(current)
+      current = current.container
+    }
+    return current === undefined
+  }
+
+  private bindHandler(target: Reference | undefined, handler: Reference | undefined, property?: string) {
+    if (!this.hasHandler(handler)) {
+      if (target && property && !this.conditional) this.bindings.get(target)?.delete(property)
+      return
+    }
+    if (!target) { this.interactive = true; return }
+    const events = this.bindings.get(target) ?? new Set<string>()
+    // Clearing an on* property cannot remove an independently registered listener.
+    events.add(property ?? 'addEventListener')
+    this.bindings.set(target, events)
   }
 
   private hasHandler(ref?: Reference) {
@@ -144,7 +167,8 @@ export class PageActivity {
     }
     for (const stmt of node.body) {
       visit(stmt, scope)
-      if (stmt.type === 'ReturnStatement' || stmt.type === 'ThrowStatement') break
+      if (stmt.type === 'ReturnStatement' || stmt.type === 'ThrowStatement' ||
+          stmt.type === 'BreakStatement' || stmt.type === 'ContinueStatement') return stmt.type
     }
   }
 
@@ -179,12 +203,19 @@ export class PageActivity {
     } else if (name === 'observe') {
       this.follow(receiver?.observer, [], visit)
     } else if (member && name === 'getContext') {
-      this.values.set(node, { node, scope, context: true })
-    } else if (member && paint.test(name) && receiver?.context) {
-      this.canvas = this.renders = true
+      this.values.set(node, { node, scope, canvasTarget: receiver ?? { node: member.object, scope } })
+    } else if (member && paint.test(name) && receiver?.canvasTarget) {
+      this.painted.add(receiver.canvasTarget)
+    } else if (member && name === 'remove' && receiver) {
+      receiver.container = null
+    } else if (member && name === 'removeChild' && first) {
+      first.container = null
     } else if (member && /^(?:append|appendChild|prepend|insertBefore|replaceChildren|replaceChild|replaceWith|before|after)$/.test(name)) {
       this.renders = true
       this.mount(name, receiver, node.arguments, scope)
+      if (name === 'appendChild' && first) this.values.set(node, first)
+      if (name === 'replaceWith' && receiver) receiver.container = null
+      if (name === 'replaceChild' && second) second.container = null
     }
   }
 
@@ -194,7 +225,7 @@ export class PageActivity {
       const children = arg.type === 'SpreadElement' ? this.ref(arg.argument, scope)?.items : [this.ref(arg, scope)]
       for (const child of children ?? []) {
         if (this.remaining-- <= 0) return
-        if (child?.container !== undefined) child.container = container
+        if (child) child.container = container
       }
       if (/^(?:insertBefore|replaceChild|appendChild)$/.test(name)) break
     }
@@ -210,6 +241,39 @@ export class PageActivity {
       result.push(this.follow(fn, [receiver.items[i]], visit))
     }
     return result
+  }
+
+  private forOf(node: Extract<AnyNode, { type: 'ForOfStatement' }>, scope: Scope, visit: WalkerCallback<Scope>) {
+    const { left, right, body } = node
+    visit(right, scope)
+    // Unknown collections retain a single symbolic visit. Snapshot a known
+    // list's length so pushes in the loop cannot extend the traversal.
+    const items = this.ref(right, scope)?.items
+    const length = items?.length ?? 1
+    const cost = left.end - left.start + body.end - body.start
+    const declaration = left.type === 'VariableDeclaration'
+    const pattern = declaration ? left.declarations[0]!.id : left
+    for (let i = 0; i < length && this.remaining >= cost; i++) {
+      this.remaining -= cost
+      const iteration = new Scope(scope, scope.result, scope.receiver)
+      const binding = declaration && left.kind !== 'var' ? iteration : scope
+      const owner = !declaration && pattern.type === 'Identifier' ? scope.owner(pattern.name) : binding
+      owner.bind(pattern, items?.[i])
+      if (body.type !== 'BlockStatement') visit(body, iteration)
+      else {
+        const exit = this.block(body, iteration, visit)
+        if (exit && exit !== 'ContinueStatement') break
+      }
+    }
+  }
+
+  // An indeterminate branch may install a handler, but cannot establish
+  // that a previously installed handler has definitely been cleared.
+  private optional(node: AnyNode, scope: Scope, visit: WalkerCallback<Scope>) {
+    const saved = this.conditional
+    this.conditional = true
+    visit(node, scope)
+    this.conditional = saved
   }
 
   private readonly visitors: RecursiveVisitors<Scope> = {
@@ -245,6 +309,9 @@ export class PageActivity {
     },
     AssignmentExpression: (node, scope, visit) => {
       visit(node.left, scope)
+      if (node.operator === '||=' || node.operator === '??=') {
+        if (callable(this.ref(node.left, scope)?.node)) return
+      }
       visit(node.right, scope)
       const value = this.ref(node.right, scope)
       if (node.left.type === 'Identifier') scope.owner(node.left.name).bind(node.left, value)
@@ -252,7 +319,7 @@ export class PageActivity {
       const name = key(node.left.property, node.left.computed)
       const receiver = this.ref(node.left.object, scope)
       if (receiver && name) (receiver.members ??= new Map()).set(name, value)
-      if (name.startsWith('on') && gesture.test(name.slice(2))) this.bindHandler(receiver, value)
+      if (name.startsWith('on') && gesture.test(name.slice(2))) this.bindHandler(receiver, value, name)
       if (/^(?:textContent|innerText|nodeValue)$/.test(name)) this.renders = true
     },
     CallExpression: (node, scope, visit) => this.call(node, scope, visit),
@@ -264,10 +331,12 @@ export class PageActivity {
     },
     IfStatement: (node, scope, visit) => this.branch(node, scope, visit),
     ConditionalExpression: (node, scope, visit) => this.branch(node, scope, visit),
+    ForOfStatement: (node, scope, visit) => this.forOf(node, scope, visit),
     WhileStatement: (node, scope, visit) => {
       visit(node.test, scope)
       const test = this.ref(node.test, scope)?.node
-      if (test?.type !== 'Literal' || test.value) visit(node.body, scope)
+      if (test?.type !== 'Literal') this.optional(node.body, scope, visit)
+      else if (test.value) visit(node.body, scope)
     },
     LogicalExpression: (node, scope, visit) => {
       visit(node.left, scope)
@@ -277,7 +346,8 @@ export class PageActivity {
         const useLeft = node.operator === '&&' ? !value : node.operator === '||' ? !!value : value != null
         if (useLeft) { this.values.set(node, left); return }
       }
-      visit(node.right, scope)
+      if (left?.node.type === 'Literal') visit(node.right, scope)
+      else this.optional(node.right, scope, visit)
       const right = this.ref(node.right, scope)
       if (right) this.values.set(node, right)
     },
@@ -287,10 +357,16 @@ export class PageActivity {
     visit(node.test, scope)
     const test = this.ref(node.test, scope)?.node
     const known = test?.type === 'Literal' ? !!test.value : undefined
-    if (known !== false) visit(node.consequent, scope)
-    if (known !== true && node.alternate) visit(node.alternate, scope)
-    if (node.type === 'ConditionalExpression' && known !== undefined) {
-      const result = this.ref(known ? node.consequent : node.alternate, scope)
+    if (known === undefined) {
+      this.optional(node.consequent, scope, visit)
+      if (node.alternate) this.optional(node.alternate, scope, visit)
+      return
+    }
+    const selected = known ? node.consequent : node.alternate
+    if (!selected) return
+    visit(selected, scope)
+    if (node.type === 'ConditionalExpression') {
+      const result = this.ref(selected, scope)
       if (result) this.values.set(node, result)
     }
   }
