@@ -141,6 +141,29 @@ async function startMockServer(
 }
 
 describe('CLI UX, declarative flag spec, offline help, and compact outputs', () => {
+  it('preflights a complete reply offline and returns only safe diagnostics', async () => {
+    const env = { WORKMATE_DATA_DIR: makeTempDir() }
+    const run = (input: string) => runCliWithStdin(['page', 'check'], env, input)
+    const page = (source: string) => ['公开摘要', '```workmate-page', source, '```'].join('\n')
+    const source = '<button>选择</button><script>document.querySelector("button").onclick=e=>e.target.textContent="变化"</script>'
+    for (const [input, reason] of [
+      ['公开摘要', 'missing'], [page(source).slice(0, -3), 'incomplete'],
+      [page(source) + '\n' + page(source), 'multiple'], [page('<main></main>'), 'empty'],
+      [page('<button>选择</button>'), 'inactive'], [page('<p>launchToken</p>' + source), 'privacy'],
+      [page('<button>选择</button><script>const x=</script>'), 'syntax'],
+      [page('<iframe></iframe>' + source), 'unsafe'], ['字'.repeat(45000), 'oversize'],
+    ] as const) {
+      const result = await run(input)
+      expect(result.exitCode).toBe(1)
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, reason, hint: expect.any(String) })
+      expect(result.stdout + result.stderr).not.toMatch(/公开摘要|launchToken|<script>|<button>|变化/)
+    }
+    const accepted = await run(page('<style>/* note */button{padding:1em}</style>' + source))
+    expect(accepted.exitCode).toBe(0)
+    expect(JSON.parse(accepted.stdout)).toEqual({ ok: true, repairs: ['style-comment'] })
+    expect(readdirSync(env.WORKMATE_DATA_DIR)).toEqual([])
+  }, 30000)
+
   it('declares every CLI flag read across packages/cli/bin/** in cli-spec.mjs (SSOT audit)', async () => {
     const specMod = (await import(join(cliBinDir, 'commands', 'cli-spec.mjs'))) as {
       CLI_GLOBAL_FLAGS: readonly string[]

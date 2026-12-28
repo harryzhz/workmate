@@ -111,7 +111,7 @@ describe('published sandbox pages', () => {
     expect(progress.mock.calls).toEqual([[example + '\n\n公开补充']])
     expect(tracker.result()).toBe(example)
     expect(tracker.hasPageOutput).toBe(true)
-    expect(tracker.liveProposal()).toEqual({ seq: 6 })
+    expect(tracker.liveProposal()).toEqual({ seq: 6, issue: 'format' })
 
     const { service } = await setup()
     const prepare = vi.spyOn(service, 'prepare')
@@ -129,6 +129,90 @@ describe('published sandbox pages', () => {
       expect(payload).not.toMatch(/privateSource|workmate-page|打开交互页|privateSession/)
     }
     expect(prepare).not.toHaveBeenCalled()
+  })
+
+  function deliverCandidate(service: LiveService, reply: string) {
+    const tracker = new TurnFinalReplyTracker()
+    tracker.onEvent({ type: 'assistant/message', seq: 9,
+      data: { turn: 1, message: { content: reply.split('\n').map(text => ({ type: 'text', text })) } } } as never)
+    const sendReply = vi.fn<LarkBotTransport['sendReply']>().mockResolvedValue(receiptFor('answer')[0]!)
+    const warn = vi.fn()
+    const deliver = () => deliverLive({
+      service, msg, session: 'session', proposal: tracker.liveProposal(), transport: { sendReply },
+      signal: new AbortController().signal, cancelled: () => false, record: vi.fn(), warn,
+      empty: false, useCard: true, footer, replyMode: 'reply', text: tracker.result(),
+    })
+    return { sendReply, warn, deliver }
+  }
+
+  it.each([
+    ['missing', '从起点开始。', '没有生成'],
+    ['incomplete', raw.slice(0, -3), '生成不完整'],
+    ['multiple', raw + '\n' + raw, '多个页面'],
+    ['format', raw + '\n结论', '格式不正确'],
+    ['oversize', raw.replace(program, '<p>' + '文'.repeat(17000) + '</p>'), '大小限制'],
+    ['privacy', raw.replace(program, '<p>launchToken</p>' + program), '敏感信息'],
+    ['syntax', raw.replace('let position = 0', 'let position = ;'), '代码有误'],
+    ['unsafe', raw.replace('let position = 0', 'fetch("/")'), '安全检查'],
+    ['empty', raw.replace(program, '<canvas></canvas>'), '没有可显示'],
+    ['inactive', raw.replace(program, '<button>前进</button>'), '缺少有效操作'],
+    ['empty', raw.replace(program, '<canvas></canvas><script>const c=document.querySelector("canvas");Number(c.width);c.onclick=()=>c.getContext("2d").fillRect(0,0,10,10)</script>'), '没有可显示'],
+    ['inactive', raw.replace(program, '<button>前进</button><script>function run(){}document.querySelector("button").onclick=run</script>'), '缺少有效操作'],
+    ['inactive', raw.replace(program, '<style>#other:checked+output{display:block}</style><input id="flag" type="checkbox"><output>详情</output>'), '缺少有效操作'],
+    ['address', raw, '发布地址不可用'],
+    ['disabled', raw, '未启用'],
+    ['access', raw, '无法发布'],
+  ])('keeps the body once and withholds the capability on %s', async (reason, reply, notice) => {
+    const { service, host, getBot } = await setup()
+    if (reason === 'address') host.origin = () => 'https://example.org/private-address'
+    if (reason === 'disabled') getBot.mockReturnValue({ ...bot, experimental: { live: false } })
+    if (reason === 'access') host.store.getBindingBySessionId = () => undefined
+    const { sendReply, warn, deliver } = deliverCandidate(service, reply)
+    const result = await deliver()
+    expect(result.text).toContain('从起点开始。')
+    expect(result.text).toContain(notice)
+    expect(sendReply).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('（' + reason + '）'))
+    const sent = JSON.stringify(sendReply.mock.calls)
+    expect(sent).toContain(notice)
+    expect(sent + JSON.stringify(warn.mock.calls)).not.toMatch(/请补充|重试|打开交互页|private-address|launchToken|<button>|<script>|workmate-page/)
+    expect((await service.owner('session', 9, { op: 'read' })).page).toBeUndefined()
+  })
+
+  it('publishes the corrected page only on the final receipt and rechecks it on both read paths', async () => {
+    const { service } = await setup()
+    const candidate = raw.replace(program, '<style>/* chart */button{padding:1em}</style>' + program)
+    const { deliver, sendReply } = deliverCandidate(service, candidate)
+    sendReply.mockImplementationOnce(async () => {
+      expect((await service.owner('session', 9, { op: 'read' })).page).toBeUndefined()
+      return receiptFor('answer')[0]!
+    })
+    await deliver()
+    expect(sendReply).toHaveBeenCalledOnce()
+    const body = JSON.stringify(sendReply.mock.calls)
+    expect(body.match(/打开交互页/g)).toHaveLength(1)
+    const id = body.match(/workmate-live#([\w-]{32})/)![1]!
+    const owner = await service.owner('session', 9, { op: 'read' })
+    expect(owner.page?.html).toBe('<style>button{padding:1em}</style>' + program)
+    expect(await service.sidebar({ id, op: 'read' })).toEqual(owner)
+    service.revoke('bot', 'answer')
+    expect((await service.sidebar({ id, op: 'read' })).unavailable).toBe(true)
+  })
+
+  it.each(['rejected', 'unknown', 'access', 'storage'] as const)('distinguishes %s without repeating a final card', async mode => {
+    const { service, getBot } = await setup()
+    const { deliver, sendReply } = deliverCandidate(service, raw)
+    sendReply.mockImplementationOnce(async options => {
+      if (mode === 'rejected') options.onAttemptState?.('rejected')
+      if (mode === 'unknown' || mode === 'rejected') throw Error('private failure')
+      if (mode === 'access') getBot.mockReturnValue({ ...bot, enabled: false })
+      if (mode === 'storage') db.prepare('PRAGMA query_only=ON').run()
+      return receiptFor('answer')[0]!
+    })
+    const expected = { rejected: '渠道已拒绝', unknown: '回复未确认', access: '权限已失效', storage: '正文已送达' }
+    await expect(deliver()).rejects.toThrow(expected[mode])
+    expect(sendReply).toHaveBeenCalledOnce()
+    expect((await service.owner('session', 9, { op: 'read' })).page).toBeUndefined()
   })
 
   it('keeps full text and sends one native link with no session, credentials or navigation parameters', () => {

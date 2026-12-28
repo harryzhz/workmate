@@ -17,7 +17,8 @@ describe('Live admission and delivery', () => {
     expect(hint?.match(/```workmate-page/g)).toHaveLength(1)
     expect(hint).toMatch(/<style>.*主体.*顶层.*<script>/)
     expect(hint).toMatch(/省略 xmlns 和注释.*模块、动态加载/)
-    for (const token of ['完整解答问题', '--wm-accent', 'wm:themechange', '320px', '48 KiB', '禁止外链']) {
+    for (const token of ['完整解答问题', '--wm-accent', 'wm:themechange', '320px', '48 KiB', '禁止外链',
+      'workmate page check', '直接操作', '示例数据', '不要传入私有内容']) {
       expect(hint).toContain(token)
     }
     expect(hint).not.toMatch(/workmate-live|workmate-history|JSX/)
@@ -75,12 +76,12 @@ describe('Live admission and delivery', () => {
     await tracker.flush()
     expect(send.mock.calls).toEqual([['工具进度']])
     expect(tracker.result()).toBe('公开结论')
-    expect(tracker.liveProposal()).toEqual({ seq: 42 })
+    expect(tracker.liveProposal()).toEqual({ seq: 42, issue: 'format' })
     emit(['重试结论', '```workmate-li', 've-jsx\n私有内容'])
     await tracker.flush()
     expect(send.mock.calls).toEqual([['工具进度'], ['公开结论']])
     expect(tracker.result()).toBe('重试结论')
-    expect(tracker.liveProposal()).toEqual({ seq: 42 })
+    expect(tracker.liveProposal()).toEqual({ seq: 42, issue: 'format' })
   })
 
   it.each([

@@ -76,6 +76,10 @@ workmate history --thread none --limit 30 [--compact] # 整群主消息流
 workmate message om_xxx [--no-download] [--raw] [--download-dir ./.workmate/attachments/quoted]
 ```
 
+### 交互页离线预检
+
+生成原生交互页时可用 `workmate page check < reply.md`。标准输入为可公开的正文和唯一末尾 `workmate-page` 围栏。只在本地检查，不执行、发布或回显源码。失败时根据 `reason` 和 `hint` 只修当前页并复验一次。通过时 `repairs` 列出发布前可自动修正的项目。不要将私有内容作为测试输入。首屏与操作仍需在浏览器核对。
+
 ### 5. 一次性跟进提醒（`reminder`）、Worktree 与工作日
 
 `reminder` 到期触发一次自动归档；**群聊必填 `--mention <open_id:负责人>`**（可选 `--cc <open_id:抄送人>`、`--urgency high`）；创建前先 `list` 去重，单链限续查 3 次 / 14 天 / 指令 ≤ 2400 字：

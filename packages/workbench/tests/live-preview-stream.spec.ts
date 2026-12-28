@@ -13,7 +13,7 @@ import { OutboundCardRepo } from '../src/storage/outbound-card-repo.js'
 const receipt = { messageId: 'early', chatId: 'room', larkAppId: 'app' }
 const origin = 'https://example.org'
 const header = '非预览正文\n```workmate-page\n'
-const program = '<button>步骤一</button><script>const privateScript = 1</script>'
+const program = '<button>步骤一</button><script>const privateScript = document.querySelector("button"); privateScript.addEventListener("click", () => privateScript.textContent = "步骤二")</script>'
 
 // Exercise the real request parser and streaming handler without opening a socket.
 class Sink extends EventEmitter {

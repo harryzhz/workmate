@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { pageLinks, type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import { PAGE_FORMAT, type LiveResponse } from '@workmate/live'
+import { checkPage, type PageIssue } from '@workmate/live/sandbox'
 import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { liveEnabled } from './policy.js'
@@ -11,6 +12,8 @@ import { PagePreviews } from './previews.js'
 import { PreviewRetirements } from './preview-retirement.js'
 import { PagePublications } from './publication.js'
 import { validatePage } from './page-sandbox.js'
+
+export type PagePreparationIssue = PageIssue | 'access' | 'disabled' | 'address' | 'cancelled' | 'recalled'
 
 interface Host {
   store: Pick<LarkBridgeStore, 'db' | 'getBot' | 'getEffectiveGroup' | 'getBindingBySessionId' | 'getManagedSession'> &
@@ -93,29 +96,40 @@ export class LiveService {
   }
 
   async prepare(msg: InboundLarkMessage, session: string, seq: number, program: string,
-    replyMode: SendLarkReplyOptions['replyMode'], signal?: AbortSignal) {
-    if (signal?.aborted || this.host.signal.aborted || msg.localBusSynthetic ||
-        msg.senderType !== 'user' || !msg.senderOpenId || !msg.chatId || !msg.messageId ||
-        !msg.larkAppId || !session || !Number.isSafeInteger(seq) || seq < 0) return
-    if (!liveEnabled(this.host.store.getBot(msg.botId), msg, this.host.store)) return
+    replyMode: SendLarkReplyOptions['replyMode'], signal?: AbortSignal,
+    onReject?: (issue: PagePreparationIssue) => void) {
+    const reject = (issue: PagePreparationIssue) => {
+      onReject?.(issue)
+      return undefined
+    }
+    if (signal?.aborted || this.host.signal.aborted) return reject('cancelled')
+    if (msg.localBusSynthetic || msg.senderType !== 'user' || !msg.senderOpenId || !msg.chatId || !msg.messageId ||
+        !msg.larkAppId || !session || !Number.isSafeInteger(seq) || seq < 0) return reject('access')
+    if (!liveEnabled(this.host.store.getBot(msg.botId), msg, this.host.store)) return reject('disabled')
     const anchor = pageReplyAnchor(msg, replyMode)
     const initialIds = anchor === msg.messageId ? [msg.messageId] : [msg.messageId, anchor]
-    if (this.hasRecalled(msg, initialIds)) return
-    const html = validatePage(program)
-    if (!html) return
+    if (this.hasRecalled(msg, initialIds)) return reject('recalled')
+    const checked = checkPage(program)
+    if (!checked.ok) return reject(checked.reason)
     const answer: PageAnswer = {
       id: key(), bot: msg.botId, app: msg.larkAppId, chat: msg.chatId, group: msg.chatType === 'group',
       source: msg.messageId, session, seq, message: '', expires: Date.now() + 7 * 86400000,
-      format: PAGE_FORMAT, html,
+      format: PAGE_FORMAT, html: checked.source,
     }
     const available = (associated = initialIds) =>
       !signal?.aborted && !this.hasRecalled(msg, associated) && this.active(answer)
-    if (!available()) return
+    if (!available()) return reject('access')
     // New links grant only this answer. They never enter the legacy follow candidate set.
-    const entry = { origin: this.host.origin(), id: answer.id }
-    pageLinks(entry)
+    let entry
+    try {
+      entry = { origin: this.host.origin(), id: answer.id }
+      pageLinks(entry)
+    } catch {
+      // Origin providers and URL parsing can include a private address in their errors.
+      return reject('address')
+    }
     return {
-      entry, available,
+      entry, available, repairs: checked.repairs,
       delivered: (receipts: readonly SendLarkReplyResult[]) => {
         const ids = confirmedParts(msg, replyMode, receipts)
         if (!ids || !available()) return false

@@ -261,15 +261,26 @@ function uniquePage({ pages, programs, plans, histories, text, fragmented }: Ret
 
 // Only a single complete, final page following public prose is a proposal.
 // The server separately validates this untrusted source before publication.
-function validPage(raw: string, answer: ReturnType<typeof splitAnswer>) {
-  const { page, pageEnd } = answer
-  if (!uniquePage(answer) || !page.trimStart().startsWith('<') || raw.slice(pageEnd).trim()) return
-  if (fitsBytes(raw, MAX_PROGRAM_ANSWER) && fitsBytes(page, MAX_PAGE_BYTES)) return page
+export type PageFormatIssue = 'oversize' | 'multiple' | 'incomplete' | 'format' | 'no-body'
+function pageCandidate(raw: string, answer: ReturnType<typeof splitAnswer>): {
+  program?: string; pageIssue?: PageFormatIssue
+} {
+  const { page, pageEnd, pages, programs, plans, histories } = answer
+  if (!hasPrivateBlock(answer)) return {}
+  if (!fitsBytes(raw, MAX_PROGRAM_ANSWER) || !fitsBytes(page, MAX_PAGE_BYTES)) return { pageIssue: 'oversize' }
+  if (pages + programs + plans + histories > 1) return { pageIssue: 'multiple' }
+  if (answer.fragmented) return { pageIssue: 'format' }
+  if (answer.pageStart !== undefined) return { pageIssue: 'incomplete' }
+  if (!answer.text.trim()) return { pageIssue: 'no-body' }
+  if (!uniquePage(answer) || !page.trimStart().startsWith('<') || raw.slice(pageEnd).trim()) {
+    return { pageIssue: 'format' }
+  }
+  return { program: page }
 }
 
 export function readPage(raw: string) {
   if (raw.length > MAX_PROGRAM_ANSWER || !raw.includes(PAGE_FENCE)) return undefined
-  return validPage(raw, splitAnswer(raw))
+  return pageCandidate(raw, splitAnswer(raw)).program
 }
 
 // A streaming reader needs to distinguish “not a page yet” from invalidation
@@ -283,7 +294,7 @@ export function inspectPageFence(raw: string) {
     // A literal example can contain the complete keyword before the real
     // opener has finished. Its redaction-only prefix is not a failed page.
     if (answer.fragmented && !answer.pageEnd) return
-    const source = validPage(raw, answer)
+    const source = pageCandidate(raw, answer).program
     return source ? { state: 'complete' as const, source } : 'rejected' as const
   }
   if (!uniquePage(answer)) return 'rejected' as const
@@ -327,7 +338,7 @@ export interface ReplyBlockOptions {
 }
 
 function projectBlocks(texts: string[], options?: ReplyBlockOptions): {
-  texts: string[]; pageDetected?: boolean; program?: string
+  texts: string[]; pageDetected?: boolean; program?: string; pageIssue?: PageFormatIssue
 } {
   if (!texts.some(text => /[`~]/.test(text))) return { texts }
   const joined = texts.join('\n')
@@ -341,11 +352,12 @@ function projectBlocks(texts: string[], options?: ReplyBlockOptions): {
   }
   const answer = splitAnswer(joined, breaks, options?.deduplicatedMarkers ? breaks : embedded)
   const visible = publicText(joined, answer)
+  const { program, pageIssue } = pageCandidate(joined, answer)
   // Do not let downstream per-block trimming promote an indented example.
   return {
     texts: visible !== joined || indentedExample.test(joined) ? [visible] : texts,
     pageDetected: hasPrivateBlock(answer),
-    program: validPage(joined, answer),
+    program, pageIssue,
   }
 }
 

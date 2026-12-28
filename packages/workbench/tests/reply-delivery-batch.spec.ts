@@ -10,7 +10,7 @@ import type {
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
 import { LiveService } from '../src/live/service.js'
-import * as pageSandbox from '../src/live/page-sandbox.js'
+import * as pageSandbox from '@workmate/live/sandbox'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
@@ -485,7 +485,7 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
   const { host, acquired, effectiveDecision, latestItem, bot, transport } = h
   const dir = mkdtempSync(join(tmpdir(), 'wm-page-reload-'))
   const store = new LarkBridgeStore(dir)
-  const validate = vi.spyOn(pageSandbox, 'validatePage')
+  const validate = vi.spyOn(pageSandbox, 'checkPage')
   onTestFinished(() => {
     validate.mockRestore()
     store.close()

@@ -9,11 +9,11 @@ import { LiveService } from '../src/live/service.js'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { OutboundCardRepo } from '../src/storage/outbound-card-repo.js'
 import { legacyAnswer } from './legacy-live-fixture.js'
+import { quantityPage as page } from './live-page-fixture.js'
 
 const targets = ['question', 'anchor', 'root', 'first', 'middle', 'last']
 const denied = { owner: false, sidebar: false, check: false }
 const visible = { owner: true, sidebar: true, check: true }
-const page = '<input type="range" min="1" max="10">'
 
 function fixture(chatType: 'group' | 'p2p' = 'group', path = ':memory:') {
   const db = new BridgeDatabase(path)

@@ -28,11 +28,21 @@ describe('private page fences', () => {
     }
   })
 
+  it.each([
+    [reply.slice(0, -3), 'incomplete'], [reply + '\n' + page, 'multiple'], [page, 'no-body'],
+    [reply + '\n还有正文', 'format'], [reply.replace(header, header + ' v=2'), 'format'],
+  ])('identifies a malformed final reply without returning its source %#', (raw, pageIssue) => {
+    const result = projectReplyBlocks([raw])
+    expect(result.pageIssue).toBe(pageIssue)
+    expect(result.program).toBeUndefined()
+    expect(JSON.stringify(result)).not.toContain('仅限页面')
+  })
+
   it('never exposes a partial header or interrupted source at any streaming cut', () => {
     for (let end = 4; end < page.length; end++) {
       const partial = page.slice(0, end)
       expect(publicReply(body + '\n' + partial)).toBe(body)
-      expect(projectReplyBlocks([body, partial])).toEqual({ texts: [body], pageDetected: true })
+      expect(projectReplyBlocks([body, partial])).toEqual({ texts: [body], pageDetected: true, pageIssue: expect.any(String) })
     }
   })
 
@@ -51,7 +61,7 @@ describe('private page fences', () => {
 
   it('hides a second reserved opener even when it is fragmented inside an incomplete page', () => {
     const projected = projectReplyBlocks([body, header, '<main>', '```workmate-pa', 'ge', 'private', '```', html, '```'])
-    expect(projected).toEqual({ texts: [body], pageDetected: true })
+    expect(projected).toEqual({ texts: [body], pageDetected: true, pageIssue: 'format' })
   })
 
   it('keeps literal examples visible and never grants them a page', () => {
@@ -72,7 +82,7 @@ describe('private page fences', () => {
     expect(projectReplyBlocks([prefix, full]).program).toBe(source)
     expect(projectReplyBlocks([prefix + 'x', full]).program).toBeUndefined()
     const over = full.replace('ab', 'abc')
-    expect(projectReplyBlocks([body, over])).toEqual({ texts: [body], pageDetected: true })
+    expect(projectReplyBlocks([body, over])).toEqual({ texts: [body], pageDetected: true, pageIssue: 'oversize' })
   })
 })
 
@@ -89,7 +99,7 @@ describe('adjacent public code and private source', () => {
           for (let second = first + 1; second <= open.length; second++) {
             const parts = [open.slice(0, first), open.slice(first, second), open.slice(second)].filter(Boolean)
             const blocks = [prefix, ...parts, html, fence, '公开尾句']
-            expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix + '\n\n公开尾句'], pageDetected: true })
+            expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix + '\n\n公开尾句'], pageDetected: true, pageIssue: expect.any(String) })
           }
         }
       }
@@ -102,7 +112,7 @@ describe('adjacent public code and private source', () => {
     const example = [...prefix, ...split]
     expect(publicReplyBlocks(example)).toEqual(example)
     const adjacent = [...example, ...split]
-    expect(projectReplyBlocks(adjacent)).toEqual({ texts: [example.join('\n')], pageDetected: true })
+    expect(projectReplyBlocks(adjacent)).toEqual({ texts: [example.join('\n')], pageDetected: true, pageIssue: expect.any(String) })
     expect(projectReplyBlocks([...prefix, '```', page])).toMatchObject({ program: html })
   })
 
@@ -116,7 +126,7 @@ describe('adjacent public code and private source', () => {
         expect(publicReplyBlocks(fields, { deduplicatedMarkers: true })).toEqual([example + '\n\n公开尾句'])
         expect(projectReplyBlocks(fields)).toEqual({ texts: fields, pageDetected: false })
         const original = [fields[0]!, mark, ...fields.slice(1)]
-        expect(projectReplyBlocks(original)).toEqual({ texts: [example + '\n\n公开尾句'], pageDetected: true })
+        expect(projectReplyBlocks(original)).toEqual({ texts: [example + '\n\n公开尾句'], pageDetected: true, pageIssue: expect.any(String) })
       }
     }
   })
@@ -132,7 +142,7 @@ describe('adjacent public code and private source', () => {
         const fields = [example, ...Array<string>(copies).fill(pair), ...tail]
         const cached = [example, pair, ...tail]
         const visible = [example + '\n\n公开尾句']
-        expect(projectReplyBlocks(fields)).toEqual({ texts: visible, pageDetected: true })
+        expect(projectReplyBlocks(fields)).toEqual({ texts: visible, pageDetected: true, pageIssue: expect.any(String) })
         expect(projectReplyBlocks(cached)).toEqual({ texts: cached, pageDetected: false })
         expect(publicReplyBlocks(cached, { deduplicatedMarkers: true })).toEqual(visible)
         const attached = [example + '\n' + pair, ...tail]
@@ -144,6 +154,6 @@ describe('adjacent public code and private source', () => {
   it('keeps a long series of short literal markers intact before a separate private block', () => {
     const prefix = ['````md', ...Array<string>(16_000).fill('`'), '````']
     const blocks = [...prefix, '`', '`', '`workmate-page', html, '```']
-    expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix.join('\n')], pageDetected: true })
+    expect(projectReplyBlocks(blocks)).toEqual({ texts: [prefix.join('\n')], pageDetected: true, pageIssue: expect.any(String) })
   })
 })

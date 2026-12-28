@@ -5,6 +5,14 @@ import {
 import { MAX_PAGE_BYTES, MAX_PROGRAM_ANSWER } from './index.js'
 import { isPagePublic } from './page-privacy.js'
 import { pageScript, safeScriptPrefix } from './page-script.js'
+import { inactiveReason, PageActivity } from './page-activity.js'
+import { repairPage, type PageRepair } from './page-repair.js'
+
+export type { PageRepair }
+type Mode = 'streaming' | 'published' | 'candidate'
+export type PageDetail = 'unsupported-tag' | 'unsupported-attribute' | 'restricted-style' | 'restricted-script'
+type Diagnostic = PageIssue | PageDetail
+export type PageIssue = 'oversize' | 'privacy' | 'syntax' | 'unsafe' | 'empty' | 'inactive'
 
 const html = new Set((
   'main section article aside header footer nav figure figcaption div span p br hr b i strong em small sub sup ' +
@@ -60,11 +68,12 @@ class PageParser extends Parser<DefaultTreeAdapterMap> {
   }
 }
 
-function readTree(raw: string, streaming: boolean) {
+function readTree(raw: string, mode: Mode) {
+  const streaming = mode === 'streaming'
   let incomplete = false
   let invalidCharacter = false
   const parser = new PageParser({
-    sourceCodeLocationInfo: streaming,
+    sourceCodeLocationInfo: mode !== 'published',
     onParseError({ code }) {
       if (code === 'missing-doctype') return
       if (code === 'null-character-reference' || code === 'control-character-reference' ||
@@ -79,77 +88,107 @@ function readTree(raw: string, streaming: boolean) {
   return { tree: parser.document, incomplete, invalidCharacter, pending: tokens?.pendingTag }
 }
 
-function inspectPage(raw: string, privacy: (text: string) => boolean, streaming: boolean, limit = MAX_PAGE_BYTES) {
-  if (typeof raw !== 'string' || raw.length > limit ||
-      new TextEncoder().encode(raw).length > limit || !privacy(raw)) return 'rejected' as const
+// Reject truncated new submissions without changing how legacy pages or
+// unfinished previews are read. Optional HTML end tags are valid.
+const optionalEnd = new Set('br hr img input col p li dt dd thead tbody tfoot tr th td colgroup option optgroup'.split(' '))
+function truncated(node: Tree.Element, source: string) {
+  const location = node.sourceCodeLocation
+  if (!location?.startTag || location.endTag || optionalEnd.has(node.tagName)) return false
+  return !node.namespaceURI.endsWith('/svg') || source.slice(location.startTag.endOffset - 2, location.startTag.endOffset) !== '/>'
+}
+
+interface Approved {
+  roots: Tree.ChildNode[]
+  styles: string[]
+  hasScriptPending: boolean
+  activity: PageActivity
+  program: NonNullable<ReturnType<typeof pageScript>>
+}
+
+function inspectPage(raw: string, privacy: (text: string) => boolean, mode: Mode, limit = MAX_PAGE_BYTES)
+: Approved | Diagnostic | undefined {
+  const streaming = mode === 'streaming'
+  if (typeof raw !== 'string') return 'syntax'
+  if (raw.length > limit || new TextEncoder().encode(raw).length > limit) return 'oversize'
+  if (!privacy(raw)) return 'privacy'
   // A single UTF-16 code unit or incomplete numeric entity may decode to a
   // control character at EOF. Wait for the next unit before parsing that tail.
   const source = streaming ? raw.replace(/(?:[\ud800-\udbff]|&#(?:x[\da-f]*|\d*))$/i, '') : raw
   if (!source.trim()) return
-  if (!source.trimStart().startsWith('<') || invalidText.test(source)) return 'rejected' as const
-  const inspect = (value: string) => !invalidText.test(value) && !external.test(value) && privacy(value)
+  if (!source.trimStart().startsWith('<') || invalidText.test(source)) return 'syntax'
+  let privateValue = false
+  function allowed(value: string) {
+    if (!privacy(value)) privateValue = true
+    return !privateValue
+  }
+  const inspect = (value: string) => allowed(value) && !invalidText.test(value) && !external.test(value)
   const attribute = ({ name, value }: Token.Attribute, partial = false) =>
-    (name === 'src' ? privacy(value) : inspect(value)) && validAttribute(name, value, partial)
+    (name === 'src' ? allowed(value) : inspect(value)) && validAttribute(name, value, partial)
   try {
-    const { tree, pending, incomplete, invalidCharacter } = readTree(source, streaming)
-    if (invalidCharacter) return 'rejected' as const
+    const { tree, pending, incomplete, invalidCharacter } = readTree(source, mode)
+    if (invalidCharacter || !streaming && incomplete) return 'syntax'
     if (pending && (!tagNames.some(name => name.startsWith(pending.tagName)) ||
         ((pending.tagName === 'style' || pending.tagName === 'script') && pending.attrs.length) ||
-        pending.attrs.some(attr => !attribute(attr, true)))) return 'rejected' as const
+        pending.attrs.some(attr => !attribute(attr, true)))) return 'unsafe'
     let wait = incomplete || raw !== source || !!pending?.attrs.length
     const roots: Tree.ChildNode[] = []
     const styles: string[] = []
     let script: string | undefined
     let elements = 0
-    let valid = true
+    let failure: Diagnostic | undefined
     function visit(node: Tree.ChildNode, depth: number, root: boolean) {
-      if (!valid || depth > MAX_DEPTH) { valid = false; return }
+      if (failure) return
+      if (depth > MAX_DEPTH) { failure = 'oversize'; return }
       if (node.nodeName === '#comment' || node.nodeName === '#documentType') return
       if ('value' in node) {
-        if (!inspect(node.value)) valid = false
+        if (!inspect(node.value)) failure = 'unsafe'
         if (root) roots.push(node)
         return
       }
       if (!('tagName' in node)) return
       const tag = node.tagName
       if (containers.has(tag)) {
-        if (node.attrs.some(a => !['lang', 'dir'].includes(a.name) || !inspect(a.value))) valid = false
+        if (node.attrs.some(a => !['lang', 'dir'].includes(a.name) || !inspect(a.value))) failure = 'unsupported-attribute'
         for (const child of node.childNodes) visit(child, depth + 1, true)
         return
       }
-      const allowed = node.namespaceURI.endsWith('/svg') ? svg : html
-      if (!allowed.has(tag) || node.attrs.some(attr => !attribute(attr))) { valid = false; return }
+      if (mode === 'candidate' && truncated(node, source)) wait = true
+      const tags = node.namespaceURI.endsWith('/svg') ? svg : html
+      if (!tags.has(tag)) { failure = 'unsupported-tag'; return }
+      if (node.attrs.some(attr => !attribute(attr))) { failure = 'unsupported-attribute'; return }
       if (tag === 'style' || tag === 'script') {
         const open = streaming && !node.sourceCodeLocation?.endTag
         const value = node.childNodes.map(child => 'value' in child ? child.value : '').join('')
         const text = open ? value.replace(/<\/(?:style|script)\s*$/i, '') : value
-        if (node.attrs.length || !inspect(text) || /<\/(?:style|script)|<!--/i.test(text)) valid = false
+        if (node.attrs.length || !inspect(text) || /<\/(?:style|script)|<!--/i.test(text)) {
+          failure = tag === 'script' ? 'restricted-script' : 'restricted-style'
+        }
         if (tag === 'script') {
-          if (!root || script !== undefined || (open && !safeScriptPrefix(text, inspect))) valid = false
+          if (!root || script !== undefined || (open && !safeScriptPrefix(text, inspect))) failure = 'restricted-script'
           // Never compile or serialize the unfinished guest program.
           script = open ? '' : text
           return
         }
-        if (unsafeStyle(text, open)) valid = false
+        if (unsafeStyle(text, open)) failure = 'restricted-style'
         if (open) wait = true
         else styles.push(text)
-      } else if (++elements > 2048) { valid = false; return }
+      } else if (++elements > 2048) { failure = 'oversize'; return }
       for (const child of node.childNodes) visit(child, depth + 1, false)
       if (root) roots.push(node)
     }
     for (const node of tree.childNodes) visit(node, 0, true)
-    if (!valid) return 'rejected' as const
-    const program = pageScript(script ?? '', inspect)
-    if (!program) return 'rejected' as const
+    if (failure) return privateValue ? 'privacy' : failure
+    const activity = new PageActivity()
+    const program = pageScript(script ?? '', inspect, mode === 'candidate' ? activity : undefined)
+    if (!program) return privateValue ? 'privacy' : 'restricted-script'
+    if (!streaming && wait) return 'syntax'
     if (wait || !elements) return
-    return { roots, styles, hasScriptPending: script !== undefined, program }
+    return { roots, styles, hasScriptPending: script !== undefined, activity, program }
   } catch (error) {
     if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error
-    return 'rejected' as const
+    return error instanceof SyntaxError ? 'syntax' : 'oversize'
   }
 }
-
-type Approved = Exclude<ReturnType<typeof inspectPage>, 'rejected' | undefined>
 
 function executable({ roots, program }: Approved) {
   const markup = roots.map(node => serializeOuter(node)).join('')
@@ -159,8 +198,47 @@ function executable({ roots, program }: Approved) {
 // Parse and serialize only approved nodes. Never interpolate the original HTML
 // into the host's script, head or attributes, even after a successful read.
 export function compilePage(raw: string, privacy: (text: string) => boolean = () => true) {
-  const result = inspectPage(raw, privacy, false)
-  if (result && result !== 'rejected') return executable(result)
+  const result = inspectPage(raw, privacy, 'published')
+  if (typeof result === 'object') return executable(result)
+}
+
+function finalPage(raw: string, privacy: (text: string) => boolean, mode: 'published' | 'candidate')
+: Diagnostic | { result: Approved; source: string; repairs: PageRepair[] } {
+  const first = inspectPage(raw, privacy, mode)
+  if (typeof first === 'object') return { result: first, source: raw, repairs: [] }
+  if (first !== 'unsupported-attribute' && first !== 'restricted-style' && first !== 'restricted-script') return first ?? 'empty'
+  if (!/xmlns|\/\*|top/.test(raw)) return first
+  // No repairs on malformed HTML, partial input, or before the size and
+  // privacy gates. One pass over source locations, then a full strict recheck.
+  let fixed: ReturnType<typeof repairPage>
+  try {
+    const { tree, incomplete, invalidCharacter } = readTree(raw, 'candidate')
+    if (incomplete || invalidCharacter) return 'syntax'
+    fixed = repairPage(raw, tree)
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error
+    return error instanceof SyntaxError ? 'syntax' : 'oversize'
+  }
+  if (!fixed) return first
+  const result = inspectPage(fixed.source, privacy, 'candidate')
+  return typeof result === 'object' ? { result, ...fixed } : result ?? 'empty'
+}
+
+export type PageCheck =
+  | { ok: true; source: string; repairs: PageRepair[]; page: ReturnType<typeof executable> }
+  | { ok: false; reason: PageIssue; detail?: PageDetail }
+
+/** Publication and offline preflight share this gate. Never log the success payload. */
+export function checkPage(raw: string, privacy?: (text: string) => boolean): PageCheck {
+  const allowed = privacy ? (value: string) => isPagePublic(value) && privacy(value) : isPagePublic
+  const final = finalPage(raw, allowed, 'candidate')
+  if (final === 'unsupported-tag' || final === 'unsupported-attribute' || final === 'restricted-style' ||
+      final === 'restricted-script') return { ok: false, reason: 'unsafe', detail: final }
+  if (typeof final === 'string') return { ok: false, reason: final }
+  const { result, source, repairs } = final
+  const reason = inactiveReason(result.roots, result.styles, result.activity)
+  if (reason) return { ok: false, reason }
+  return { ok: true, source, repairs, page: executable(result) }
 }
 
 const visual = (node: Tree.ChildNode) => node.nodeName !== 'style'
@@ -170,12 +248,15 @@ const previewAdapter: typeof defaultTreeAdapter = {
 }
 
 export function compilePageSource(raw: string, complete: boolean, privacy: (text: string) => boolean) {
-  const result = inspectPage(raw, privacy, !complete)
-  if (result === 'rejected' || (!result && complete)) return { kind: 'rejected' as const }
-  if (!result) return
-  const preview = staticFrame(result)
-  if (!complete) return preview
-  return { kind: 'complete' as const, source: raw, ...executable(result), preview }
+  if (!complete) {
+    const result = inspectPage(raw, privacy, 'streaming')
+    if (typeof result === 'string') return { kind: 'rejected' as const }
+    if (result) return staticFrame(result)
+    return
+  }
+  const final = finalPage(raw, privacy, 'published')
+  if (typeof final === 'string') return { kind: 'rejected' as const }
+  return { kind: 'complete' as const, source: final.source, ...executable(final.result), preview: staticFrame(final.result) }
 }
 
 function staticFrame(result: Approved) {
@@ -195,8 +276,8 @@ export function readStaticFrame(frame: unknown) {
   if (kind !== 'streaming' || typeof markup !== 'string' || typeof styles !== 'string' ||
       typeof hasScriptPending !== 'boolean' || markup.length + styles.length > MAX_PROGRAM_ANSWER) return
   const source = '<style>' + styles + '</style>' + markup
-  const result = inspectPage(source, isPagePublic, false, MAX_PROGRAM_ANSWER + '<style></style>'.length)
-  if (!result || result === 'rejected' || result.hasScriptPending ||
+  const result = inspectPage(source, isPagePublic, 'published', MAX_PROGRAM_ANSWER + '<style></style>'.length)
+  if (typeof result !== 'object' || result.hasScriptPending ||
       result.styles.length !== 1 || result.styles[0] !== styles) return
   return staticFrame(result)
 }

@@ -456,7 +456,8 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       expect(fx.sentReplies).toHaveLength(1)
       const payload = JSON.stringify(fx.sentReplies[0])
       expect(payload).toContain('公开答案')
-      expect(payload).toContain('/page 重试')
+      expect(payload).toContain(proposal.startsWith('workmate-page') ? '未通过安全检查' : '格式不正确')
+      expect(payload).not.toMatch(/补充条件|重试/)
       expect(payload).not.toMatch(/private-source|打开交互页|接管会话|workmate\/open|ticket=/)
     } finally {
       await h.manager.stop()

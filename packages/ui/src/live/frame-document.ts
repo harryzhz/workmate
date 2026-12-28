@@ -1,4 +1,5 @@
 import { compilePage } from '@workmate/live/sandbox'
+import { FRAME_STYLES } from './frame-styles.js'
 import { streamDocument } from './stream-document.js'
 
 export type PageTheme = Record<'bg' | 'surface' | 'ink' | 'muted' | 'border' | 'accent' |
@@ -10,21 +11,6 @@ export type PageTheme = Record<'bg' | 'surface' | 'ink' | 'muted' | 'border' | '
 const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; " +
   "font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; " +
   "child-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none';"
-
-const baseline = `
-  * { box-sizing: border-box; }
-  body { margin: 0; display: flow-root; color: var(--wm-ink); background: var(--wm-bg);
-    font: 14px/1.5 var(--wm-font); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  canvas, svg, img { max-width: 100%; }
-  code, pre, kbd { font-family: var(--wm-mono); }
-  input, button, select, textarea { font: inherit; color: inherit; max-width: 100%; accent-color: var(--wm-accent); }
-  button, select, textarea, input:not([type=range],[type=radio],[type=checkbox]) {
-    border: 1px solid var(--wm-border); background: var(--wm-surface); border-radius: 6px; padding: .35em .7em; }
-  button:not(:disabled), select, input[type=range] { cursor: pointer; }
-  input[type=range] { vertical-align: middle; margin-inline: 0; }
-  :focus-visible { outline: 2px solid var(--wm-accent); outline-offset: 2px; }
-  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
-`
 
 // The guest is a sibling function. It cannot close over the nonce, message
 // channel, watchdog state or injected theme.
@@ -122,7 +108,7 @@ export function frameDocument(html: string | undefined, nonce: string, theme: Pa
   const csp = document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce
   const attribute = csp && /^[\w+/-]+=*$/.test(csp) ? ' nonce="' + csp + '"' : ''
   return '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="' + policy +
-    '"><meta http-equiv="x-dns-prefetch-control" content="off"><style>' + baseline +
+    '"><meta http-equiv="x-dns-prefetch-control" content="off"><style>' + FRAME_STYLES +
     '</style></head><body>' + content + '<script' + attribute + '>"use strict";(' + bootstrap +
     ')(' + [json(theme), json(nonce), json(page?.blockedKeys ?? [])].join(',') +
     ',' + entry + ');</script></body></html>'

@@ -12,6 +12,7 @@ import {
   inspectWorkday,
   nextWorkday,
 } from '@workmate/channel-lark'
+import { checkPageInput } from './commands/page-command.mjs'
 import { handlePeerCommand } from './peer-command.mjs'
 import { handleAuthCommand } from './commands/auth-command.mjs'
 import { handleBotCommand } from './commands/bot-command.mjs'
@@ -80,6 +81,7 @@ const HELP = `workmate — WorkMate 数字伙伴与全量控制台 CLI（零密�
   workmate message <messageId> [--bot <botId>] [--download-dir <dir>] [--no-download] [--raw]
   workmate memory <list|search|get|facets|upsert|update|supersede|verify|forget|delete> [选项]
   workmate workday [YYYY-MM-DD] [--next]
+  workmate page check < reply.md
   workmate reminder <list|create|update|approve|cancel|run|delete> [选项]
   workmate worktree create <slug> [--prefix agent/] [--base HEAD] [--cwd <仓库目录>]
   workmate worktree list [--cwd <仓库目录>]
@@ -775,6 +777,16 @@ async function dispatchOfflineCommand(cmd, positionals, flags) {
       })
       return true
     }
+  }
+
+  if (cmd === 'page') {
+    if (positionals.length !== 2 || positionals[1] !== 'check' || process.stdin.isTTY) {
+      throw new Error('请从标准输入提供正文和交互页围栏，详见 workmate page check --help')
+    }
+    const result = await checkPageInput(process.stdin)
+    printJson(result)
+    if (!result.ok) process.exitCode = 1
+    return true
   }
 
   if (cmd === 'workday') {
