@@ -831,6 +831,136 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     }
   })
 
+  function openCollabThread(lookup = false) {
+    const h = openManagedThread(makeTempDir())
+    const { store, botId, chatId } = h
+    const remote = { key: '@_remote', name: 'Remote', openId: 'ou_remote' }
+    const group = store.getGroup(botId, chatId)!
+    store.upsertBot({ ...store.getBot(botId)!, receivedReactionEmoji: 'NONE', router: { enabled: false } })
+    store.upsertGroup({
+      ...group, listener: { ...group.listener, enabled: false },
+      collab: {
+        enabled: true, autoLocalPeers: false, multiMentionWaitSec: 3,
+        coordinatorOpenId: lookup ? undefined : remote.openId,
+        peers: lookup ? [{ openId: 'local:bot-peer', name: 'PeerBot', localBotId: 'bot-peer' }]
+          : [{ openId: remote.openId, name: remote.name, larkAppId: 'cli_remote' }],
+      },
+    })
+    const poll = vi.fn(async () => [])
+    Object.assign(h.raw, { listMessageReactions: poll })
+    return { ...h, remote, poll }
+  }
+
+  it.each([
+    'timeout', 'claimed', 'unconfirmed', 'other-topic', 'reset', 'reset-fresh',
+    'root-reminder', 'child-reminder', 'child-reminder-reset-fresh',
+  ])('scopes remote claim waits to the original thread (%s)', async change => {
+    const h = openCollabThread()
+    const { manager, store, host, send, remote, root, native } = h
+    const messageId = 'om_arbitration'
+    const backoff = manager.backoffCoordinator
+    let waiting: Promise<void> | undefined
+    try {
+      if (change !== 'unconfirmed') await send('om_initial', h.mention)
+      const prior = store.getBinding(native)?.sessionId
+      expect(Boolean(prior)).toBe(change !== 'unconfirmed')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      waiting = send(messageId, { text: '@_remote @_bot 待仲裁的旧输入', mentions: [remote, ...h.mention.mentions] })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(backoff['waiters'].has(messageId)).toBe(true)
+      expect(vi.getTimerCount()).toBe(2)
+      if (!prior) {
+        await send('om_during')
+        expect(host.submittedSessionIds).toEqual([])
+        expect(store.getBinding(native)).toBeUndefined()
+      }
+      if (change === 'claimed' || !prior) {
+        backoff.observeReaction({ messageId, operatorType: 'app', operatorOpenId: remote.openId })
+      }
+      if (change === 'other-topic') {
+        await h.remind('om_other', { rootId: 'om_other', threadId: 'omt_other' })
+        expect(store.getBinding('cli_res_1:oc_team_res:omt_other')?.sessionId).toBe('reminder')
+      }
+      if (change.includes('reminder')) {
+        await h.remind(change.startsWith('root') ? h.topic.rootId : 'om_child')
+        expect(store.getBinding(native)?.sessionId).toBe('reminder')
+        expect(store.getBindingBySessionId(prior!)).toBeUndefined()
+      }
+      if (change.includes('reset')) {
+        await send('om_reset', { text: '/new' })
+        expect(h.sentReplies.at(-1)?.text).toContain('已归档当前会话')
+        expect(store.getBinding(native)).toBeUndefined()
+      }
+      const timeout = change === 'timeout' || change === 'other-topic'
+      await vi.advanceTimersByTimeAsync(0)
+      expect.soft(backoff['waiters'].has(messageId)).toBe(timeout)
+      expect.soft(vi.getTimerCount()).toBe(timeout ? 2 : 0)
+      const fresh = change.endsWith('fresh')
+      if (fresh) await send('om_fresh', h.mention)
+      const owner = store.getBinding(native)?.sessionId
+      const rootOwner = store.getBinding(root)?.sessionId
+      if (timeout) expect(owner).toBe(prior)
+      if (fresh) {
+        expect(owner).toBeTruthy()
+        expect([prior, 'reminder']).not.toContain(owner)
+      }
+      await vi.advanceTimersByTimeAsync(3_000)
+      await waiting
+      expect.soft(h.poll).toHaveBeenCalledTimes(timeout ? 1 : 0)
+      expect(backoff['waiters'].size).toBe(0)
+      expect(host.submittedWorkerPrompts.filter(p => p.includes('待仲裁的旧输入'))).toHaveLength(timeout ? 1 : 0)
+      expect(host.submittedSessionIds).toEqual([prior, (timeout || fresh) && owner].filter(Boolean))
+      expect(h.sentReplies.filter(r => r.replyToMessageId === messageId)).toHaveLength(timeout ? 1 : 0)
+      expect(store.getBinding(root)?.sessionId).toBe(rootOwner)
+      expect(store.getBinding(native)?.sessionId).toBe(owner)
+      const count = host.submittedSessionIds.length
+      await send('om_probe', { rootId: undefined })
+      expect(host.submittedSessionIds.slice(count)).toEqual(owner ? [owner] : [])
+      expect(store.listPendingTurns()).toEqual([])
+      expect(manager.inbound.getActiveCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+      await manager.stop()
+      await waiting
+      store.close()
+    }
+  })
+
+  it.each(['peer lookup', 'peer history'])('drops input reset during %s before routing', async phase => {
+    const lookup = phase === 'peer lookup'
+    const h = openCollabThread(lookup)
+    const { manager, store, host, send, remote, native } = h
+    const release = Promise.withResolvers<void>()
+    const loaded = release.promise.then(() => ({}))
+    let waiting: Promise<void> | undefined
+    try {
+      await send('om_initial', h.mention)
+      const prior = store.getBinding(native)!.sessionId
+      const load = lookup
+        ? vi.spyOn(manager.peerCollab, 'ensureLocalPeerOpenIds').mockReturnValueOnce(loaded)
+        : vi.spyOn(manager.peerCollab, 'resolveInboundCollabSnapshot').mockReturnValueOnce(loaded)
+      waiting = send('om_before', lookup
+        ? { text: '@_bot @_remote 旧任务', mentions: [...h.mention.mentions, remote] }
+        : { ...h.mention, text: '@_bot 旧任务', senderType: 'bot', senderOpenId: remote.openId })
+      await vi.waitFor(() => expect(load).toHaveBeenCalledOnce())
+      await send('om_reset', { text: '/new' })
+      expect(store.getBinding(native)).toBeUndefined()
+      release.resolve()
+      await waiting
+      expect(host.submittedSessionIds).toEqual([prior])
+      expect(h.sentReplies.map(r => r.replyToMessageId)).toEqual(['om_initial', 'om_reset'])
+      expect(store.getBinding(h.root)).toBeUndefined()
+      expect(store.getBinding(native)).toBeUndefined()
+      expect(store.listPendingTurns()).toEqual([])
+      expect(manager.inbound.getActiveCount()).toBe(0)
+    } finally {
+      release.resolve()
+      await waiting
+      await manager.stop()
+      store.close()
+    }
+  })
+
   function openBlockedThread(phase: string) {
     const dir = makeTempDir()
     const entered = Promise.withResolvers<string>()

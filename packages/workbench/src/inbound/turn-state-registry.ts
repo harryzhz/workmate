@@ -11,6 +11,7 @@ import {
 import { MessageRecalls } from '../message-recalls.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
+  buildRouteKey,
   isGroupEnabled,
   type GroupReplyMode,
   type InboundLarkMessage,
@@ -765,6 +766,24 @@ export class TurnStateRegistry {
     if ('lifecycleState' in turn) turn.pageRecalled = true
     this.host.store.retirePageTurn?.(turn.id)
     return true
+  }
+
+  // Before arbitration the message is cancellable, but is not a participating mention.
+  trackInboundWait(bot: LarkBotConfig, msg: InboundLarkMessage) {
+    const controller = new AbortController()
+    const scope = msg.rootId ?? msg.threadId ?? msg.messageId
+    const untrack = this.trackInflightController(bot.id, msg.chatId, msg.chatType, msg.messageId, controller, {
+      routeKey: buildRouteKey(bot.larkAppId, msg.chatId, scope),
+      threadId: msg.threadId,
+      rootId: msg.rootId,
+      senderOpenId: msg.senderOpenId,
+    })
+    const admission = this.threadAdmissionSignal(controller.signal)
+    return {
+      signal: AbortSignal.any([this.host.shutdownSignal, controller.signal, admission]),
+      retired: () => admission.aborted,
+      untrack,
+    }
   }
 
   trackInflightController(

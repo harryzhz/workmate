@@ -183,6 +183,7 @@ export interface PeerCollabPipelineBridge {
     transport: LarkBotTransport,
     msg: InboundLarkMessage,
     group: LarkGroupConfig,
+    signal?: AbortSignal,
   ): Promise<PeerCollabInboundSnapshot>
   dispatchStagedHandoff(input: PeerHandoffDispatchInput): Promise<void>
   arbitrateMultiMention?(

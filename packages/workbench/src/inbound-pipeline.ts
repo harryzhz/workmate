@@ -45,9 +45,9 @@ import {
   ListenerDebounceBuffer,
   type DebouncedListenerEntry,
 } from './listener-debounce.js'
-import { isPlaceholderLocalOpenId } from './peer/helpers.js'
+import { isPlaceholderLocalOpenId, waitForPeerResult } from './peer/helpers.js'
 import { PeerHopTracker } from './peer/hop-tracker.js'
-import type { PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
+import type { PeerCollabInboundSnapshot, PeerCollabOriginHuman, PendingPeerHandoff } from './peer/types.js'
 import type { AgentDecision } from './session-coordinator.js'
 import { handleSlashCommand } from './slash-commands.js'
 import { runTurnAndCollectReply } from './turn-runner.js'
@@ -329,77 +329,94 @@ export class InboundPipeline {
         : undefined
     let groupConfig = loadGroupConfig()
     const isActiveGroup = msg.chatType === 'group' && bot.enabled && isGroupEnabled(bot, groupConfig)
-    const needsLazyPeerOpenIdHeal =
-      isActiveGroup &&
-      Boolean(groupConfig?.collab?.enabled) &&
-      Boolean(groupConfig?.collab?.peers.some((p) => isPlaceholderLocalOpenId(p.openId))) &&
-      ((msg.senderType === 'bot' && !msg.localBusSynthetic) ||
-        (msg.senderType === 'user' && msg.mentions.length >= 2)) &&
-      typeof this.host.peerCollab?.ensureLocalPeerOpenIds === 'function'
-    if (needsLazyPeerOpenIdHeal) {
-      // Lazy self-heal app-scoped open_ids only for native bot @ and human multi-@ arbitration.
-      await this.host.peerCollab!.ensureLocalPeerOpenIds!(bot.id, msg.chatId).catch(() => undefined)
-      groupConfig = loadGroupConfig()
-    }
-    const knownChatName =
-      msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
-    const collabSnapshot =
-      isActiveGroup &&
-      isGroupEnabled(bot, groupConfig) &&
-      msg.senderType === 'bot' &&
-      !msg.localBusSynthetic &&
-      groupConfig?.collab?.enabled &&
-      isCollabPeerSender(groupConfig.collab, msg.senderOpenId) &&
-      this.host.peerCollab
-        ? await this.host.peerCollab.resolveInboundCollabSnapshot(bot, transport, msg, groupConfig)
-        : undefined
-    const decision = this.routing.resolveDecisionForMessage(
-      bot,
-      msg,
-      groupConfig,
-      knownChatName,
-      collabSnapshot?.remotePriorHops !== undefined
-        ? { remotePriorHops: collabSnapshot.remotePriorHops }
-        : undefined,
-    )
+    const wait = isActiveGroup ? this.registry.trackInboundWait(bot, msg) : undefined
+    const signal = wait?.signal ?? this.host.shutdownSignal
+    let collabSnapshot: PeerCollabInboundSnapshot | undefined
+    let effectiveDecisionForTurn: AgentDecision
+    try {
+      const needsLazyPeerOpenIdHeal =
+        isActiveGroup &&
+        Boolean(groupConfig?.collab?.enabled) &&
+        Boolean(groupConfig?.collab?.peers.some((p) => isPlaceholderLocalOpenId(p.openId))) &&
+        ((msg.senderType === 'bot' && !msg.localBusSynthetic) ||
+          (msg.senderType === 'user' && msg.mentions.length >= 2)) &&
+        typeof this.host.peerCollab?.ensureLocalPeerOpenIds === 'function'
+      if (needsLazyPeerOpenIdHeal) {
+        // The lookup is shared by the group. Only stop waiting for this input.
+        const lookup = this.host.peerCollab!.ensureLocalPeerOpenIds!(bot.id, msg.chatId).catch(() => undefined)
+        await waitForPeerResult(lookup, { signal })
+        if (!signal.aborted) groupConfig = loadGroupConfig()
+      }
+      collabSnapshot =
+        !signal.aborted &&
+        isActiveGroup &&
+        isGroupEnabled(bot, groupConfig) &&
+        msg.senderType === 'bot' &&
+        !msg.localBusSynthetic &&
+        groupConfig?.collab?.enabled &&
+        isCollabPeerSender(groupConfig.collab, msg.senderOpenId) &&
+        this.host.peerCollab
+          ? await this.host.peerCollab.resolveInboundCollabSnapshot(bot, transport, msg, groupConfig, signal)
+          : undefined
+      if (signal.aborted) {
+        if (wait?.retired()) this.host.store.rememberSeenMessage?.(dedupKey)
+        return
+      }
+      const knownChatName =
+        msg.chatType === 'group' ? this.host.store.resolveChatName(bot.id, msg.chatId) : undefined
+      const decision = this.routing.resolveDecisionForMessage(
+        bot,
+        msg,
+        groupConfig,
+        knownChatName,
+        collabSnapshot?.remotePriorHops !== undefined
+          ? { remotePriorHops: collabSnapshot.remotePriorHops }
+          : undefined,
+      )
 
-    if (decision.action === 'ignore') {
-      this.handleIgnoredInboundDecision(bot, transport, msg, decision.reason, groupConfig, traceId)
-      return
-    }
+      if (decision.action === 'ignore') {
+        this.handleIgnoredInboundDecision(bot, transport, msg, decision.reason, groupConfig, traceId)
+        return
+      }
 
-    if (decision.action === 'command') {
+      if (decision.action === 'command') {
+        this.host.store.rememberSeenMessage?.(dedupKey)
+        // /stop and /new must not see their own command as pending work.
+        wait?.untrack()
+        return this.handleCommandInboundDecision(bot, transport, msg, decision, groupConfig, traceId)
+      }
+
+      if (decision.trigger === 'peer-collab' && collabSnapshot?.historyIncomplete) {
+        this.handleIgnoredInboundDecision(
+          bot,
+          transport,
+          msg,
+          'peer_collab_history_incomplete',
+          groupConfig,
+          traceId,
+        )
+        return
+      }
+
       this.host.store.rememberSeenMessage?.(dedupKey)
-      await this.handleCommandInboundDecision(bot, transport, msg, decision, groupConfig, traceId)
-      return
-    }
-
-    if (decision.trigger === 'peer-collab' && collabSnapshot?.historyIncomplete) {
-      this.handleIgnoredInboundDecision(
+      const preTurn = await this.runPreTurnCollabStages({
         bot,
         transport,
         msg,
-        'peer_collab_history_incomplete',
+        decision,
         groupConfig,
+        knownChatName,
         traceId,
-      )
-      return
+        remotePriorHops: collabSnapshot?.remotePriorHops,
+        signal,
+      })
+      if (signal.aborted || preTurn.kind === 'stop') return
+      effectiveDecisionForTurn = preTurn.decision
+    } finally {
+      wait?.untrack()
     }
 
-    this.host.store.rememberSeenMessage?.(dedupKey)
-    const preTurn = await this.runPreTurnCollabStages({
-      bot,
-      transport,
-      msg,
-      decision,
-      groupConfig,
-      knownChatName,
-      traceId,
-      remotePriorHops: collabSnapshot?.remotePriorHops,
-    })
-    if (preTurn.kind === 'stop') return
-    const effectiveDecisionForTurn = preTurn.decision
-
+    // No await between releasing the wait and the executor registering its own controller.
     const effectiveDebounceMs = this.resolveEffectiveListenerDebounceMs(effectiveDecisionForTurn)
     if (effectiveDecisionForTurn.trigger === 'listener' && !msg.threadId && effectiveDebounceMs > 0) {
       const bucketKey = `${bot.id}:${msg.chatId}:${msg.senderType}:listener`
@@ -719,6 +736,7 @@ export class InboundPipeline {
     readonly knownChatName: string | undefined
     readonly traceId: string
     readonly remotePriorHops?: number
+    readonly signal: AbortSignal
   }): Promise<{ readonly kind: 'stop' } | { readonly kind: 'proceed'; readonly decision: AgentDecision }> {
     const { bot, transport, msg, decision, groupConfig, knownChatName, traceId } = input
     let effectiveDecision: AgentDecision = decision
@@ -734,8 +752,10 @@ export class InboundPipeline {
         transport,
         msg,
         groupConfig,
-        this.host.shutdownSignal,
+        input.signal,
       )
+      // An aborted claim wait returns "proceed" just like a genuine timeout.
+      if (input.signal.aborted) return { kind: 'stop' }
       if (arbitration.action === 'yield') {
         const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
         this.host.store.recordMetric({
