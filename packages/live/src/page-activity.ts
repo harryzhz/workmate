@@ -1,109 +1,259 @@
-import type { AnyNode } from 'acorn'
+import type { AnyNode, Pattern, Program } from 'acorn'
+import { recursive, type RecursiveVisitors, type WalkerCallback } from 'acorn-walk'
 import type { DefaultTreeAdapterTypes as Tree } from 'parse5'
+import { hasCssInteraction } from './page-css.js'
 
+const MAX_CALL_DEPTH = 24
+const MAX_VISITED_SOURCE = 200_000
 const gesture = /^(?:click|dblclick|input|beforeinput|change|wheel|contextmenu|focus(?:in|out)?|blur|scroll|drag\w*|drop|key\w+|mouse\w+|pointer\w+|touch\w+)$/
 const paint = /^(?:fill|stroke|fillRect|strokeRect|fillText|strokeText|drawImage|putImageData|drawArrays|drawElements)$/
 const graphic = /^(?:img|input|button|textarea|select|progress|meter|rect|path|circle|ellipse|polygon|polyline|line|use)$/
 const hidden = /^(?:style|script|defs|title|desc|symbol|mask|pattern|clipPath)$/
 
-function callback(node?: AnyNode) {
-  if (!node || node.type === 'Literal') return false
-  if (node.type !== 'ArrowFunctionExpression' && node.type !== 'FunctionExpression') return true
-  return node.body.type === 'BlockStatement' ? node.body.body.length > 0 : node.body.type !== 'Literal'
+type Reference = {
+  node: AnyNode
+  scope: Scope
+  members?: Map<string, Reference | undefined>
+  observer?: Reference
+  context?: boolean
 }
 
-function member(node: AnyNode) {
-  if (node.type !== 'MemberExpression') return ''
-  if (!node.computed && node.property.type === 'Identifier') return node.property.name
-  return node.property.type === 'Literal' && typeof node.property.value === 'string' ? node.property.value : ''
-}
+class Scope {
+  readonly locals = new Map<string, Reference | undefined>()
 
-function isUserHandler(node: AnyNode) {
-  if (node.type === 'AssignmentExpression') {
-    const name = member(node.left)
-    return name.startsWith('on') && gesture.test(name.slice(2)) && callback(node.right)
+  constructor(readonly parent?: Scope, readonly result: { value?: Reference } = {},
+    readonly receiver?: Reference) {}
+
+  owner(name: string): Scope {
+    return this.locals.has(name) || !this.parent ? this : this.parent.owner(name)
   }
-  if (node.type !== 'CallExpression') return false
-  const name = node.callee.type === 'Identifier' ? node.callee.name : member(node.callee)
-  if (name !== 'addEventListener' || !callback(node.arguments[1])) return false
-  const event = node.arguments[0]
-  // Allow delegation and helpers that receive an event name as a parameter.
-  return event && (event.type !== 'Literal' || gesture.test(String(event.value)))
+
+  bind(pattern: Pattern, value?: Reference) {
+    if (pattern.type === 'Identifier') this.locals.set(pattern.name, value)
+    if (pattern.type === 'AssignmentPattern') this.bind(pattern.left, value)
+    if (pattern.type === 'ObjectPattern') {
+      for (const field of pattern.properties) {
+        if (field.type === 'Property') this.bind(field.value, value?.members?.get(key(field.key)))
+      }
+    }
+  }
 }
 
-// Necessary signals only. Actual paint and interaction still need a browser.
-// In particular, drawing solely inside an input handler cannot paint on load.
+function key(node: AnyNode, computed = false) {
+  if (!computed && node.type === 'Identifier') return node.name
+  return node.type === 'Literal' && typeof node.value === 'string' ? node.value : ''
+}
+
+function callable(node?: AnyNode) {
+  return node?.type === 'FunctionDeclaration' || node?.type === 'FunctionExpression' || node?.type === 'ArrowFunctionExpression'
+}
+
+function canChangePage(node?: AnyNode | null): boolean {
+  if (!node || callable(node)) return false
+  switch (node.type) {
+    case 'Literal': case 'Identifier': case 'EmptyStatement': case 'MemberExpression': return false
+    case 'UnaryExpression': return node.operator === 'delete' || canChangePage(node.argument)
+    case 'VariableDeclaration': return node.declarations.some(decl => canChangePage(decl.init))
+    case 'ExpressionStatement': return canChangePage(node.expression)
+    case 'BlockStatement':
+      for (const stmt of node.body) {
+        if (stmt.type === 'ReturnStatement') return canChangePage(stmt.argument)
+        if (canChangePage(stmt)) return true
+      }
+      return false
+    default: return true
+  }
+}
+
+// Follow only startup edges in the approved AST. Registering a gesture never
+// visits its callback body. A separate explicit call to that same function can.
 export class PageActivity {
   interactive = false
   renders = false
   canvas = false
-  starts = false
+  private readonly active = new Set<AnyNode>()
+  private readonly values = new WeakMap<AnyNode, Reference>()
+  private readonly handlers = new WeakMap<AnyNode, boolean>()
+  private remaining = MAX_VISITED_SOURCE
 
-  observe(node: AnyNode, ancestors: AnyNode[]) {
-    if (isUserHandler(node)) { this.interactive = true; return }
-    if (node.type !== 'CallExpression' && node.type !== 'AssignmentExpression') return
-    const callee = node.type === 'CallExpression' ? node.callee : node.left
-    const name = callee.type === 'Identifier' ? callee.name : member(callee)
-    const draw = node.type === 'CallExpression' && paint.test(name)
-    const render = draw || /^(?:textContent|innerText|nodeValue|append|appendChild|prepend|insertBefore|replaceChildren|replaceWith|setAttribute)$/.test(name)
-    if (render && !ancestors.some(isUserHandler)) {
-      this.renders = true
-      if (draw) this.canvas = true
+  inspect(tree: Program) {
+    recursive(tree, new Scope(), this.visitors)
+  }
+
+  private hasHandler(ref?: Reference) {
+    if (!callable(ref?.node)) return false
+    const known = this.handlers.get(ref.node)
+    if (known !== undefined) return known
+    const active = canChangePage(ref.node.body)
+    this.handlers.set(ref.node, active)
+    return active
+  }
+
+  private ref(node: AnyNode | undefined, scope: Scope): Reference | undefined {
+    if (!node) return
+    if (node.type === 'Identifier') return scope.owner(node.name).locals.get(node.name)
+    if (node.type === 'ThisExpression') return scope.receiver
+    if (node.type === 'MemberExpression') {
+      return this.ref(node.object, scope)?.members?.get(key(node.property, node.computed))
     }
-    if (this.starts || ancestors.some(n => /^(?:ArrowFunctionExpression|FunctionExpression|FunctionDeclaration)$/.test(n.type))) return
-    // Initial draw, a renderer call, a scheduled callback or a resize observer.
-    if (render) { this.starts = true; return }
-    if (node.type !== 'CallExpression') return
-    if (name === 'addEventListener') {
-      const event = node.arguments[0]
-      this.starts = event?.type === 'Literal' && (event.value === 'DOMContentLoaded' || event.value === 'load')
+    return this.values.get(node) ?? { node, scope }
+  }
+
+  private follow(ref: Reference | undefined, args: (Reference | undefined)[], visit: WalkerCallback<Scope>, receiver?: Reference) {
+    if (!ref || !callable(ref.node)) return
+    const fn = ref.node
+    // Bound repeated calls as well as mutually recursive helpers. The source
+    // and syntax tree have already passed the compiler's size and depth caps.
+    if (this.active.has(fn) || this.active.size >= MAX_CALL_DEPTH || this.remaining < fn.end - fn.start) return
+    this.remaining -= fn.end - fn.start
+    this.active.add(fn)
+    const scope = new Scope(ref.scope, {}, fn.type === 'ArrowFunctionExpression' ? ref.scope.receiver : receiver)
+    if (fn.id) scope.locals.set(fn.id.name, ref)
+    fn.params.forEach((param, i) => scope.bind(param, args[i]))
+    visit(fn.body, scope)
+    this.active.delete(fn)
+    return fn.body.type === 'BlockStatement' ? scope.result.value : this.ref(fn.body, scope)
+  }
+
+  private block(node: Program | Extract<AnyNode, { type: 'BlockStatement' }>, outer: Scope, visit: WalkerCallback<Scope>) {
+    const scope = new Scope(outer, outer.result, outer.receiver)
+    for (const stmt of node.body) {
+      if (stmt.type === 'FunctionDeclaration') scope.bind(stmt.id, { node: stmt, scope })
+      if (stmt.type === 'VariableDeclaration') for (const decl of stmt.declarations) scope.bind(decl.id)
+    }
+    for (const stmt of node.body) {
+      visit(stmt, scope)
+      if (stmt.type === 'ReturnStatement' || stmt.type === 'ThrowStatement') break
+    }
+  }
+
+  private call(node: Extract<AnyNode, { type: 'CallExpression' }>, scope: Scope, visit: WalkerCallback<Scope>) {
+    const { callee } = node
+    visit(callee, scope)
+    for (const arg of node.arguments) visit(arg, scope)
+    const args = node.arguments.map(arg => this.ref(arg, scope))
+    const member = callee.type === 'MemberExpression' ? callee : undefined
+    const receiver = member && this.ref(member.object, scope)
+    const name = member ? key(member.property, member.computed) : key(callee)
+    const target = this.ref(callee, scope)
+    if (target) {
+      const result = this.follow(target, args, visit, receiver)
+      this.values.set(node, result ?? { node, scope })
       return
     }
-    this.starts = callee.type !== 'MemberExpression' ||
-      /^(?:requestAnimationFrame|setTimeout|setInterval|observe|forEach|map)$/.test(name)
-  }
-}
-
-function content(roots: Tree.ChildNode[]) {
-  const found = { visible: false, canvas: false, checkable: false, focusable: false }
-  function visit(node: Tree.ChildNode) {
-    if ('value' in node && node.value.trim()) found.visible = true
-    if (!('tagName' in node) || hidden.test(node.tagName) ||
-        node.attrs.some(a => a.name === 'hidden' || a.name === 'type' && a.value === 'hidden')) return
-    if (node.tagName === 'canvas') { found.canvas = true; return }
-    if (graphic.test(node.tagName)) found.visible = true
-    if (!node.attrs.some(a => a.name === 'disabled')) {
-      if (/^(?:button|input|select|textarea)$/.test(node.tagName) || node.attrs.some(a => a.name === 'tabindex')) found.focusable = true
-      if (node.tagName === 'input' && node.attrs.some(a => a.name === 'type' && /^(?:radio|checkbox)$/i.test(a.value))) found.checkable = true
+    const [first, second] = args
+    if (name === 'addEventListener') {
+      const event = first && key(first.node)
+      if (event === 'load' || event === 'DOMContentLoaded') this.follow(second, [], visit)
+      else if (event && gesture.test(event) && this.hasHandler(second)) this.interactive = true
+    } else if (/^(?:requestAnimationFrame|setTimeout|setInterval)$/.test(name)) {
+      this.follow(first, [], visit)
+    } else if (member && /^(?:forEach|map)$/.test(name)) {
+      if (receiver?.node.type !== 'ArrayExpression') this.follow(first, [], visit)
+      else if (callable(first?.node)) {
+        for (const item of receiver.node.elements) {
+          if (item) this.follow(first, [this.ref(item, receiver.scope)], visit)
+          if (this.remaining < first.node.end - first.node.start) break
+        }
+      }
+    } else if (name === 'observe') {
+      this.follow(receiver?.observer, [], visit)
+    } else if (member && name === 'getContext') {
+      this.values.set(node, { node, scope, context: true })
+    } else if (member && paint.test(name) && receiver?.context) {
+      this.canvas = this.renders = true
+    } else if (member && /^(?:append|appendChild|prepend|insertBefore|replaceChildren|replaceWith)$/.test(name)) {
+      this.renders = true
     }
-    for (const child of node.childNodes) visit(child)
   }
-  for (const root of roots) visit(root)
-  return found
-}
 
-function cssInteraction(css: string, found: ReturnType<typeof content>) {
-  // A cosmetic hover/focus on the control itself is not a result. Look for
-  // a state that affects another target, including :has() and pseudo-content.
-  const rules = css.replace(/"[^"]*"|'[^']*'/g, '""').split(/[{}]/)
-  return rules.some((rule, index) => {
-    const declarations = rules[index + 1] ?? ''
-    const colon = declarations.indexOf(':')
-    if (colon < 1 || !declarations.slice(colon + 1).trim()) return false
-    return rule.split(',').some(selector => {
-      const state = /:(checked|focus(?:-within|-visible)?|hover|active|valid|invalid|in-range|out-of-range)\b/i.exec(selector)
-      if (!state) return false
-      const name = state[1]!.toLowerCase()
-      if (name === 'checked' && !found.checkable || name !== 'hover' && name !== 'active' && !found.focusable) return false
-      const target = selector.slice(state.index + state[0].length).trimEnd()
-      return selector.includes(':has(') || /[+~>]|\s+\S|::(?:before|after)/.test(target)
-    })
-  })
+  private readonly visitors: RecursiveVisitors<Scope> = {
+    Program: (node, scope, visit) => this.block(node, scope, visit),
+    BlockStatement: (node, scope, visit) => this.block(node, scope, visit),
+    Function: () => { /* Only a reachable call enters a function. */ },
+    VariableDeclarator: (node, scope, visit) => {
+      if (!node.init) return
+      visit(node.init, scope)
+      scope.bind(node.id, this.ref(node.init, scope))
+    },
+    ReturnStatement: (node, scope, visit) => {
+      if (!node.argument) return
+      visit(node.argument, scope)
+      scope.result.value = this.ref(node.argument, scope)
+    },
+    ObjectExpression: (node, scope, visit) => {
+      const members = new Map<string, Reference | undefined>()
+      for (const field of node.properties) {
+        visit(field, scope)
+        if (field.type === 'Property' && field.kind === 'init') members.set(key(field.key), this.ref(field.value, scope))
+      }
+      this.values.set(node, { node, scope, members })
+    },
+    AssignmentExpression: (node, scope, visit) => {
+      visit(node.left, scope)
+      visit(node.right, scope)
+      const value = this.ref(node.right, scope)
+      if (node.left.type === 'Identifier') scope.owner(node.left.name).bind(node.left, value)
+      if (node.left.type !== 'MemberExpression') return
+      const name = key(node.left.property, node.left.computed)
+      const receiver = this.ref(node.left.object, scope)
+      if (receiver && name) (receiver.members ??= new Map()).set(name, value)
+      if (name.startsWith('on') && gesture.test(name.slice(2)) && this.hasHandler(value)) this.interactive = true
+      if (/^(?:textContent|innerText|nodeValue)$/.test(name)) this.renders = true
+    },
+    CallExpression: (node, scope, visit) => this.call(node, scope, visit),
+    NewExpression: (node, scope, visit) => {
+      for (const arg of node.arguments) visit(arg, scope)
+      if (key(node.callee) === 'ResizeObserver') {
+        this.values.set(node, { node, scope, observer: this.ref(node.arguments[0], scope) })
+      }
+    },
+    IfStatement: (node, scope, visit) => this.branch(node, scope, visit),
+    ConditionalExpression: (node, scope, visit) => this.branch(node, scope, visit),
+    WhileStatement: (node, scope, visit) => {
+      visit(node.test, scope)
+      const test = this.ref(node.test, scope)?.node
+      if (test?.type !== 'Literal' || test.value) visit(node.body, scope)
+    },
+    LogicalExpression: (node, scope, visit) => {
+      visit(node.left, scope)
+      const left = this.ref(node.left, scope)
+      if (left?.node.type === 'Literal') {
+        const value = left.node.value
+        const useLeft = node.operator === '&&' ? !value : node.operator === '||' ? !!value : value != null
+        if (useLeft) { this.values.set(node, left); return }
+      }
+      visit(node.right, scope)
+      const right = this.ref(node.right, scope)
+      if (right) this.values.set(node, right)
+    },
+  }
+
+  private branch(node: Extract<AnyNode, { type: 'IfStatement' | 'ConditionalExpression' }>, scope: Scope, visit: WalkerCallback<Scope>) {
+    visit(node.test, scope)
+    const test = this.ref(node.test, scope)?.node
+    const known = test?.type === 'Literal' ? !!test.value : undefined
+    if (known !== false) visit(node.consequent, scope)
+    if (known !== true && node.alternate) visit(node.alternate, scope)
+    if (node.type === 'ConditionalExpression' && known !== undefined) {
+      const result = this.ref(known ? node.consequent : node.alternate, scope)
+      if (result) this.values.set(node, result)
+    }
+  }
 }
 
 export function inactiveReason(roots: Tree.ChildNode[], styles: string[], activity: PageActivity) {
-  const found = content(roots)
-  if (found.canvas && (!activity.canvas || !activity.starts)) return 'empty'
-  if (!found.visible && (!activity.renders || !activity.starts)) return 'empty'
-  if (!activity.interactive && !styles.some(style => cssInteraction(style, found))) return 'inactive'
+  let visible = activity.renders
+  let canvas = false
+  function visit(node: Tree.ChildNode) {
+    if ('value' in node && node.value.trim()) visible = true
+    if (!('tagName' in node) || hidden.test(node.tagName) ||
+        node.attrs.some(a => a.name === 'hidden' || a.name === 'type' && a.value === 'hidden')) return
+    if (node.tagName === 'canvas') { canvas = true; return }
+    if (graphic.test(node.tagName)) visible = true
+    for (const child of node.childNodes) visit(child)
+  }
+  for (const root of roots) visit(root)
+  if (!visible || (canvas && !activity.canvas)) return 'empty'
+  if (!activity.interactive && !hasCssInteraction(roots, styles)) return 'inactive'
 }

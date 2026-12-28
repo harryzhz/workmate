@@ -141,7 +141,7 @@ Send `/page Help me practice binary search`, start with `交互页：` or `交�
 
 **Preflight** checks for incomplete or duplicate pages, private content, unsafe code, obvious blank pages and missing interactions. WorkMate can remove a redundant SVG namespace or a simple CSS comment, or rename an unambiguous local `top` constant. It checks the result again after one repair pass. A rejected page leaves the text and a short explanation. An uncertain receipt never triggers a duplicate send.
 
-Run `workmate page check < reply.md` offline with public text followed by a single final `workmate-page` fence. The command reports repairs or actionable errors without executing the script. Verify the initial view and interaction results in a browser.
+Run `workmate page check < reply.md` offline with public text followed by a single final `workmate-page` fence. The command reports repairs or actionable errors without executing the script. It follows common startup calls to check initial canvas drawing and event bindings, and matches CSS controls to their targets. Dynamic calls and complex selectors may go unrecognized. Verify the initial view and interactions in a browser.
 
 **Feishu sidebar previews** require a separate **生成时实时预览** (Live preview) setting. It defaults to off. Direct chats use the partner setting, and groups can override it under **Experimental**. Turning it on shares work in progress with the recipients of that answer. Previews require Pages and card replies, a single question from a person in a new session, and a confirmed source and audience. Existing sessions, combined questions, quotes, images and private memories use the usual reply flow.
 

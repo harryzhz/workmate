@@ -1,0 +1,161 @@
+import type { DefaultTreeAdapterTypes as Tree } from 'parse5'
+
+type Element = Tree.Element
+type Match = (node: Element) => boolean
+const state = /:(checked|focus(?:-within|-visible)?|hover|active|valid|invalid|in-range|out-of-range)\b/i
+const attr = (node: Element, name: string) => node.attrs.find(a => a.name === name)?.value
+const isElement = (node: Tree.ChildNode): node is Element => 'tagName' in node
+const parent = (node: Element) => node.parentNode && 'tagName' in node.parentNode ? node.parentNode : undefined
+
+function ancestor(node: Element, matches: Match) {
+  for (let at = parent(node); at; at = parent(at)) if (matches(at)) return at
+}
+
+function hidden(node: Element) {
+  return attr(node, 'hidden') !== undefined || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(attr(node, 'style') ?? '')
+}
+
+function controls(elements: Element[]) {
+  const labeled = new Set<Element>()
+  const ids = new Map<string, Element>()
+  const wrapped = new Map<Element, Element>()
+  const options = new Map<Element, Element[]>()
+  const disabled = (node: Element) => attr(node, 'disabled') !== undefined
+  for (const node of elements) {
+    const id = attr(node, 'id')
+    if (id && !ids.has(id)) ids.set(id, node)
+    if (/^(?:input|button|select|textarea|meter|output|progress)$/.test(node.tagName) && attr(node, 'type') !== 'hidden') {
+      const label = ancestor(node, el => el.tagName === 'label')
+      if (label && !wrapped.has(label)) wrapped.set(label, node)
+    }
+    if (node.tagName !== 'option' || hidden(node) || disabled(node) || ancestor(node, disabled)) continue
+    const select = ancestor(node, el => el.tagName === 'select')
+    if (!select) continue
+    const choices = options.get(select) ?? []
+    choices.push(node)
+    options.set(select, choices)
+  }
+  for (const label of elements) {
+    if (label.tagName !== 'label' || hidden(label) || ancestor(label, hidden)) continue
+    const id = attr(label, 'for')
+    const input = id === undefined ? wrapped.get(label) : ids.get(id)
+    if (input && label.childNodes.some(n => 'value' in n ? !!n.value.trim() : isElement(n) && !hidden(n))) labeled.add(input)
+  }
+
+  return (el: Element, name: string, option?: Match) => {
+    if (disabled(el) || ancestor(el, disabled) || ancestor(el, hidden)) return false
+    const type = attr(el, 'type')?.toLowerCase()
+    if (name === 'checked' && !option) {
+      return el.tagName === 'input' && (type === 'radio' || type === 'checkbox') && (!hidden(el) || labeled.has(el))
+    }
+    if (hidden(el) || type === 'hidden') return false
+    if (option) {
+      const choices = options.get(el) ?? []
+      return choices.some(option) && (attr(el, 'multiple') !== undefined || choices.some(item => !option(item)))
+    }
+    if (name === 'hover' || name === 'active') return true
+    if (name.startsWith('focus')) return /^(?:button|input|select|textarea)$/.test(el.tagName) || attr(el, 'tabindex') !== undefined
+    return /^(?:input|select|textarea)$/.test(el.tagName) && attr(el, 'readonly') === undefined
+  }
+}
+
+// Match only simple local selectors. Unsupported syntax cannot establish an interaction.
+function simple(raw: string): Match | undefined {
+  const tag = /^[a-z][\w-]*|^\*/i.exec(raw)?.[0].toLowerCase()
+  const tests: Match[] = []
+  let rest = raw.slice(tag?.length ?? 0)
+  while (rest) {
+    const token = /^(?:([.#])([\w-]+)|\[([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|([\w-]+)))?\])/.exec(rest)
+    if (!token) return
+    const [, prefix, key, name, quoted, single, bare] = token
+    const value = quoted ?? single ?? bare
+    if (prefix === '#') tests.push(el => attr(el, 'id') === key)
+    else if (prefix === '.') tests.push(el => !!attr(el, 'class')?.split(/\s+/).includes(key!))
+    else tests.push(el => value === undefined ? attr(el, name!) !== undefined : attr(el, name!) === value)
+    rest = rest.slice(token[0].length)
+  }
+  return el => (!tag || tag === '*' || el.tagName === tag) && tests.every(test => test(el))
+}
+
+function part(raw: string, usable: ReturnType<typeof controls>, elements: Element[]): Match | undefined {
+  if (!raw) return
+  const trigger = state.exec(raw)
+  if (!trigger) return simple(raw)
+  const name = trigger[1]!.toLowerCase()
+  const source = raw.replace(state, '')
+  const has = /:has\(([^()]*)\)/i.exec(source)
+  if (!has) {
+    const match = simple(source)
+    return match && (el => match(el) && usable(el, name))
+  }
+  const outer = simple(source.replace(has[0], ''))
+  const inner = simple(has[1]!)
+  if (!outer || !inner) return
+  const containers = new Set<Element>()
+  for (const node of elements) {
+    if (!inner(node) || !usable(node, name)) continue
+    for (let at = parent(node); at; at = parent(at)) containers.add(at)
+  }
+  return el => outer(el) && (containers.has(el) || name === 'checked' && usable(el, name, inner))
+}
+
+// Each step uses document order. Only elements count for adjacent siblings.
+function follow(elements: Element[], previous: Set<Element>, join: string, match: Match) {
+  const next = new Set<Element>()
+  const last = new Map<Element | undefined, Element>()
+  const siblings = new Set<Element | undefined>()
+  for (const node of elements) {
+    const scope = parent(node)
+    const sibling = last.get(scope)
+    const related = !join || (join === '+' ? sibling && previous.has(sibling)
+      : join === '~' ? siblings.has(scope) : join === '>' ? scope && previous.has(scope)
+      : ancestor(node, el => previous.has(el)))
+    if (related && match(node)) next.add(node)
+    if (previous.has(node)) siblings.add(scope)
+    last.set(scope, node)
+  }
+  return next
+}
+
+function* selectors(styles: string[]) {
+  for (const css of styles) {
+    const rules = css.split(/([{}])/)
+    for (let i = 0; i < rules.length; i += 2) {
+      if (rules[i + 1] !== '{' || rules[i + 3] !== '}' || !rules[i + 2]?.includes(':')) continue
+      for (const raw of rules[i]!.split(',')) {
+        if (raw.length > 512 || !state.test(raw)) continue
+        const selector = raw.trim().replace(/:not\(:checked\)/gi, ':checked').replace(/\s*([>+~])\s*/g, '$1')
+        const parts = selector.split(/([>+~]|\s+)/)
+        // A hover or focus that decorates only the control is not feedback.
+        if (parts.length <= 15 && !state.test(parts.at(-1)!)) yield parts
+      }
+    }
+  }
+}
+
+export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
+  if (!styles.some(css => state.test(css))) return false
+  const elements: Element[] = []
+  function collect(node: Tree.ChildNode) {
+    if (!isElement(node)) return
+    elements.push(node)
+    for (const child of node.childNodes) collect(child)
+  }
+  roots.forEach(collect)
+  const usable = controls(elements)
+  // Bound selector work independently of the page source and DOM limits.
+  let budget = 65536
+  for (const parts of selectors(styles)) {
+    let matches = new Set<Element>()
+    for (let j = 0; j < parts.length; j += 2) {
+      budget -= elements.length
+      if (budget < 0) return false
+      const match = part(parts[j]!, usable, elements)
+      if (!match) { matches.clear(); break }
+      matches = follow(elements, matches, parts[j - 1] ?? '', match)
+      if (!matches.size) break
+    }
+    if (matches.size) return true
+  }
+  return false
+}

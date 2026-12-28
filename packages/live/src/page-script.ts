@@ -86,7 +86,6 @@ export function pageScript(source: string, inspect: (value: string) => boolean, 
   }
   fullAncestor(tree, (node, _, ancestors) => {
     if (++count > 10000 || ancestors.length > 96) allowed = false
-    if (allowed) activity?.observe(node, ancestors)
     switch (node.type) {
       case 'Identifier':
         if (forbidden(node.name)) allowed = false
@@ -153,5 +152,6 @@ export function pageScript(source: string, inspect: (value: string) => boolean, 
   // prevents a trailing line comment from absorbing the trusted wrapper.
   const wrapped = '(function(' + [...shadow].join(',') + '){\n(function(){\n' + body + '\n})();\n})();'
   parse('"use strict";\n' + wrapped, { ecmaVersion: 2022 })
+  activity?.inspect(tree)
   return { body: wrapped, blockedKeys: [...denied, ...special] }
 }
