@@ -152,6 +152,7 @@ function* interactions(elements: Element[], styles: string[], usable = controls(
   let budget = 65536
   for (const parts of selectors(styles)) {
     let matches = new Set<Element>()
+    let triggers = matches
     for (let j = 0; j < parts.length; j += 2) {
       budget -= elements.length
       if (budget < 0) return
@@ -159,8 +160,9 @@ function* interactions(elements: Element[], styles: string[], usable = controls(
       if (!match) { matches.clear(); break }
       matches = follow(elements, matches, parts[j - 1] ?? '', match)
       if (!matches.size) break
+      if (j === 0) triggers = matches
     }
-    if (matches.size) yield { parts, matches }
+    if (matches.size) yield { parts, matches, triggers }
   }
 }
 
@@ -168,14 +170,44 @@ export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
   return styles.some(css => state.test(css)) && !interactions(descendants(roots), styles).next().done
 }
 
+// Only enable a dropdown if a selectable option affects a later sibling.
+// A script-only select would otherwise retain an edit next to its old readout.
+function enableDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacent: boolean,
+  duplicates: Set<string>, disabled: Set<Element>, targets: Map<Element, string>) {
+  const panels = new Set<Element>()
+  for (const node of matches) {
+    const panel = parent(node)
+    if (!closedPanel(panel) || hidden(node) || !hasContent(node)) continue
+    targets.set(node, '')
+    panels.add(panel)
+  }
+  for (const panel of panels) {
+    let result = false
+    for (let i = panel.childNodes.length - 1; i >= 0; i--) {
+      const node = panel.childNodes[i]!
+      if (!isElement(node)) continue
+      if (result && node.tagName === 'select' && triggers.has(node)) {
+        const id = attr(node, 'id')
+        if (id && !duplicates.has(id)) disabled.delete(node)
+      }
+      result = (result && !adjacent) || (matches.has(node) && targets.has(node))
+    }
+  }
+}
+
 // An option needs a distinct, non-empty result. The publication gate still
 // accepts other CSS interactions, including ones unsuitable for a partial page.
-function choiceResults(elements: Element[], styles: string[]) {
+function choiceResults(elements: Element[], styles: string[], disabled: Set<Element>) {
   const { usable, labeled, duplicates } = controls(elements)
   const targets = new Map<Element, string>()
-  for (const { parts, matches } of interactions(elements, styles, usable)) {
+  for (const { parts, matches, triggers } of interactions(elements, styles, usable)) {
+    if (!['+', '~'].includes(parts[1]!)) continue
+    if (parts.length === 3 && /:has\(option\b[^()]*:checked\b/i.test(parts[0]!)) {
+      enableDropdowns(triggers, matches, parts[1] === '+', duplicates, disabled, targets)
+      continue
+    }
     const id = /^(?:input)?#([a-z][\w-]{0,47}):checked$/i.exec(parts[0]!)?.[1]
-    if (!id || !['+', '~'].includes(parts[1]!)) continue
+    if (!id) continue
     for (const node of matches) {
       if (node.tagName === 'label' || ancestor(node, el => el.tagName === 'label' || hidden(el))) continue
       const previous = targets.get(node)
@@ -191,7 +223,7 @@ function choiceResults(elements: Element[], styles: string[]) {
 
 function enableChoices(elements: Element[], styles: string[], groups: Map<string, Element[]>,
   disabled: Set<Element>, panels: Set<Element>) {
-  const { targets, ready, labeled, duplicates } = choiceResults(elements, styles)
+  const { targets, ready, labeled, duplicates } = choiceResults(elements, styles, disabled)
   for (const group of groups.values()) {
     if (group.length < 2 || group.filter(el => attr(el, 'checked') !== undefined).length !== 1) continue
     const panel = parent(group[0]!)
@@ -242,6 +274,7 @@ export function previewControls(roots: Tree.ChildNode[], styles: string[]): { di
   const panels = new Set<Element>()
   const elements = descendants(roots)
   for (const input of elements) {
+    if (input.tagName === 'select') disabled.add(input)
     if (input.tagName !== 'input') continue
     const type = attr(input, 'type')?.toLowerCase()
     if (type === 'range') {
@@ -258,7 +291,8 @@ export function previewControls(roots: Tree.ChildNode[], styles: string[]): { di
     group.push(input)
     groups.set(name, group)
   }
-  const results = groups.size ? enableChoices(elements, styles, groups, disabled, panels) : undefined
+  const results = disabled.size > 0 && styles.some(css => state.test(css))
+    ? enableChoices(elements, styles, groups, disabled, panels) : undefined
 
   // Named auxiliary numeric slots are filled by the final script. Leave
   // units, CSS-driven results and directly associated outputs untouched.

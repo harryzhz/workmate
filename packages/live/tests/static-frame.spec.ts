@@ -109,3 +109,28 @@ it('defers nested auxiliary numbers without removing IDs, visible units or the p
   expect(pending).toContain('百分比')
   expect(compilePage(source)?.markup).toContain('<b id="rest">60</b>')
 })
+
+const dropdown = '<select id="kind"><option value="one">概要</option><option value="more">展开</option></select>'
+const details = '<output>详细信息</output>'
+const dropdownCss = '<style>output{display:none}select:has(option[value="more"]:checked)~output{display:block}</style>'
+
+it('keeps script-only selects at their initial value until the authorized page can listen for changes', () => {
+  const source = '<section>' + dropdown + details + '</section>'
+  const script = '<script>document.querySelector("select").onchange=()=>{document.querySelector("output").textContent="更新"}</script>'
+  const result = compileStreamingPage(prefix + source + script + '\n```')
+  if (result?.kind !== 'complete') throw Error('Expected a complete page')
+  expect(draft(source)).toContain('disabled')
+  expect(result.preview.markup).toBe(draft(source))
+  expect(result.markup).not.toContain('disabled')
+})
+
+it('only enables the closed dropdown with a matching local option and a reachable result', () => {
+  const other = dropdown.replace('kind', 'other').replace('more', 'none')
+  const body = '<section>' + dropdown + details + other + '</section>'
+  expect(draft(dropdownCss + body)).toContain('<select id="kind">')
+  expect(draft(dropdownCss + body)).toContain('<select id="other" disabled')
+  expect(draft(dropdownCss + body.replace('</section>', ''))).toContain('<select id="kind" disabled')
+  expect(draft(dropdownCss + body.replace(details, '<output></output>'))).toContain('<select id="kind" disabled')
+  expect(draft(dropdownCss + body.replace('id="other"', 'id="kind"')).match(/<select[^>]* disabled/g)).toHaveLength(2)
+  expect(draft(dropdownCss.replace('~', '+') + body.replace(details, '<i>说明</i>' + details))).toContain('<select id="kind" disabled')
+})
