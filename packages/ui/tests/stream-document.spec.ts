@@ -291,3 +291,39 @@ it.each(['pointerdown', 'keydown', 'input', 'change'])('stops reporting preview 
     { type: 'resize', height: 240, nonce: 'channel' }, { type: 'pong', nonce: 'channel' },
   ])
 })
+
+it('retains the edited radio when a later namesake disables the group until authorized takeover', () => {
+  const { doc, send, win, loaded, posted } = stream()
+  const start = '<style>#a:checked~.a,#b:checked~.b{display:block}</style><section>' +
+    '<input type="radio" name="step" id="a" checked><label for="a">一</label>' +
+    '<input type="radio" name="step" id="b"><label for="b">二</label>' +
+    '<output class="a" id="low">40%</output><output class="b" id="high">70%</output>' +
+    '<small id="remaining">剩余 <b id="n">60</b>%</small></section>'
+  const extra = '<section><input type="radio" name="step" id="c"><label for="c">三</label></section>'
+  const source = start + extra + '<script>document.getElementById("n").textContent=' +
+    'document.getElementById("b").checked?"30":"60"</script>'
+  send(draft(start))
+  const selected = doc.querySelectorAll('input')[1]!
+  const slot = doc.getElementById('n')!
+  expect(selected.disabled).toBe(false)
+  selected.checked = true
+  selected.dispatchEvent(new win.Event('change', { bubbles: true }))
+  const full = compileStreamingPage(streamPrefix + source + '\n```')
+  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  for (const frame of [draft(start + extra), full.preview]) {
+    send(frame)
+    expect(doc.getElementById('b')).toBe(selected)
+    expect(selected.checked).toBe(true)
+    expect(selected.disabled).toBe(true)
+    expect(doc.getElementById('high')!.textContent).toBe('70%')
+    expect(doc.getElementById('n')).toBe(slot)
+    expect(slot.textContent).toBe('')
+    expect(loaded).not.toHaveBeenCalled()
+    expect(posted).not.toHaveBeenCalled()
+  }
+  send({ type: 'stream-commit', ...compileFrame(source) })
+  expect(selected.checked).toBe(true)
+  expect(selected.disabled).toBe(false)
+  expect(slot.textContent).toBe('30')
+  expect(loaded).toHaveBeenCalledOnce()
+})

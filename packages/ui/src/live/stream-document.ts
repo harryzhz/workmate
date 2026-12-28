@@ -99,7 +99,8 @@ export const streamDocument = String.raw`(nonce, start) => {
       }
       for (const [id, saved] of controls) {
         const node = nextIds.get(id)
-        if (!node || node.localName !== saved.tag || node.type !== saved.type || node.disabled ||
+        if (!node || node.localName !== saved.tag || node.type !== saved.type ||
+            (node.disabled && (final || saved.type !== 'radio')) ||
             (saved.type === 'radio' && node.name !== saved.name)) continue
         if (saved.type === 'checkbox' || saved.type === 'radio') node.checked = saved.checked
         else {
@@ -108,7 +109,7 @@ export const streamDocument = String.raw`(nonce, start) => {
           if (node.value !== saved.value || (final && node.validity && !node.validity.valid)) node.value = fallback
         }
         touched.add(node)
-        if (!saved.focused) continue
+        if (!saved.focused || node.disabled) continue
         if (focus() !== node) node.focus({ preventScroll: true })
         if (saved.from != null && node.value === saved.value) node.setSelectionRange(saved.from, saved.to)
       }

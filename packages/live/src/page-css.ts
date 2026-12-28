@@ -172,8 +172,8 @@ export function hasCssInteraction(roots: Tree.ChildNode[], styles: string[]) {
 
 // Only enable a dropdown if a selectable option affects a later sibling.
 // A script-only select would otherwise retain an edit next to its old readout.
-function enableDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacent: boolean,
-  duplicates: Set<string>, disabled: Set<Element>, targets: Map<Element, string>) {
+function collectDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacent: boolean,
+  duplicates: Set<string>, dropdowns: Map<Element, Element>, targets: Map<Element, string>) {
   const panels = new Set<Element>()
   for (const node of matches) {
     const panel = parent(node)
@@ -188,7 +188,7 @@ function enableDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacent
       if (!isElement(node)) continue
       if (result && node.tagName === 'select' && triggers.has(node)) {
         const id = attr(node, 'id')
-        if (id && !duplicates.has(id)) disabled.delete(node)
+        if (id && !duplicates.has(id)) dropdowns.set(node, panel)
       }
       result = (result && !adjacent) || (matches.has(node) && targets.has(node))
     }
@@ -197,13 +197,18 @@ function enableDropdowns(triggers: Set<Element>, matches: Set<Element>, adjacent
 
 // An option needs a distinct, non-empty result. The publication gate still
 // accepts other CSS interactions, including ones unsuitable for a partial page.
-function choiceResults(elements: Element[], styles: string[], disabled: Set<Element>) {
+function choiceResults(elements: Element[], styles: string[]) {
   const { usable, labeled, duplicates } = controls(elements)
   const targets = new Map<Element, string>()
-  for (const { parts, matches, triggers } of interactions(elements, styles, usable)) {
+  const dropdowns = new Map<Element, Element>()
+  // A serialized draft may already have disabled its radios. Their :checked
+  // CSS still renders a result, even though the selection cannot be edited.
+  const matchesState: typeof usable = (el, name, option) => usable(el, name, option) ||
+    (name === 'checked' && !option && el.tagName === 'input' && attr(el, 'type')?.toLowerCase() === 'radio')
+  for (const { parts, matches, triggers } of interactions(elements, styles, matchesState)) {
     if (!['+', '~'].includes(parts[1]!)) continue
     if (parts.length === 3 && /:has\(option\b[^()]*:checked\b/i.test(parts[0]!)) {
-      enableDropdowns(triggers, matches, parts[1] === '+', duplicates, disabled, targets)
+      collectDropdowns(triggers, matches, parts[1] === '+', duplicates, dropdowns, targets)
       continue
     }
     const id = /^(?:input)?#([a-z][\w-]{0,47}):checked$/i.exec(parts[0]!)?.[1]
@@ -218,22 +223,31 @@ function choiceResults(elements: Element[], styles: string[], disabled: Set<Elem
   for (const [node, id] of targets) {
     if (id && !hidden(node) && hasContent(node)) ready.add(id)
   }
-  return { targets, ready, labeled, duplicates }
+  return { targets, ready, labeled, duplicates, dropdowns, usable }
 }
 
-function enableChoices(elements: Element[], styles: string[], groups: Map<string, Element[]>,
+type RadioGroups = Map<string, Map<Element | undefined, Element[]>>
+
+function enableChoices(elements: Element[], styles: string[], groups: RadioGroups,
   disabled: Set<Element>, panels: Set<Element>) {
-  const { targets, ready, labeled, duplicates } = choiceResults(elements, styles, disabled)
-  for (const group of groups.values()) {
-    if (group.length < 2 || group.filter(el => attr(el, 'checked') !== undefined).length !== 1) continue
-    const panel = parent(group[0]!)
-    if (!closedPanel(panel)) continue
-    if (group.every(el => {
-      const id = attr(el, 'id')
-      return id && !duplicates.has(id) && labeled.has(el) && ready.has(id) && parent(el) === panel
-    })) {
+  const { targets, ready, labeled, duplicates, dropdowns, usable } = choiceResults(elements, styles)
+  for (const [select, panel] of dropdowns) {
+    panels.add(panel)
+    disabled.delete(select)
+  }
+  const readyOption = (el: Element) => {
+    const id = attr(el, 'id')
+    return id && !duplicates.has(id) && labeled.has(el) && ready.has(id) && usable(el, 'checked')
+  }
+  for (const byPanel of groups.values()) {
+    for (const [panel, options] of byPanel) {
+      if (!closedPanel(panel) || options.length < 2 || !options.every(readyOption)) continue
+      if (options.filter(el => attr(el, 'checked') !== undefined).length !== 1) continue
+      // Later siblings can disable editing across panels without undoing
+      // an earlier choice. Its derived numbers must still wait for commit.
       panels.add(panel)
-      for (const el of group) disabled.delete(el)
+      if (byPanel.size !== 1) continue
+      for (const el of options) disabled.delete(el)
     }
   }
   return targets
@@ -270,7 +284,7 @@ function auxiliaryText(node: Element, results?: Map<Element, string>) {
 export function previewControls(roots: Tree.ChildNode[], styles: string[]): { disabled: Set<Element>; pending: Set<Tree.TextNode> } {
   const disabled = new Set<Element>()
   const pending = new Set<Tree.TextNode>()
-  const groups = new Map<string, Element[]>()
+  const groups: RadioGroups = new Map()
   const panels = new Set<Element>()
   const elements = descendants(roots)
   for (const input of elements) {
@@ -287,9 +301,12 @@ export function previewControls(roots: Tree.ChildNode[], styles: string[]): { di
     disabled.add(input)
     const name = attr(input, 'name')
     if (!name?.trim()) continue
-    const group = groups.get(name) ?? []
-    group.push(input)
-    groups.set(name, group)
+    const byPanel = groups.get(name) ?? new Map<Element | undefined, Element[]>()
+    const panel = parent(input)
+    const options = byPanel.get(panel) ?? []
+    options.push(input)
+    byPanel.set(panel, options)
+    groups.set(name, byPanel)
   }
   const results = disabled.size > 0 && styles.some(css => state.test(css))
     ? enableChoices(elements, styles, groups, disabled, panels) : undefined

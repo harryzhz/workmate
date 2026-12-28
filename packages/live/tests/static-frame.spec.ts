@@ -134,3 +134,66 @@ it('only enables the closed dropdown with a matching local option and a reachabl
   expect(draft(dropdownCss + body.replace('id="other"', 'id="kind"')).match(/<select[^>]* disabled/g)).toHaveLength(2)
   expect(draft(dropdownCss.replace('~', '+') + body.replace(details, '<i>说明</i>' + details))).toContain('<select id="kind" disabled')
 })
+
+const selectStyle = '<style>#kind:has(option[value="one"]:checked)+#low,' +
+  '#kind:has(option[value="more"]:checked)~#high{display:block}</style>'
+const results = '<output id="low">已完成 25%</output><output id="high">已完成 65%</output>'
+const facts = '<small>任务总量 100 MB</small><small id="unit">百分比</small><output for="kind">单位 1%</output>'
+const more = '<section><input id="later" type="radio" name="trip"><label for="later">其它</label>' +
+  '<small id="size">文件大小 128 MB</small></section>'
+
+it.each(['small', 'output'])('defers only the %s auxiliary reading of a working CSS dropdown', tag => {
+  const slot = '<' + tag + ' id="left">剩余 <b id="num">75</b>%</' + tag + '>'
+  const panel = selectStyle + '<section>' + dropdown + results + slot + facts + '</section>'
+  const independent = '<section><select id="sort"><option>最新</option></select><small id="count">共 12 项</small></section>'
+  const source = panel + independent
+  const markup = draft(source)
+  expect(markup).toContain(dropdown + results)
+  expect(markup).toContain('<' + tag + ' id="left"><b id="num"></b></' + tag + '>' + facts)
+  expect(markup).toContain(independent.replace('id="sort"', 'id="sort" disabled=""'))
+  expect(draft(panel.replace('</section>', ''))).toContain(slot)
+  expect(draft(panel.replace(selectStyle, ''))).toContain(slot)
+  expect(draft(panel.replace('value="more">', 'value="other">').replace('value="one">', 'value="none">'))).toContain(slot)
+  const full = compileStreamingPage(prefix + source + '\n```')
+  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  expect(readStaticFrame(full.preview)?.markup).toBe(markup)
+  expect(full.markup).toContain(slot)
+})
+
+it.each(['trip', 'other'])('keeps radio results and facts through an appended %s group', name => {
+  const original = choices.replace('<b class="detail walk">', '<output id="walk" class="detail walk">')
+    .replace('<b class="detail ride">', '<output id="ride" class="detail ride">').replaceAll('</b>', '</output>')
+  const extra = more.replace('name="trip"', 'name="' + name + '"')
+  for (const tail of [extra.split('<label')[0], extra]) {
+    const markup = draft(original + tail)
+    expect(markup).toContain('<small id="diff"></small><small>平路 2 公里</small>')
+    expect(markup).toContain('20 分钟</output>')
+    expect(markup).toContain('8 分钟</output>')
+    expect(markup.match(/<input[^>]* disabled/g)).toHaveLength(name === 'trip' ? 3 : 1)
+  }
+  const full = compileStreamingPage(prefix + original + extra + '\n```')
+  if (full?.kind !== 'complete') throw Error('Expected a complete page')
+  expect(readStaticFrame(full.preview)?.markup).toBe(draft(original + extra))
+  expect(full.preview.markup).toContain('文件大小 128 MB')
+  expect(full.markup).toContain('多 12 分钟')
+  expect(full.markup).not.toContain('disabled')
+})
+
+it.each([
+  ['output', selectStyle, dropdown + results],
+  ['small', '', slider.slice('<div>'.length, -'</div>'.length)],
+])('keeps a disabled radio’s CSS %s result on reread when another control is still active', (tag, css, control) => {
+  const feedback = '<' + tag + ' class="detail ride" id="ride">8 分钟</' + tag + '>'
+  const source = css + choices.replace('<section>', '<section>' + control)
+    .replace('<b class="detail ride">8 分钟</b>', feedback) + more
+  const markup = draft(source)
+  expect(markup).toContain(feedback)
+  expect(markup.match(/<(?:input|select)[^>]* disabled/g)).toHaveLength(3)
+  expect(markup).not.toContain('多 12 分钟')
+})
+
+it('leaves independent numbers alone in a radio block that cannot be edited even locally', () => {
+  const source = choices.replace('id="far"', 'id="far" disabled')
+  expect(draft(source + more)).toContain('多 12 分钟')
+  expect(draft(source + more).match(/<input[^>]* disabled/g)).toHaveLength(3)
+})
