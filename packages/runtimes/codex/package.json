@@ -13,6 +13,7 @@
     }
   },
   "dependencies": {
+    "@workmate/errors": "workspace:*",
     "@workmate/live": "workspace:*",
     "@workmate/runtime-shared-stdio": "workspace:*"
   },

@@ -48,8 +48,9 @@ async function setupReminder(method: string, error: unknown) {
     expect(audit.filter(e => e.kind === kind && e.summary.includes(summary))).toHaveLength(1)
     expect(audit.filter(e => e.kind === 'error')).toHaveLength(kind === 'error' ? 1 : 0)
     expect(result.resultSummary).toContain(summary)
+    // Check the first segment too: punctuation inside a credential must not leave a prefix.
     for (const [name, record] of Object.entries({ events, audit, result })) {
-      expect(JSON.stringify(record).includes('SENSITIVE_'), name).toBe(false)
+      expect.soft(/SENSITIVE/i.test(JSON.stringify(record)), name).toBe(false)
     }
     expect(deliverReminderOutput).not.toHaveBeenCalled()
     return { result, summary }
@@ -59,9 +60,24 @@ async function setupReminder(method: string, error: unknown) {
 
 const nested = (error: object, message: string) => ({ message: JSON.stringify({ error, message }) })
 
+const outerStatus = (status: number, message: string) =>
+  nested({ message }, 'Request failed with status code ' + status)
+
 describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex and reminder execution', method => {
   it.each([
     { label: 'credential', error: { status: 401, message: 'Incorrect API key provided: SENSITIVE_VALUE' }, keep: 'HTTP 401' },
+    {
+      label: 'quoted value', keep: '401',
+      error: { status: 401, message: 'Rejected value "SENSITIVE_KEY", supplied as an API key.' },
+    },
+    {
+      label: 'dotted value', keep: '401',
+      error: { status: 401, message: 'Invalid value "SENSITIVE_PRIMARY.part2" for API key.' },
+    },
+    {
+      label: 'value before comma', keep: '401',
+      error: { status: 401, message: 'Invalid input. Client supplied SENSITIVE_BLOB, which is an expired access token.' },
+    },
     { label: 'category', error: { code: 'access_token_SENSITIVE_META', message: 'Invalid input' }, keep: 'Invalid input' },
     { label: 'inline request', error: { message: 'Invalid input. Request: SENSITIVE_TEXT' }, keep: 'Invalid input' },
     {
@@ -71,6 +87,22 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
       }) },
       keep: 'HTTP 400',
     },
+    { label: 'outer 400', error: outerStatus(400, 'request timed out'), keep: '400' },
+    { label: 'outer 401', error: outerStatus(401, 'socket hang up'), keep: '401' },
+    {
+      label: 'structured 400', keep: '400',
+      error: { status: 400, code: 'InvalidParameter', error: { message: 'request timed out' } },
+    },
+    {
+      label: 'outer argument error', keep: 'request timed out',
+      error: nested({ message: 'request timed out' }, 'Invalid argument: unsupported model'),
+    },
+    {
+      label: 'denied before diagnostics', keep: 'Permission denied',
+      error: nested({ message: 'socket hang up' }, 'Upstream: Permission denied. Diagnostics: token SENSITIVE_VALUE'),
+    },
+    { label: 'denied', error: nested({ status: 503, message: 'upstream rejected' }, 'Permission denied'), keep: '503' },
+    { label: 'forbidden', error: nested({ status: 503, message: 'upstream rejected' }, 'HTTP 403 Forbidden'), keep: '403' },
     { label: 'nested status', error: nested({ status: 400 }, 'request timed out'), keep: 'HTTP 400' },
     {
       label: 'conflicting status',
@@ -100,6 +132,14 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
   })
 
   it.each([
+    { keep: '429', error: outerStatus(429, 'throttled') },
+    { keep: '503', error: outerStatus(503, 'upstream rejected') },
+    {
+      keep: 'Timed out',
+      error: nested({ message: 'busy' }, 'Request timed out. Request body: {"api_key":"SENSITIVE_VALUE","message":"Permission denied"}'),
+    },
+    { keep: 'server busy', error: nested({ message: 'server busy' }, 'Service unavailable') },
+    { keep: 'throttled', error: { status: 429, error: { message: 'throttled' } } },
     { keep: 'HTTP 429', error: nested({ status: 429 }, 'throttled') },
     { keep: 'HTTP 503', error: nested({ status: 503 }, 'upstream rejected') },
     { keep: 'ECONNRESET', error: { code: 'ECONNRESET', message: 'connection reset' } },
@@ -112,15 +152,32 @@ describe.each(['turn/completed', 'turn/failed', 'turn/error'])('%s through Codex
     expect((await attempt()).result).toMatchObject({ status: 'archived', resolution: 'error', retryCount: 1 })
   })
 
-  it('never retries after an outbound side effect', async () => {
-    const { ctx, reminders, attempt } = await setupReminder(method, nested({ status: 503 }, 'upstream rejected'))
+  it.each(['Request', 'Diagnostics'])('ignores retry signals inside %s text', async label => {
+    for (const [code, message, status] of [
+      [503, 'Invalid input', 'archived'],
+      [401, 'socket hang up', 'scheduled'],
+    ] as const) {
+      const error = nested({ message }, label + ': SENSITIVE_BODY status code ' + code)
+      const { attempt } = await setupReminder(method, error)
+      const { result, summary } = await attempt()
+      expect(result.status).toBe(status)
+      expect(summary).toContain(message)
+      expect(summary).not.toContain(String(code))
+    }
+  })
+
+  it.each([
+    { source: 'inner', error: nested({ status: 503 }, 'upstream rejected') },
+    { source: 'outer', error: outerStatus(503, 'upstream rejected') },
+  ])('never retries $source 503 after an outbound side effect', async ({ error }) => {
+    const { ctx, reminders, attempt } = await setupReminder(method, error)
     let marked = false
     ctx.on('session/event', (session, event) => {
       if (event.type === 'turn/start') marked = reminders.markSessionOutboundSent(session.id)
     }, { global: true })
     const { result, summary } = await attempt()
     expect(marked).toBe(true)
-    expect(summary).toContain('HTTP 503')
+    expect(summary).toContain('503')
     expect(result).toMatchObject({ status: 'archived', resolution: 'error' })
     expect(result.retryCount).toBeUndefined()
   })

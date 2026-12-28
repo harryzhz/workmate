@@ -93,6 +93,10 @@ describe('Codex terminal notifications', () => {
       'Invalid API key HIDDEN_VALUE', 'API Key：HIDDEN_VALUE', '授权失败，密钥为 HIDDEN_VALUE',
       'Invalid input. The access token is HIDDEN_VALUE', 'Invalid input. Client secret was HIDDEN_VALUE',
       'Invalid input; additional details: HIDDEN_VALUE', 'Invalid input. Stack trace: HIDDEN_VALUE',
+      'Rejected "HIDDEN_VALUE", supplied as an API key.', 'Invalid value "HIDDEN_VALUE.part2" for API key.',
+      'Invalid input. Sent HIDDEN_VALUE, which is an expired access token.',
+      'Invalid value "HIDDEN_VALUE.part2" in request body for API key.',
+      'Rejected HIDDEN_VALUE. Diagnostics: invalid access token.',
       'User supplied HIDDEN_VALUE as the API key', 'access_token_HIDDEN_VALUE', 'client_secret_HIDDEN_VALUE',
     ])('drops credential descriptions and diagnostics %#', async message => {
       const error = { status: 401, message, code: 'access_token_HIDDEN_CODE', type: 'client_secret_HIDDEN_TYPE' }
@@ -139,6 +143,28 @@ describe('Codex terminal notifications', () => {
     ] as const)('reads nested classification independently of the reason %#', async (error, message, prefix) => {
       const result = await finish(method, { message: JSON.stringify({ error, message }) })
       expect(result.errorMessage).toBe(prefix + ' · ' + message)
+    })
+
+    it.each([
+      ['Request failed with status code 400', 'request timed out', 'HTTP 400'],
+      ['Request failed with status code 429. Diagnostics: token HIDDEN', 'throttled', 'HTTP 429'],
+      ['Upstream returned status=503. Request body: status code 400', 'busy', 'HTTP 503'],
+      ['Upstream: Permission denied. Diagnostics: token HIDDEN', 'socket hang up', 'Permission denied'],
+      ['Request timed out. Request body: {"api_key":"HIDDEN","message":"Permission denied"}', 'busy', 'Timed out'],
+      ['Permission denied for HIDDEN_RESOURCE', 'socket hang up', 'Permission denied'],
+      ['Invalid argument: HIDDEN_FIELD', 'request timed out', 'Invalid argument'],
+      ['Service unavailable for HIDDEN_RESOURCE', 'server busy', 'Service unavailable'],
+      ['TPM HIDDEN_ACCOUNT quota exceeded', 'throttled', 'Rate limit'],
+    ])('keeps an outer classification without copying the wrapper %#', async (message, reason, label) => {
+      const error = { message: JSON.stringify({ error: { message: reason }, message }) }
+      expect((await finish(method, error)).errorMessage).toBe(label + ' · ' + reason)
+    })
+
+    it('preserves the decisive classification even beyond the display limit', async () => {
+      const message = 'request timed out ' + 'x'.repeat(500) + ' Permission denied'
+      const { errorMessage } = await finish(method, { message })
+      expect(errorMessage).toMatch(/^Permission denied · request timed out .+…$/)
+      expect(errorMessage!.length).toBeLessThanOrEqual(240)
     })
 
     it('keeps conflicting HTTP signals and prefers the specific inner reason', async () => {
