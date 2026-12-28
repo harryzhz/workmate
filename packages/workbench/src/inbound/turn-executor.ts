@@ -35,7 +35,7 @@ import { composeRestartRecoveryReminder } from '../turn-recovery.js'
 import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import { isHumanThreadMention, replayMentionIds } from './thread-participation.js'
+import { isHumanThreadMention } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   applyPinnedBindingRuntime,
@@ -238,8 +238,7 @@ export class InboundTurnExecutor {
       {
         routeKey: decision.routeKey,
         humanThreadMention: decision.sessionMode === 'thread' && isHumanThreadMention(msg, decision.trigger),
-        replayMentionIds: decision.sessionMode === 'thread' && decision.trigger === 'active-thread'
-          ? replayMentionIds(msg, recovery?.batchSourceMsgs) : undefined,
+        replayMentionIds: recovery?.replayMentionIds,
         ...((requested || pageDelivery) && { routingPage: { msg, replyMode: decision.replyMode, page: pageDelivery } }),
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
@@ -426,6 +425,7 @@ export class InboundTurnExecutor {
     return this.registry.registerActiveTurn({
       ...(pageDelivery ? { pageDelivery, silenceForbidden: isExplicitPage(pageDelivery.mode) } : {}),
       ...(recovery ? { id: recovery.pendingTurnId, mergedInput: recovery.mergedInput } : {}),
+      replayMentionIds: recovery?.replayMentionIds,
       traceId,
       botId: bot.id,
       chatId: msg.chatId,

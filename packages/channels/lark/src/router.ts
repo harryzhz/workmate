@@ -1046,6 +1046,13 @@ function routeDirectMention(
   })
 }
 
+export function requiresThreadParticipation(
+  group: LarkGroupConfig | undefined,
+  hasOtherGroupBot?: () => boolean,
+): boolean {
+  return Boolean((group?.collab?.enabled && group.collab.peers.length) || hasOtherGroupBot?.())
+}
+
 function evaluateActiveThreadState(
   bot: LarkBotConfig,
   msg: InboundLarkMessage,
@@ -1057,9 +1064,8 @@ function evaluateActiveThreadState(
       msg.rootId &&
       runtime.isRouteBoundToNativeThread?.(buildRouteKey(bot.larkAppId, msg.chatId, msg.rootId)),
   )
-  const peers = groupCtx.group?.collab
-  const requiresParticipation = Boolean((msg.rootId || msg.threadId) &&
-    ((peers?.enabled && peers.peers.length) || runtime.hasOtherGroupBot?.()))
+  const requiresParticipation = Boolean(msg.rootId || msg.threadId) &&
+    requiresThreadParticipation(groupCtx.group, runtime.hasOtherGroupBot)
   // A delivered reminder can take over the native topic while its original message root stays bound.
   const owner = requiresParticipation && msg.threadId?.startsWith('omt_')
     ? runtime.getThreadRouteOwner?.(buildRouteKey(bot.larkAppId, msg.chatId, msg.threadId))

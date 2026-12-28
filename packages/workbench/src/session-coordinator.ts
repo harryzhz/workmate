@@ -33,6 +33,7 @@ import {
   shouldUnbindExistingBinding,
 } from './session-resume-policy.js'
 import type { LarkBridgeStore } from './store.js'
+import type { DeliveredThread } from './storage/runtime-repo.js'
 import { LARK_ORIGIN_RECORD_TYPE, type LarkSessionBinding } from './types.js'
 import type { WorkspaceGrouping } from './workspace-grouping.js'
 
@@ -78,6 +79,7 @@ export function bindingHasNativeThread(
 }
 
 export interface SessionCoordinatorHost {
+  readonly retireThreadParticipation?: (botId: string, chatId: string, routes: ReadonlySet<string>) => boolean
   readonly hasPendingQuestion?: (sessionId: string) => boolean
   readonly cancelQuestions?: (sessionId: string) => void
   readonly ctx: Context
@@ -233,9 +235,14 @@ export class SessionCoordinator {
     return true
   }
 
-  async replaceRouteBinding(next: LarkSessionBinding, deliveredMessageId?: string): Promise<void> {
+  async replaceRouteBinding(next: LarkSessionBinding, deliveredMessageId?: string, thread?: DeliveredThread): Promise<void> {
     const prev = this.host.store.getBinding(next.routeKey)
-    this.host.store.upsertBinding(next, deliveredMessageId)
+    if (thread && deliveredMessageId) {
+      const routes = this.host.store.takeOverThread(next, deliveredMessageId, thread)
+      this.host.retireThreadParticipation?.(next.botId, next.chatId, routes)
+    } else {
+      this.host.store.upsertBinding(next, deliveredMessageId)
+    }
     if (prev && prev.sessionId !== next.sessionId) this.host.cancelQuestions?.(prev.sessionId)
     if (
       prev &&

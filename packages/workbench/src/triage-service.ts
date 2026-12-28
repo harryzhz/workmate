@@ -17,6 +17,7 @@ import {
   buildTriageUserMessage,
   extractPeerUserMentions,
   hasConfiguredTierRouting,
+  isNativeThreadRouteKey,
   parseTriageVerdict,
   sanitizeHistoryImageKeys,
   stripCapabilityLinks,
@@ -578,6 +579,18 @@ export class TriageContextStore {
     return removed
   }
 
+  retireQuickReplies(routes: ReadonlySet<string>, nativeKey?: string): boolean {
+    let removed = false
+    for (const [primary, thread] of this.ephemeralThreads) {
+      const keys = [primary, ...thread.aliasRouteKeys]
+      if (!keys.some(key => routes.has(key))) continue
+      if (nativeKey && keys.some(key => isNativeThreadRouteKey(key) && key !== nativeKey)) continue
+      this.deleteEphemeralThread(primary, true)
+      removed = true
+    }
+    return removed
+  }
+
   clearRoute(routeKey: string): void {
     const normalized = this.normalizeRouteKey(routeKey)
     const primary =
@@ -810,11 +823,12 @@ export class TriageContextStore {
     this.scheduleHistoryPersist(scopeKey)
   }
 
-  private deleteEphemeralThread(primaryKey: string): void {
+  private deleteEphemeralThread(primaryKey: string, requirePersistence = false): void {
     const existing = this.ephemeralThreads.get(primaryKey)
     if (!existing) return
+    if (requirePersistence) this.persistence?.deleteTriageContextScope(primaryKey, 'ephemeral_thread')
+    else this.deletePersistedScope(primaryKey, 'ephemeral_thread')
     this.ephemeralThreads.delete(primaryKey)
-    this.deletePersistedScope(primaryKey, 'ephemeral_thread')
     for (const alias of existing.aliasRouteKeys) {
       if (this.ephemeralAliases.get(alias) === primaryKey) {
         this.ephemeralAliases.delete(alias)

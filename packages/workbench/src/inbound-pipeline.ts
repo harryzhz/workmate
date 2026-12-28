@@ -2,6 +2,9 @@ import {
   DEFAULT_COLLAB_MAX_HOPS,
   MessageDeduplicator,
   buildRouteKey,
+  extractRouteScope,
+  isNativeThreadRouteKey,
+  requiresThreadParticipation,
   isCollabPeerSender,
   isGroupEnabled,
   isPurePoliteClosingText,
@@ -128,6 +131,13 @@ export class InboundPipeline {
     msg: InboundLarkMessage,
   ): Promise<string | undefined> {
     return this.hydrator.resolveSenderName(botId, transport, msg)
+  }
+
+  retireThreadParticipation(botId: string, chatId: string, routes: ReadonlySet<string>): boolean {
+    const nativeKey = [...routes].find(isNativeThreadRouteKey)
+    const threadId = nativeKey && extractRouteScope(nativeKey)
+    this.registry.retireThread(botId, chatId, routes, threadId)
+    return this.host.triage?.context.retireQuickReplies(routes, nativeKey) ?? false
   }
 
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
@@ -575,7 +585,16 @@ export class InboundPipeline {
         ...(this.host.topics ? { topics: this.host.topics } : {}),
         ...(this.host.topicBoard ? { topicBoard: this.host.topicBoard } : {}),
         shutdownSignal: this.host.shutdownSignal,
-        unbindRoute: (key, opts) => this.host.sessions.unbindRoute(key, opts),
+        unbindRoute: async (key, opts) => {
+          let quick = false
+          if (opts?.archive && msg.chatType === 'group' && (msg.rootId || msg.threadId) &&
+              requiresThreadParticipation(groupConfig, () => this.host.store.hasOtherGroupBot(bot, msg.chatId))) {
+            const routes = new Set([key])
+            if (msg.threadId) routes.add(buildRouteKey(bot.larkAppId, msg.chatId, msg.threadId))
+            quick = this.retireThreadParticipation(bot.id, msg.chatId, routes)
+          }
+          return await this.host.sessions.unbindRoute(key, opts) || quick
+        },
         cancelRouteTurns: (req) =>
           cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),
         ...(this.host.peerCollab?.stopSinglePeer

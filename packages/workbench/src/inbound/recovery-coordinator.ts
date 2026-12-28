@@ -40,7 +40,7 @@ import {
   deliverRecoveredCompletedTurn,
   runLiveTurnReattach,
 } from './recovery-live-reattach.js'
-import { isHumanThreadMention } from './thread-participation.js'
+import { isHumanThreadMention, replayMentionIds, restoreThreadSupplement } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
 import {
@@ -138,7 +138,7 @@ export class TurnRecoveryCoordinator {
       clearHotReloadRecoveryReport(this.host.dataDir)
     }
 
-    const plans = buildSessionRecoveryPlans(stale)
+    const plans = buildSessionRecoveryPlans(stale.map(restoreThreadSupplement))
     let recovered = 0
     for (const plan of plans) {
       recovered += await this.recoverSessionPlan(plan, nowMs)
@@ -265,14 +265,17 @@ export class TurnRecoveryCoordinator {
         continue
       }
       const mergedGroup = m.inboundMsg?.mergedInput && m.inboundMsg.chatType === 'group'
-      if (this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
+      if (m.inboundMsg?.threadRetired || this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
           this.host.store.outboundCardRepo?.isRecalled(m.messageId, {
             chatId: m.chatId, botId: mergedGroup ? undefined : m.botId,
           })) {
+        const summary = m.inboundMsg?.threadRetired
+          ? '话题已移交或重置，已跳过旧会话恢复'
+          : '原消息已撤回，已跳过重启恢复'
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
           const recalledTransport = this.host.connections.getTransport(m.botId)
-          void closePendingTurnOrphanCot(recalledTransport, m, 'error', '原消息已撤回，已取消执行')
+          void closePendingTurnOrphanCot(recalledTransport, m, 'error', summary)
         }
         this.host.store.recordEvent({
           botId: m.botId,
@@ -282,7 +285,7 @@ export class TurnRecoveryCoordinator {
           ...(m.sessionId ? { sessionId: m.sessionId } : {}),
           ...(m.traceId ? { traceId: m.traceId } : {}),
           kind: 'lifecycle',
-          summary: '原消息已撤回，已跳过重启恢复',
+          summary,
         })
         recalledCount += 1
       } else {
@@ -475,6 +478,7 @@ export class TurnRecoveryCoordinator {
       member.messageId, controller, {
         pageTurn, routeKey: member.routeKey, sessionId: member.sessionId, cotMessageId: member.cotMessageId,
         humanThreadMention: msg && isHumanThreadMention(msg, member.trigger),
+        replayMentionIds: replayMentionIds(member),
         rootId: msg?.rootId, threadId: msg?.threadId, senderOpenId: msg?.senderOpenId,
       },
     )
@@ -1022,7 +1026,7 @@ export class TurnRecoveryCoordinator {
       replayMsg,
       groupConfig,
       knownChatName,
-      { recovering: peerItems },
+      { recovering: [...peerItems, item] },
     )
     if (rawDecision.action !== 'agent') return false
 
@@ -1138,6 +1142,7 @@ export class TurnRecoveryCoordinator {
       {
         pendingTurnId: item.id,
         mergedInput: replayMsg.mergedInput,
+        replayMentionIds: decision.trigger === 'active-thread' ? replayMentionIds(item, peerItems) : undefined,
         pageDelivery: replayMsg.pageDelivery ??
           peerItems.find(peer => peer.inboundMsg?.pageDelivery)?.inboundMsg?.pageDelivery,
         ...(item.reactionId ? { existingReactionId: item.reactionId } : {}),

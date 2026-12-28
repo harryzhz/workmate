@@ -908,7 +908,7 @@ export class TurnRoutingCoordinator {
       return true
     }
 
-    if (decision.sessionMode === 'thread') {
+    if (decision.sessionMode === 'thread' && !this.registry.isThreadRetired(input.cancelSignal)) {
       const aliasRouteKeys = this.delivery.collectReplyAliasKeys(bot, msg, decision, sent)
       this.host.triage!.context.recordEphemeralQuickReply({
         ...(confirmedReplyId(msg, sent) ? { confirmedBotId: bot.id } : {}),

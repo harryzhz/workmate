@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { LarkReminderItemSchema } from '@workmate/channel-lark'
 import type { InboundLarkMessage, LarkBotTransport, LarkHistoryMessage } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
@@ -500,15 +501,29 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
       before.close()
     }
 
-    const store = new LarkBridgeStore(dir)
-    const host = createFakeHostContext({ manualTurnControl, workerReply: () => '核对完成' })
-    const manager = new LarkBridgeManager(host.ctx, {
-      dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
-      maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
-    }, store)
-    const { transport, sentReplies } = createFakeTransport()
-    manager.connections.transports.set(target.botId, { config: store.getBot(target.botId)!, transport })
-    return { now, topic, target, store, host, manager, transport, sentReplies }
+    const reopen = () => {
+      const store = new LarkBridgeStore(dir)
+      const host = createFakeHostContext({ manualTurnControl, workerReply: () => '核对完成' })
+      const manager = new LarkBridgeManager(host.ctx, {
+        dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+        maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
+      }, store)
+      const { transport, sentReplies } = createFakeTransport()
+      manager.connections.transports.set(target.botId, { config: store.getBot(target.botId)!, transport })
+      const { botId, chatId } = target
+      const bot = store.getBot(botId)!
+      if (manualTurnControl) store.upsertBot({ ...bot, receivedReactionEmoji: 'NONE', router: { enabled: false } })
+      const recall = (index: number) => manager.inbound.handleMessageRecalled(botId, transport, {
+        botId, chatId, larkAppId: bot.larkAppId, messageId: `om_call_${index}`, recallType: 'message_owner',
+      })
+      const send = (messageId: string) => manager.inbound.handleInbound(
+        botId, transport, makeMsg({ ...topic, messageId, text: messageId }),
+      )
+      const queued = (id: string) => manager.inbound.listActiveTurnSummaries()
+        .some(turn => turn.messageId === id && turn.trigger === 'active-thread')
+      return { now, topic, target, store, host, manager, sentReplies, recall, send, queued }
+    }
+    return { ...reopen(), reopen }
   }
 
   it.each([true, false])('requires a same-batch human mention to recover before the first reply (mention=%s)', async (withMention) => {
@@ -532,18 +547,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
   })
 
   it.each([1, 2])('stops admitting supplements when the last of %i replayed mentions is withdrawn', async count => {
-    const { now, topic, target, store, host, manager, transport, sentReplies } = openUnansweredReplay(count, true)
-    const { botId, chatId } = target
-    const bot = store.getBot(botId)!
-    store.upsertBot({ ...bot, receivedReactionEmoji: 'NONE', router: { enabled: false } })
-    const recall = (index: number) => manager.inbound.handleMessageRecalled(botId, transport, {
-      botId, chatId, larkAppId: bot.larkAppId, messageId: `om_call_${index}`, recallType: 'message_owner',
-    })
-    const send = (messageId: string) => manager.inbound.handleInbound(
-      botId, transport, makeMsg({ ...topic, messageId, text: messageId }),
-    )
-    const queued = (id: string) => manager.inbound.listActiveTurnSummaries()
-      .some(turn => turn.messageId === id && turn.trigger === 'active-thread')
+    const { now, store, host, manager, sentReplies, recall, send, queued } = openUnansweredReplay(count, true)
     try {
       expect(await manager.recoverStalePendingTurns(undefined, now)).toBe(count + 1)
       await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
@@ -578,6 +582,216 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     } finally {
       host.resolveNextTurn('核对完成')
       await manager.inbound.waitForRecoveries()
+      await manager.stop()
+      store.close()
+    }
+  })
+
+  it.each([
+    { scenario: 'kept', count: 1, before: [], after: [], admitted: true },
+    { scenario: 'withdrawn before restart', count: 1, before: [0], after: [], admitted: false },
+    { scenario: 'withdrawn after restart', count: 1, before: [], after: [0], admitted: false },
+    { scenario: 'withdrawn while recovery is idle', count: 1, before: [], after: [], idle: true, admitted: false },
+    { scenario: 'missing from a legacy merged snapshot', count: 1, before: [], after: [], legacy: true, admitted: false },
+    { scenario: 'one of two left', count: 2, before: [0], after: [], admitted: true },
+    { scenario: 'both withdrawn', count: 2, before: [0], after: [1], admitted: false },
+  ])('resumes the accepted supplement on a second restart with original mentions $scenario', async input => {
+    const first = openUnansweredReplay(input.count, true)
+    try {
+      expect(await first.manager.recoverStalePendingTurns(undefined, first.now)).toBe(input.count + 1)
+      await vi.waitFor(() => expect(first.host.pendingTurnCount()).toBe(1))
+      input.before.forEach(first.recall)
+      expect(first.sentReplies).toHaveLength(0)
+    } finally {
+      await first.manager.stop()
+      first.host.resolveNextTurn('清理')
+      await first.manager.inbound.waitForRecoveries()
+      first.store.close()
+    }
+
+    if ('idle' in input) {
+      const idle = first.reopen()
+      idle.recall(0)
+      await idle.manager.stop()
+      idle.store.close()
+    }
+    const { manager, host, store, sentReplies, recall, send, queued } = first.reopen()
+    try {
+      if ('legacy' in input) {
+        const row = store.listPendingTurns()[0]!
+        const { replayMentionIds: _ids, ...msg } = row.inboundMsg!
+        store.upsertPendingTurn({
+          ...row, inboundMsg: { ...msg, mentions: [{ key: '@_bot', openId: 'ou_bot_res' }] },
+        })
+      }
+      expect(await manager.recoverStalePendingTurns()).toBe(1)
+      await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
+      expect(host.submittedWorkerPrompts[0]).toContain('也检查回滚记录')
+      expect(queued('om_extra')).toBe(true)
+      input.after.forEach(recall)
+      let finished = false
+      const incoming = send('om_third').then(() => { finished = true })
+      await vi.waitFor(() => expect(finished || queued('om_third')).toBe(true))
+      expect(sentReplies).toHaveLength(0)
+      expect(queued('om_third')).toBe(input.admitted)
+      host.resolveNextTurn('核对完成')
+      if (input.admitted) {
+        await vi.waitFor(() => expect(host.pendingTurnCount()).toBe(1))
+        host.resolveNextTurn('<no_reply/>')
+      }
+      await Promise.all([incoming, manager.inbound.waitForRecoveries()])
+      expect(host.submittedWorkerPrompts).toHaveLength(input.admitted ? 2 : 1)
+      expect(sentReplies).toMatchObject([{ replyToMessageId: 'om_extra', text: '核对完成' }])
+    } finally {
+      host.resolveNextTurn('清理')
+      await manager.inbound.waitForRecoveries()
+      await manager.stop()
+      store.close()
+    }
+  })
+
+  it.each(['worker', 'quick', 'late worker', 'late quick', 'interrupted worker'])(
+    'does not revive a previous %s after a reminder takes over, /new and a database reopen',
+    async mode => {
+      const dir = makeTempDir()
+      const botId = 'bot-res'
+      const chatId = 'oc_team_res'
+      const root = 'cli_res_1:oc_team_res:om_root'
+      const native = 'cli_res_1:oc_team_res:omt_native'
+      const sibling = 'cli_res_1:oc_team_res:om_sibling'
+      const topic = { rootId: 'om_root', threadId: 'omt_native' }
+      const mention = { text: '@_bot 检查', mentions: [{ key: '@_bot', openId: 'ou_bot_res' }] }
+      const interrupted = mode === 'interrupted worker'
+      const open = (manualTurnControl = false) => {
+        const store = new LarkBridgeStore(dir)
+        if (!store.getBot(botId)) seedMultiBotGroup(store, dir)
+        const host = createFakeHostContext({
+          manualTurnControl,
+          triageStream: () => makeToolCallStream({ action: 'quick_reply', reason: '问候', reply_text: '旧快回' }),
+          workerReply: () => '已处理',
+        })
+        const manager = new LarkBridgeManager(host.ctx, {
+          dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+          maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
+        }, store)
+        const { transport, raw, sentReplies } = createFakeTransport()
+        manager.connections.transports.set(botId, { config: store.getBot(botId)!, transport })
+        raw.sendReply.mockImplementation(async opts => {
+          sentReplies.push(opts)
+          return { ...topic, messageId: `om_reply_${sentReplies.length}` }
+        })
+        const send = (messageId: string, patch: Partial<InboundLarkMessage> = {}) => manager.inbound.handleInbound(
+          botId, transport, makeMsg({ ...topic, senderOpenId: 'ou_sam', messageId, ...patch }),
+        )
+        return { store, host, manager, raw, send, sentReplies }
+      }
+
+      const first = open(interrupted)
+      const receipt = Promise.withResolvers<void>()
+      let pending: Promise<void> | undefined
+      try {
+        first.manager.triage.context.recordEphemeralQuickReply({
+          routeKey: sibling, aliasRouteKeys: ['cli_res_1:oc_team_res:omt_sibling'],
+          confirmedBotId: botId, trigger: 'listener', userText: '你好', routerReply: '另一个话题',
+        })
+        const late = mode.startsWith('late')
+        if (late) first.raw.sendReply.mockImplementationOnce(async () => {
+          await receipt.promise
+          return { ...topic, messageId: 'om_late' }
+        })
+        pending = first.send('om_start', mode.endsWith('quick') ? { senderOpenId: 'ou_alex' } : mention)
+        if (interrupted) await vi.waitFor(() => expect(first.host.pendingTurnCount()).toBe(1))
+        else if (late) await vi.waitFor(() => expect(first.raw.sendReply).toHaveBeenCalledTimes(1))
+        else await pending
+        const now = Date.now()
+        await first.manager.facade.deliverReminderOutput({
+          sessionId: 'reminder', markdown: '跟进', isError: false,
+          item: LarkReminderItemSchema.parse({
+            id: 'task', title: '提醒', prompt: '跟进', status: 'running',
+            scheduledAt: new Date(now).toISOString(), createdAtMs: now, updatedAtMs: now,
+            origin: { botId, chatId, chatType: 'group', deliveryMode: 'thread', replyToMessageId: 'om_child' },
+          }),
+        })
+        expect(first.store.getBinding(native)?.sessionId).toBe('reminder')
+        await first.send('om_reset', { text: '/new' })
+        expect(first.sentReplies.at(-1)?.text).toContain('已归档当前会话')
+        expect(first.store.getBinding(native)).toBeUndefined()
+        receipt.resolve()
+        if (!interrupted) await pending
+        expect(first.store.getBinding(root)).toBeUndefined()
+        expect(first.store.getBinding(native)).toBeUndefined()
+        expect(first.manager.triage.context.hasEphemeralThread(root)).toBe(false)
+      } finally {
+        receipt.resolve()
+        await first.manager.stop()
+        first.host.resolveNextTurn('清理')
+        await pending
+        first.store.close()
+      }
+
+      const next = open()
+      try {
+        await next.manager.recoverStalePendingTurns()
+        await next.manager.inbound.waitForRecoveries()
+        expect(next.store.listPendingTurns()).toHaveLength(0)
+        await next.send('om_both')
+        await next.send('om_thread_only', { rootId: undefined })
+        expect(next.host.submittedWorkerPrompts).toHaveLength(0)
+        expect(next.manager.triage.context.hasEphemeralThread(sibling)).toBe(true)
+        await next.send('om_fresh', mention)
+        expect(next.host.submittedWorkerPrompts[0]).not.toContain('旧快回')
+        await next.send('om_continue', { rootId: undefined })
+        expect(next.host.submittedWorkerPrompts).toHaveLength(2)
+        expect(next.store.getBinding(native)?.threadReplyConfirmed).toBe(true)
+      } finally {
+        await next.manager.stop()
+        next.store.close()
+      }
+    },
+  )
+
+  it.each([
+    { multiple: false, delivered: true },
+    { multiple: true, delivered: false },
+    { multiple: true, delivered: true },
+  ])('limits schedule takeover to a confirmed multi-bot topic ($multiple, $delivered)', async ({ multiple, delivered }) => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    if (multiple) seedMultiBotGroup(store, dir)
+    else seedBotAndGroup(store, dir)
+    const manager = new LarkBridgeManager(createFakeHostContext().ctx, {
+      dataDir: dir, publicBaseUrl: 'http://127.0.0.1:3880', idleSweepIntervalMs: 0,
+      maxAuditEvents: 100, autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    const botId = 'bot-res'
+    const chatId = 'oc_team_res'
+    const root = 'cli_res_1:oc_team_res:om_root'
+    const native = 'cli_res_1:oc_team_res:omt_native'
+    try {
+      const binding = {
+        botId, chatId, larkAppId: 'cli_res_1', chatType: 'group' as const, trigger: 'mention',
+        sessionId: 'prior', workspaceName: 'ws', workingDir: dir, agentPreset: 'standard',
+        createdAtMs: Date.now(), lastActivityMs: Date.now(),
+      }
+      store.upsertBinding({ ...binding, routeKey: root, aliasRouteKeys: [native] }, 'om_first')
+      store.upsertBinding({
+        ...binding, routeKey: 'cli_res_1:oc_team_res:om_other', sessionId: 'other',
+        aliasRouteKeys: ['cli_res_1:oc_team_res:omt_other'],
+      }, 'om_second')
+      const { transport, raw } = createFakeTransport()
+      manager.connections.transports.set(botId, { config: store.getBot(botId)!, transport })
+      raw.sendReply.mockResolvedValueOnce({
+        messageId: delivered ? 'om_schedule' : '', rootId: 'om_root', threadId: 'omt_native',
+      })
+      await manager.facade.sendScheduleMessage({
+        botId, chatId, sessionId: 'scheduled', scheduleTitle: '跟进', markdown: '完成',
+        deliveryMode: 'thread', replyToMessageId: 'om_child', isError: false,
+      })
+      expect(store.getBinding(root)?.sessionId).toBe(multiple && delivered ? undefined : 'prior')
+      expect(store.getBinding(native)?.sessionId).toBe(delivered ? 'scheduled' : 'prior')
+      expect(store.getBinding('cli_res_1:oc_team_res:omt_other')?.sessionId).toBe('other')
+      expect(store.getManagedSession('prior')).toBeDefined()
+    } finally {
       await manager.stop()
       store.close()
     }

@@ -10,6 +10,7 @@ import {
   expandWorkingDir,
   formatReminderOutputWithMentions,
   hasInteractiveCallbackElements,
+  requiresThreadParticipation,
   resolveEffectiveAgentRuntime,
   resolveEffectiveCardBot,
   resolveEffectiveWorkingDir,
@@ -1189,6 +1190,27 @@ export class AgentToolFacade {
     return this.host.getSchedules().deleteSchedule(scheduleId)
   }
 
+  private async bindDeliveredRoute(
+    bot: LarkBotConfig,
+    group: LarkGroupConfig | undefined,
+    binding: LarkSessionBinding,
+    sent: SendLarkReplyResult,
+  ): Promise<void> {
+    const deliveredId = confirmedReplyId(binding, sent)
+    const key = (scope: string) => buildRouteKey(bot.larkAppId, binding.chatId, scope)
+    if (binding.chatType === 'group' && sent.threadId?.startsWith('omt_') &&
+        requiresThreadParticipation(group, () => this.host.store.hasOtherGroupBot(bot, binding.chatId))) {
+      if (!deliveredId) return
+      await this.host.sessions.replaceRouteBinding(binding, deliveredId, {
+        threadKey: key(sent.threadId),
+        ...(sent.rootId?.startsWith('om_') ? { rootKey: key(sent.rootId) } : {}),
+      })
+      return
+    }
+    await this.host.sessions.replaceRouteBinding(binding, deliveredId)
+    if (sent.threadId) this.host.store.bindRouteAlias(binding.routeKey, key(sent.threadId))
+  }
+
   async sendScheduleMessage(input: {
     readonly botId: string
     readonly chatId: string
@@ -1265,7 +1287,7 @@ export class AgentToolFacade {
         : resolvedTarget?.chatName || this.host.store.resolveChatName(bot.id, input.chatId)
       const effectiveRuntime = resolveEffectiveAgentRuntime(bot, group)
       const bindingPreset = liveSession?.header.agentPreset ?? effectiveRuntime.agentPreset
-      await this.host.sessions.replaceRouteBinding({
+      await this.bindDeliveredRoute(bot, group, {
         routeKey: buildRouteKey(bot.larkAppId, input.chatId, scopeId),
         botId: bot.id,
         botName: bot.name,
@@ -1294,13 +1316,7 @@ export class AgentToolFacade {
         createdAtMs: now,
         lastActivityMs: now,
         ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
-      }, confirmedReplyId({ larkAppId: bot.larkAppId, chatId: input.chatId }, sent))
-      if (sent.threadId) {
-        this.host.store.bindRouteAlias(
-          buildRouteKey(bot.larkAppId, input.chatId, scopeId),
-          buildRouteKey(bot.larkAppId, input.chatId, sent.threadId),
-        )
-      }
+      }, sent)
       if (!isP2p) {
         const sentThreadId = sent.threadId?.trim() || undefined
         if (sentThreadId?.startsWith('omt_')) {
@@ -1535,8 +1551,7 @@ export class AgentToolFacade {
         chatId,
         scopeId,
         sessionId,
-        threadId: sent.threadId,
-        deliveredMessageId: confirmedReplyId({ larkAppId: bot.larkAppId, chatId }, sent),
+        sent,
       })
     }
     return { ...(sent.messageId ? { messageId: sent.messageId } : {}), deliveredMarkdown: markdown }
@@ -1549,17 +1564,16 @@ export class AgentToolFacade {
     readonly chatId: string
     readonly scopeId: string
     readonly sessionId: string
-    readonly threadId: string | undefined
-    readonly deliveredMessageId?: string
+    readonly sent: SendLarkReplyResult
   }): Promise<void> {
-    const { item, bot, group, chatId, scopeId, sessionId, threadId } = input
+    const { item, bot, group, chatId, scopeId, sessionId, sent } = input
     const now = Date.now()
     const idleMinutes = group?.idleCloseMinutes ?? bot.idleCloseMinutes
     const runtime = resolveEffectiveAgentRuntime(bot, group)
     const rawDir = item.workingDir || group?.workingDir.trim() || bot.defaultWorkingDir
     const chatName = this.host.store.resolveChatName(bot.id, chatId)
     const reminderRouteKey = buildRouteKey(bot.larkAppId, chatId, scopeId)
-    await this.host.sessions.replaceRouteBinding({
+    await this.bindDeliveredRoute(bot, group, {
       routeKey: reminderRouteKey,
       botId: bot.id,
       botName: bot.name,
@@ -1578,13 +1592,7 @@ export class AgentToolFacade {
       createdAtMs: now,
       lastActivityMs: now,
       ...(idleMinutes > 0 ? { idleCloseMs: idleMinutes * 60_000 } : {}),
-    }, input.deliveredMessageId)
-    if (threadId) {
-      this.host.store.bindRouteAlias(
-        reminderRouteKey,
-        buildRouteKey(bot.larkAppId, chatId, threadId),
-      )
-    }
+    }, sent)
     // Hand off ownership of the host-rooted reminder session handle to SessionCoordinator
     // so follow-up replies on this card survive hot-reload without racing `reminders.stop()`.
     const reminderHandle = this.host.getReminders?.().releaseSessionHandle?.(sessionId)

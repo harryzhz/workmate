@@ -97,7 +97,7 @@ import {
   type SummarizePeerCollabOptions,
 } from './storage/peer-collab-repo.js'
 import { purgeExpiredPendingAuthMeta } from './identity/identity-repo.js'
-import { RuntimeRepo, type BindingDelivery } from './storage/runtime-repo.js'
+import { RuntimeRepo, type BindingDelivery, type DeliveredThread } from './storage/runtime-repo.js'
 import {
   pruneExpiredSessionDirs,
   resolveDshSessionsRoot,
@@ -726,6 +726,12 @@ export class LarkBridgeStore {
   upsertBinding(binding: LarkSessionBinding, deliveredMessageId?: string): void {
     this.runtimeRepo.upsertBinding(binding, deliveredMessageId)
     this.previewAccess?.recheck()
+  }
+
+  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread): Set<string> {
+    const routes = this.runtimeRepo.takeOverThread(binding, deliveredId, thread)
+    this.previewAccess?.recheck()
+    return routes
   }
 
   bindRouteAlias(routeKey: string, aliasRouteKey: string): boolean {

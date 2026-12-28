@@ -49,6 +49,11 @@ const SEEN_PRUNE_INTERVAL = 50
 const MAX_EXTERNAL_SESSION_LINKS = 5000
 const EXTERNAL_LINK_PRUNE_INTERVAL = 100
 
+export interface DeliveredThread {
+  readonly threadKey: string
+  readonly rootKey?: string
+}
+
 export interface BindingDelivery {
   readonly sessionId: string
   readonly botId: string
@@ -205,6 +210,26 @@ export class RuntimeRepo {
     if (!row) return undefined
     const aliases = this.listAliasesForPrimary(row.route_key)
     return this.hydrateBinding(row, aliases)
+  }
+
+  // Move the topic, not just its alias. Otherwise deleting the new owner exposes the old root again.
+  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread): Set<string> {
+    return this.db.transaction(() => {
+      const keys = new Set([binding.routeKey, thread.threadKey])
+      if (thread.rootKey) keys.add(thread.rootKey)
+      for (const key of [...keys]) {
+        const old = this.getBinding(key)
+        if (!old || old.routeKey === binding.routeKey || old.botId !== binding.botId ||
+            old.chatId !== binding.chatId || old.larkAppId !== binding.larkAppId ||
+            old.chatType === 'p2p' || !/^omt?_/.test(extractRouteScope(old.routeKey))) continue
+        const routes = [old.routeKey, ...(old.aliasRouteKeys ?? [])]
+        if (routes.some(k => isNativeThreadRouteKey(k) && k !== thread.threadKey)) continue
+        this.deleteBinding(old.routeKey)
+        for (const route of routes) keys.add(route)
+      }
+      this.upsertBinding({ ...binding, aliasRouteKeys: [thread.threadKey] }, deliveredId)
+      return keys
+    })
   }
 
   upsertBinding(binding: LarkSessionBinding, deliveredMessageId?: string): void {

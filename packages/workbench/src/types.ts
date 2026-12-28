@@ -164,6 +164,10 @@ export interface LarkPendingTurn {
   readonly inboundMsg?: InboundLarkMessage & {
     /** The submitted prompt combined multiple inputs, even if only this record survives. */
     readonly mergedInput?: true
+    /** A replayed supplement keeps its own admission even when all original mentions are withdrawn. */
+    readonly replayMentionIds?: readonly string[]
+    /** The topic was explicitly reassigned or reset while this turn was running. */
+    readonly threadRetired?: true
     /** A later page must not be delivered, even if the result is not known yet. */
     readonly pageSourceRecalled?: true
     readonly pageDelivery?: import('./live/turn.js').PageTurn

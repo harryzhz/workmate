@@ -26,16 +26,37 @@ export function isHumanThreadMention(msg: InboundLarkMessage, trigger: string): 
   return trigger === 'mention' && isHumanGroupMessage(msg)
 }
 
-// A replay merges mentions into the last message. Only the original senders' messages can grant participation.
-export function replayMentionIds(msg: InboundLarkMessage, sources?: readonly InboundLarkMessage[]) {
-  if (!sources || !isHumanGroupMessage(msg)) return
-  return sources.filter(source =>
-    isHumanGroupMessage(source) && source.botId === msg.botId && source.messageId !== msg.messageId &&
-    source.larkAppId === msg.larkAppId && source.chatId === msg.chatId &&
-    (msg.threadId && source.threadId ? msg.threadId === source.threadId :
-      (source.rootId ?? source.messageId) === (msg.rootId ?? msg.messageId)) &&
-    source.botOpenId && source.mentions.some(m => m.openId === source.botOpenId))
-    .map(source => source.messageId)
+// Older snapshots copied the whole batch's @mentions onto its unmentioned tail.
+// Keep the accepted input, but never infer a surviving source from the merged text.
+export function restoreThreadSupplement(turn: LarkPendingTurn): LarkPendingTurn {
+  const msg = turn.inboundMsg
+  if (turn.trigger !== 'active-thread' || !msg?.mergedInput || !isHumanGroupMessage(msg) || !msg.botOpenId) return turn
+  const mentions = msg.mentions.filter(m => m.openId !== msg.botOpenId)
+  if (mentions.length === msg.mentions.length) return turn
+  return { ...turn, inboundMsg: { ...msg, mentions, replayMentionIds: msg.replayMentionIds ?? [] } }
+}
+
+export function replayMentionIds(lead: LarkPendingTurn, peers: readonly LarkPendingTurn[] = []) {
+  const msg = lead.inboundMsg
+  if (lead.trigger !== 'active-thread' || !msg?.mergedInput || !isHumanGroupMessage(msg) ||
+      (!peers.length && !Array.isArray(msg.replayMentionIds))) return
+  const ids = new Set<string>()
+  for (const member of [...peers, lead]) {
+    const source = member.inboundMsg
+    if (!source || !isHumanGroupMessage(source) || source.messageId !== member.messageId ||
+        member.sessionId !== lead.sessionId || member.botId !== lead.botId || member.chatId !== lead.chatId ||
+        source.botId !== msg.botId || source.larkAppId !== msg.larkAppId || source.chatId !== msg.chatId) continue
+    const sameThread = msg.threadId && source.threadId ? msg.threadId === source.threadId :
+      (source.rootId ?? source.messageId) === (msg.rootId ?? msg.messageId)
+    if (!sameThread) continue
+    if (member.trigger === 'mention' && source.botOpenId && source.mentions.some(m => m.openId === source.botOpenId)) {
+      ids.add(source.messageId)
+    } else if (member.trigger === 'active-thread' && source.mergedInput && Array.isArray(source.replayMentionIds)) {
+      for (const id of source.replayMentionIds) if (typeof id === 'string' && id.trim()) ids.add(id)
+    }
+  }
+  ids.delete(msg.messageId)
+  return ids
 }
 
 export function threadParticipation(
@@ -66,19 +87,21 @@ export function threadParticipation(
   }
 
   if (msg.senderType !== 'user') return
-  // On restart the last message of a merged batch can be an unmentioned
-  // supplement. Its original mention is not in the live registry yet.
+  // Only the accepted supplement itself can resume with an empty set of sources.
+  // Admission for subsequent messages still depends on a surviving mention or a receipt.
   if (binding && recovering?.some(turn =>
-    turn.trigger === 'mention' && turn.sessionId === binding.sessionId &&
+    turn.sessionId === binding.sessionId &&
     turn.botId === bot.id && turn.chatId === msg.chatId && keys.includes(turn.routeKey) &&
-    turn.inboundMsg && isHumanThreadMention(turn.inboundMsg, turn.trigger) &&
+    turn.inboundMsg && turn.inboundMsg.messageId === turn.messageId && isHumanGroupMessage(turn.inboundMsg) &&
+    (turn.trigger === 'mention' || (turn.trigger === 'active-thread' && turn.messageId === msg.messageId &&
+      turn.inboundMsg.mergedInput && Array.isArray(turn.inboundMsg.replayMentionIds))) &&
     turn.inboundMsg.botId === bot.id && turn.inboundMsg.chatId === msg.chatId && turn.inboundMsg.larkAppId === bot.larkAppId &&
     (!turn.inboundMsg.threadId || !msg.threadId || turn.inboundMsg.threadId === msg.threadId) &&
     !registry.isMessageRecalled(bot.id, turn.messageId, Date.now(), msg.chatId))) {
     return { mentionRouteKey: routeKey }
   }
   for (const entry of registry.listInflightCancels()) {
-    if ((!entry.humanThreadMention && !entry.replayMentionIds?.size) ||
+    if (registry.isThreadRetired(entry.controller.signal) || (!entry.humanThreadMention && !entry.replayMentionIds?.size) ||
         entry.botId !== bot.id || entry.chatId !== msg.chatId ||
         !isGroupTopicEligible(entry) || entry.controller.signal.aborted || !entry.routeKey?.startsWith(prefix) ||
         registry.isMessageRecalled(bot.id, entry.messageId, Date.now(), msg.chatId)) continue
