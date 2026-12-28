@@ -728,10 +728,10 @@ export class LarkBridgeStore {
     this.previewAccess?.recheck()
   }
 
-  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread): Set<string> {
-    const routes = this.runtimeRepo.takeOverThread(binding, deliveredId, thread)
+  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread) {
+    const result = this.runtimeRepo.takeOverThread(binding, deliveredId, thread)
     this.previewAccess?.recheck()
-    return routes
+    return result
   }
 
   bindRouteAlias(routeKey: string, aliasRouteKey: string): boolean {
@@ -865,12 +865,12 @@ export class LarkBridgeStore {
     return this.runtimeRepo.deleteReminder(id)
   }
 
-  listPendingTurns(): LarkPendingTurn[] {
+  listPendingTurns(scope?: Pick<LarkPendingTurn, 'botId' | 'chatId'>): LarkPendingTurn[] {
     this.recallWrites.pending_turns.flush()
     this.recallWrites.source.flush()
     this.recallWrites.previews.flush()
     const pending: LarkPendingTurn[] = []
-    for (const turn of this.runtimeRepo.listPendingTurns()) {
+    for (const turn of this.runtimeRepo.listPendingTurns(scope)) {
       if (this.recallWrites.pending_turns.has(turn.id)) continue
       const current = this.recallWrites.previews.reconcile(turn)
       if (current) pending.push(current)

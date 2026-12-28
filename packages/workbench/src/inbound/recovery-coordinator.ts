@@ -264,14 +264,17 @@ export class TurnRecoveryCoordinator {
         recalledCount += 1
         continue
       }
+      if (m.inboundMsg?.threadRetired) {
+        this.registry.retirePendingThreadTurn(m)
+        recalledCount += 1
+        continue
+      }
       const mergedGroup = m.inboundMsg?.mergedInput && m.inboundMsg.chatType === 'group'
-      if (m.inboundMsg?.threadRetired || this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
+      if (this.registry.isMessageRecalled(m.botId, m.messageId, Date.now(), m.chatId) ||
           this.host.store.outboundCardRepo?.isRecalled(m.messageId, {
             chatId: m.chatId, botId: mergedGroup ? undefined : m.botId,
           })) {
-        const summary = m.inboundMsg?.threadRetired
-          ? '话题已移交或重置，已跳过旧会话恢复'
-          : '原消息已撤回，已跳过重启恢复'
+        const summary = '原消息已撤回，已跳过重启恢复'
         this.host.store.deletePendingTurn(m.id)
         if (m.cotId && m.cotMessageId) {
           const recalledTransport = this.host.connections.getTransport(m.botId)
@@ -436,7 +439,7 @@ export class TurnRecoveryCoordinator {
     if (inspection.state !== 'completed') return false
     if (this.host.isDisposed()) return true
 
-    // /stop and recall delete persisted rows while inspection is awaiting I/O.
+    // /stop, recall and thread reassignment can delete rows during inspection.
     // Claim each survivor and register its in-flight cancellation without yielding.
     const claimed = survivingMembers.filter(member =>
       this.stillPending(recoverySource(member, bot, inspection.pageDetected)) &&
@@ -1074,7 +1077,7 @@ export class TurnRecoveryCoordinator {
       if (peerItemsCleaned || peerItems.length === 0) return
       peerItemsCleaned = true
       for (const peer of peerItems) {
-        this.host.store.deletePendingTurn(peer.id)
+        if (!this.host.store.deletePendingTurn(peer.id)) continue
         if (peer.reactionId) {
           void transport.removeReaction(peer.messageId, peer.reactionId).catch(() => {
             // Best-effort reaction cleanup after replay batch takes over peer items.

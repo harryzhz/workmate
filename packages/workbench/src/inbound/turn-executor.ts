@@ -68,6 +68,7 @@ import {
   isEligibleForNativeCot,
   linkAbortSignals,
   resolveTurnCancelOutcome,
+  ThreadRetiredError,
   type ActiveTurnRecord,
   type DebouncedTurnRunOptions,
   type DisableCancelScope,
@@ -144,6 +145,7 @@ interface BatchExecutionSnapshot {
 }
 
 interface ExecuteBatchAndDeliverOptions {
+  readonly admission: AbortSignal
   readonly turn: ExecuteRegisteredTurnOptions
   readonly acquired: AcquiredAgent
   readonly onAcquiredUpdated: (next: AcquiredAgent) => void
@@ -277,6 +279,7 @@ export class InboundTurnExecutor {
         abortPreTurnIfCancelled: () => cancelGuard.abortPreTurnIfCancelled(),
       })
       if (preStage.abortedOrHandled) return
+      if (cancelGuard.admission.aborted && await cancelGuard.abortPreTurnIfCancelled()) return
 
       if (!recovery && decision.swarmMode === 'one-shot') {
         const existingBinding = this.host.store.getBinding(preStage.routedDecision.routeKey)
@@ -463,10 +466,12 @@ export class InboundTurnExecutor {
     try {
       const bound = await this.acquireAndBindTurnSession(options, state)
       if (!bound) return
+      options.cancelGuard.admission.throwIfAborted()
       if (await this.tryMidTurnSteerForSession(options, state, bound.acquired, bound.selfItem)) {
         return
       }
 
+      options.cancelGuard.admission.throwIfAborted()
       const slotOutcome = await this.waitForSessionBatchSlot(
         options,
         state,
@@ -475,6 +480,8 @@ export class InboundTurnExecutor {
       )
       if (!slotOutcome) return
 
+      const admission = this.batchAdmission(state.batchItems)
+      admission.throwIfAborted()
       const cancelHelpers = this.buildBatchCancellationHelpers(
         options.bot.id,
         () => state.batchItems,
@@ -486,11 +493,13 @@ export class InboundTurnExecutor {
 
       state.runtimeLease = await this.acquireRuntimeConcurrencyLease({
         effectiveDecision: buildEffectiveBatchDecision(state.batchItems, bound.selfItem),
+        admission,
         batchCancelSignal: cancelHelpers.linkedCancel.signal,
         isBatchCancelled: cancelHelpers.isBatchCancelled,
         assertBatchNotCancelled: cancelHelpers.assertBatchNotCancelled,
       })
       await state.queueWaitFeedback?.stop()
+      admission.throwIfAborted()
       cancelHelpers.assertBatchNotCancelled(true)
 
       const syncAcquired = (next: AcquiredAgent): void => {
@@ -503,7 +512,9 @@ export class InboundTurnExecutor {
         bound.acquired,
         syncAcquired,
       )
+      admission.throwIfAborted()
       const settlement = await this.executeBatchAndDeliver({
+        admission,
         turn: options,
         acquired: activeAcquired,
         onAcquiredUpdated: syncAcquired,
@@ -559,11 +570,14 @@ export class InboundTurnExecutor {
     options: ExecuteRegisteredTurnOptions,
     state: RegisteredTurnState,
   ): Promise<{ readonly acquired: AcquiredAgent; readonly selfItem: QueuedWorkerTurnItem } | undefined> {
+    const admissionSignal = options.cancelGuard.admission
+    admissionSignal.throwIfAborted()
     const acquired = await this.host.sessions.acquireAgent(
       options.bot,
       options.msg,
       options.routedDecision,
       {
+        admissionSignal,
         ...(options.recovery?.questionReply ? { requireOriginalSession: true } : {}),
         ...(options.recovery?.forceResumeSessionId
           ? { forceResumeSessionId: options.recovery.forceResumeSessionId }
@@ -572,6 +586,9 @@ export class InboundTurnExecutor {
         signal: this.host.shutdownSignal,
       },
     )
+    state.acquiredRef = acquired
+    state.trackedSessionId = acquired.sessionId
+    admissionSignal.throwIfAborted()
     options.recovery?.onSessionAcquired?.({
       ...(options.recovery.previousSessionId
         ? { previousSessionId: options.recovery.previousSessionId }
@@ -579,8 +596,6 @@ export class InboundTurnExecutor {
       acquiredSessionId: acquired.sessionId,
       isNew: acquired.isNew,
     })
-    state.acquiredRef = acquired
-    state.trackedSessionId = acquired.sessionId
 
     const prepared = this.prepareBoundSessionItem({
       msg: options.msg,
@@ -641,6 +656,7 @@ export class InboundTurnExecutor {
       activeTurn: options.activeTurn,
       isDisposed: () => this.host.isDisposed(),
       isAborted: () =>
+        options.cancelGuard.admission.aborted ||
         options.activeTurn.settled ||
         options.activeTurn.cancelledByRecall ||
         options.activeTurn.cancelledByUser ||
@@ -749,6 +765,17 @@ export class InboundTurnExecutor {
     state: RegisteredTurnState,
     err: unknown,
   ): Promise<void> {
+    if (err instanceof ThreadRetiredError) {
+      for (const item of state.batchItems) {
+        if (!this.registry.claimActiveTurn(item.activeTurn)) continue
+        this.host.store.recordEvent({
+          botId: options.bot.id, chatId: item.msg.chatId, traceId: item.traceId,
+          routeKey: item.decision.routeKey, kind: 'lifecycle', summary: err.message,
+        })
+      }
+      await this.delivery.closeBatchCot(state.batchItems, 'error', { notice: err.message })
+      return
+    }
     if (!(err instanceof TurnAbortedError)) {
       this.routing.markTierTargetCooldown(
         state.boundDecision.agentPreset,
@@ -853,8 +880,9 @@ export class InboundTurnExecutor {
       coalesce: allowCoalesce,
       ...(coalesceGroupKey !== undefined ? { coalesceGroupKey } : {}),
       signal: this.host.shutdownSignal,
-      itemSignal: msgCancelController.signal,
+      itemSignal: AbortSignal.any([msgCancelController.signal, cancelGuard.admission]),
       isAborted: () =>
+        cancelGuard.admission.aborted ||
         activeTurn.settled ||
         activeTurn.cancelledByRecall ||
         activeTurn.cancelledByUser ||
@@ -946,6 +974,7 @@ export class InboundTurnExecutor {
     const { bot, transport, msg, decision, resolvedChatName, traceId, msgCancelController, recovery } =
       options
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
+    const admission = this.registry.threadAdmissionSignal(msgCancelController.signal)
     const getSelfDisabledScope = (): DisableCancelScope | undefined =>
       this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)
     const isSelfUserCancelled = () =>
@@ -962,20 +991,20 @@ export class InboundTurnExecutor {
         userCancelled: isSelfUserCancelled(),
         recalled: isSelfRecalled(),
       })
-      if (!outcome) return false
-      if (outcome.kind !== 'recalled') {
+      if (!outcome && !admission.aborted) return false
+      // A retired recovery row and its progress indicators are claimed by retireThread.
+      if (admission.aborted && recovery) return true
+      if (outcome?.kind !== 'recalled') {
         const reactionToRemove =
           addedReactionId && !recovery ? addedReactionId : recovery?.existingReactionId
         if (reactionToRemove) {
           await transport.removeReaction(msg.messageId, reactionToRemove).catch(() => {})
         }
       }
-      const summary =
-        outcome.kind === 'disabled'
-          ? disabledCancelSummary(outcome.scope, '已取消当前轮次并停止执行')
-          : outcome.kind === 'user'
-            ? '用户手动停止，已取消当前轮次并停止执行'
-            : '原消息已撤回，已取消当前轮次并停止执行'
+      let summary = admission.reason?.message
+      if (outcome?.kind === 'disabled') summary = disabledCancelSummary(outcome.scope, '已取消当前轮次并停止执行')
+      if (outcome?.kind === 'user') summary = '用户手动停止，已取消当前轮次并停止执行'
+      if (outcome?.kind === 'recalled') summary = '原消息已撤回，已取消当前轮次并停止执行'
       this.host.store.recordEvent({
         botId: bot.id,
         chatId: msg.chatId,
@@ -988,7 +1017,7 @@ export class InboundTurnExecutor {
       return true
     }
 
-    return { getSelfDisabledScope, isSelfUserCancelled, isSelfRecalled, abortPreTurnIfCancelled }
+    return { admission, getSelfDisabledScope, isSelfUserCancelled, isSelfRecalled, abortPreTurnIfCancelled }
   }
 
   private async runPreAcquireTriageStage(options: {
@@ -1207,7 +1236,13 @@ export class InboundTurnExecutor {
     )
   }
 
+  private batchAdmission(items: readonly QueuedWorkerTurnItem[]): AbortSignal {
+    const signals = items.map(item => this.registry.threadAdmissionSignal(item.cancelController.signal))
+    return signals.length === 1 ? signals[0]! : AbortSignal.any(signals)
+  }
+
   private async acquireRuntimeConcurrencyLease(options: {
+    readonly admission: AbortSignal
     readonly effectiveDecision: AgentDecision
     readonly batchCancelSignal: AbortSignal
     readonly isBatchCancelled: () => boolean
@@ -1215,7 +1250,7 @@ export class InboundTurnExecutor {
   }): Promise<ConcurrencyLease | undefined> {
     if (!this.host.runtimeLimiter) return undefined
     const { effectiveDecision, batchCancelSignal, isBatchCancelled, assertBatchNotCancelled } = options
-    const limiterSignal = linkAbortSignals([this.host.shutdownSignal, batchCancelSignal])
+    const limiterSignal = linkAbortSignals([this.host.shutdownSignal, batchCancelSignal, options.admission])
     let lease: ConcurrencyLease | undefined
     try {
       const concurrencyKey =
@@ -1238,6 +1273,7 @@ export class InboundTurnExecutor {
       limiterSignal.dispose()
     }
     if (!lease) {
+      options.admission.throwIfAborted()
       assertBatchNotCancelled(false)
       throw new TurnAbortedError('disposed', '服务正在关闭，已取消排队轮次')
     }
@@ -1491,13 +1527,17 @@ export class InboundTurnExecutor {
       originHuman,
       onAcquiredUpdated,
     } = options
+    const admissionSignal = this.batchAdmission(batchItems)
+    admissionSignal.throwIfAborted()
     const nextAcquired = await this.host.sessions.acquireAgent(bot, msg, decision, {
+      admissionSignal,
       forceResumeSessionId: previous.sessionId,
       requireOriginalSession: isQuestionReply(msg.messageId),
       ...(senderName ? { senderName } : {}),
       signal: this.host.shutdownSignal,
     })
     onAcquiredUpdated(nextAcquired)
+    admissionSignal.throwIfAborted()
     if (nextAcquired.sessionId !== previous.sessionId) {
       for (const item of batchItems) {
         item.activeTurn.sessionId = nextAcquired.sessionId
@@ -1736,6 +1776,7 @@ export class InboundTurnExecutor {
           swarmPolicy,
         )
       }
+      options.admission.throwIfAborted()
       const turnHooks = createTurnExecutionHooks({
         host: this.host,
         registry: this.registry,
@@ -1805,6 +1846,7 @@ export class InboundTurnExecutor {
       options.selfItem,
     )
     const hydrated = await this.hydrateBatchPrompt(options, initialSnapshot)
+    options.admission.throwIfAborted()
     if (hydrated.aborted) {
       return { dispose: hydrated.dispose, archive: hydrated.archive }
     }
@@ -1814,6 +1856,7 @@ export class InboundTurnExecutor {
     // re-acquisition when evicted so the common live path enters `agent.followup()` with zero await gap.
     if (!this.isAcquiredAgentLive(snapshot.acquired)) {
       const liveOutcome = await this.ensureLiveBatchAgent(options, snapshot)
+      options.admission.throwIfAborted()
       if (liveOutcome.aborted) {
         return { dispose: liveOutcome.dispose, archive: liveOutcome.archive }
       }
@@ -1909,7 +1952,9 @@ export class InboundTurnExecutor {
       disposeSessionId &&
       !disposeHasOtherInFlight &&
       !this.registry.hasUnsettledTurnForSession(disposeSessionId) &&
-      options.shouldDisposeEphemeral
+      (options.shouldDisposeEphemeral ||
+        (options.batchItems.some(item => this.registry.isThreadRetired(item.cancelController.signal)) &&
+          !this.host.store.getBindingBySessionId(disposeSessionId)))
     ) {
       await this.host.sessions
         .disposeEphemeral(disposeSessionId, options.trackedRouteKey, {

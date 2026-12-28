@@ -213,22 +213,29 @@ export class RuntimeRepo {
   }
 
   // Move the topic, not just its alias. Otherwise deleting the new owner exposes the old root again.
-  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread): Set<string> {
+  takeOverThread(binding: LarkSessionBinding, deliveredId: string, thread: DeliveredThread) {
     return this.db.transaction(() => {
+      const displaced = new Set<string>()
       const keys = new Set([binding.routeKey, thread.threadKey])
       if (thread.rootKey) keys.add(thread.rootKey)
       for (const key of [...keys]) {
         const old = this.getBinding(key)
-        if (!old || old.routeKey === binding.routeKey || old.botId !== binding.botId ||
-            old.chatId !== binding.chatId || old.larkAppId !== binding.larkAppId ||
-            old.chatType === 'p2p' || !/^omt?_/.test(extractRouteScope(old.routeKey))) continue
+        if (!old || old.botId !== binding.botId || old.chatId !== binding.chatId ||
+            old.larkAppId !== binding.larkAppId || old.chatType === 'p2p') continue
+        if (old.routeKey === binding.routeKey) {
+          displaced.add(old.sessionId)
+          continue
+        }
+        if (!/^omt?_/.test(extractRouteScope(old.routeKey))) continue
         const routes = [old.routeKey, ...(old.aliasRouteKeys ?? [])]
         if (routes.some(k => isNativeThreadRouteKey(k) && k !== thread.threadKey)) continue
         this.deleteBinding(old.routeKey)
+        displaced.add(old.sessionId)
         for (const route of routes) keys.add(route)
       }
       this.upsertBinding({ ...binding, aliasRouteKeys: [thread.threadKey] }, deliveredId)
-      return keys
+      displaced.delete(binding.sessionId)
+      return { routes: keys, displaced }
     })
   }
 
@@ -1117,10 +1124,11 @@ export class RuntimeRepo {
 
   // ── Pending Turns ───────────────────────────────────────────────────────
 
-  listPendingTurns(): LarkPendingTurn[] {
+  listPendingTurns(scope?: Pick<LarkPendingTurn, 'botId' | 'chatId'>): LarkPendingTurn[] {
+    const where = scope ? 'WHERE bot_id = ? AND chat_id = ?' : ''
     const rows = this.db
-      .prepare('SELECT * FROM pending_turns ORDER BY started_at_ms ASC')
-      .all() as Array<{
+      .prepare(`SELECT * FROM pending_turns ${where} ORDER BY started_at_ms ASC`)
+      .all(...(scope ? [scope.botId, scope.chatId] : [])) as Array<{
       id: string
       bot_id: string
       chat_id: string

@@ -629,7 +629,9 @@ export class TurnReplyDelivery {
       0,
     )
     const latencyMs = Date.now() - startedMs
-    this.host.store.touchBinding(effectiveDecision.routeKey)
+    if (!this.registry.isThreadRetired(latestItem.cancelController.signal)) {
+      this.host.store.touchBinding(effectiveDecision.routeKey)
+    }
     this.host.store.touchManagedSession(acquired.sessionId)
     this.host.titleGuard.ensureCleanSessionTitle(
       acquired.agent.session,

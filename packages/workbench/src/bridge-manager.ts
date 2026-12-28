@@ -315,8 +315,7 @@ export class LarkBridgeManager {
 
     this.sessions = new SessionCoordinator({
       ctx,
-      retireThreadParticipation: (botId, chatId, routes) =>
-        this.inbound.retireThreadParticipation(botId, chatId, routes),
+      retireThreadParticipation: (...args) => this.inbound.retireThreadParticipation(...args),
       dataDir: config.dataDir,
       store,
       runtimes: this.runtimes,

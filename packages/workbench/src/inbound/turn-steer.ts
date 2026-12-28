@@ -430,7 +430,7 @@ export async function attemptMidTurnSteer(input: AttemptMidTurnSteerInput): Prom
     sessionId,
     acquired.agent.session,
   )
-  if (activeTurn.settled || host.isDisposed()) return false
+  if (activeTurn.settled || host.isDisposed() || registry.isThreadRetired(activeTurn.cancelController?.signal)) return false
   const liveExecTurn = registry.executingTurnBySession.get(sessionId)
   if (!liveExecTurn || acquired.agent.status !== 'running') {
     if (host.sessions.getActor(sessionId)?.state === 'running') {

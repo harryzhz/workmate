@@ -133,10 +133,12 @@ export class InboundPipeline {
     return this.hydrator.resolveSenderName(botId, transport, msg)
   }
 
-  retireThreadParticipation(botId: string, chatId: string, routes: ReadonlySet<string>): boolean {
+  retireThreadParticipation(
+    botId: string, chatId: string, routes: ReadonlySet<string>, keepSessionId?: string,
+  ): boolean {
     const nativeKey = [...routes].find(isNativeThreadRouteKey)
     const threadId = nativeKey && extractRouteScope(nativeKey)
-    this.registry.retireThread(botId, chatId, routes, threadId)
+    this.registry.retireThread(botId, chatId, routes, threadId, keepSessionId)
     return this.host.triage?.context.retireQuickReplies(routes, nativeKey) ?? false
   }
 
@@ -586,14 +588,14 @@ export class InboundPipeline {
         ...(this.host.topicBoard ? { topicBoard: this.host.topicBoard } : {}),
         shutdownSignal: this.host.shutdownSignal,
         unbindRoute: async (key, opts) => {
-          let quick = false
           if (opts?.archive && msg.chatType === 'group' && (msg.rootId || msg.threadId) &&
               requiresThreadParticipation(groupConfig, () => this.host.store.hasOtherGroupBot(bot, msg.chatId))) {
             const routes = new Set([key])
             if (msg.threadId) routes.add(buildRouteKey(bot.larkAppId, msg.chatId, msg.threadId))
-            quick = this.retireThreadParticipation(bot.id, msg.chatId, routes)
+            const quick = this.retireThreadParticipation(bot.id, msg.chatId, routes)
+            return await this.host.sessions.unbindRoute(key, { ...opts, finishRunning: true }) || quick
           }
-          return await this.host.sessions.unbindRoute(key, opts) || quick
+          return this.host.sessions.unbindRoute(key, opts)
         },
         cancelRouteTurns: (req) =>
           cancelTurnsByUserRequest(this.host, this.registry, this.delivery, req),

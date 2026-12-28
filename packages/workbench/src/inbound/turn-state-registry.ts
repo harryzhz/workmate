@@ -378,6 +378,12 @@ export async function closePendingTurnOrphanCot(
   })
 }
 
+export class ThreadRetiredError extends Error {
+  constructor() {
+    super('话题已移交或重置，已跳过未提交的消息')
+  }
+}
+
 /**
  * Layer-0 shared turn state registry & cancellation control plane.
  * Owns `activeTurns`, `executingTurnBySession`, `recalledMessages`, and
@@ -395,7 +401,8 @@ export class TurnStateRegistry {
   // removes the record from activeTurns but before the caller untracks it.
   private readonly pageInputs = new WeakMap<AbortController, () => RoutingPage | undefined>()
   private readonly inflightCancels = new Set<InflightCancelEntry>()
-  private readonly retiredThreads = new WeakSet<AbortSignal>()
+  // Admission ends at submission. Retiring a route must not cancel a running agent.
+  private readonly threadAdmissions = new WeakMap<AbortSignal, AbortController>()
 
   constructor(private readonly host: InboundPipelineHost) {
     this.recalledMessages = host?.liveAnswers?.recalls ?? new MessageRecalls()
@@ -817,23 +824,68 @@ export class TurnStateRegistry {
   }
 
   // Let running work settle, but never reuse its mention, late quick reply or restart snapshot.
-  retireThread(botId: string, chatId: string, routes: ReadonlySet<string>, threadId?: string): void {
+  retireThread(
+    botId: string, chatId: string, routes: ReadonlySet<string>, threadId?: string, keepSessionId?: string,
+  ): void {
     for (const entry of this.inflightCancels) {
-      if (entry.botId !== botId || entry.chatId !== chatId) continue
+      if (entry.botId !== botId || entry.chatId !== chatId || (keepSessionId && entry.sessionId === keepSessionId)) continue
       const matches = entry.threadId && threadId
         ? entry.threadId === threadId
         : entry.routeKey && routes.has(entry.routeKey)
-      if (matches) this.retiredThreads.add(entry.controller.signal)
+      if (matches) this.admissionController(entry.controller.signal).abort(new ThreadRetiredError())
     }
     for (const turn of this.activeTurns.values()) {
       if (turn.botId === botId && turn.chatId === chatId && this.isThreadRetired(turn.cancelController?.signal)) {
         this.persistActiveTurn(turn)
       }
     }
+    // A cold replay can still be inspecting its snapshot, before it owns a controller.
+    // Claim the pending row so its next membership check also sees the retirement.
+    for (const turn of this.host.store.listPendingTurns({ botId, chatId })) {
+      const msg = turn.inboundMsg
+      if (turn.botId !== botId || turn.chatId !== chatId || turn.trigger === 'p2p' || msg?.chatType === 'p2p' ||
+          (keepSessionId && turn.sessionId === keepSessionId && !msg?.threadRetired)) continue
+      const matches = msg?.threadId && threadId ? msg.threadId === threadId : routes.has(turn.routeKey)
+      if (matches) this.retirePendingThreadTurn(turn)
+    }
+  }
+
+  retirePendingThreadTurn(turn: LarkPendingTurn): void {
+    if (this.activeTurns.has(turn.id) || !this.host.store.deletePendingTurn(turn.id)) return
+    const { botId, chatId, messageId, reactionId } = turn
+    const transport = this.host.connections.getTransport(botId)
+    const summary = '话题已移交或重置，已跳过旧会话恢复'
+    if (transport && reactionId && !this.host.topics?.isManagedStatusReaction(botId, messageId, reactionId)) {
+      void transport.removeReaction(messageId, reactionId).catch(() => {
+        this.host.ctx.logger.warn('[workmate] 清理旧话题的待恢复消息表情失败')
+      })
+    }
+    if (transport && turn.cotId && turn.cotMessageId) {
+      void closePendingTurnOrphanCot(transport, turn, 'error', summary).then(closed => {
+        if (!closed) this.host.ctx.logger.warn('[workmate] 关闭旧话题的待恢复进度卡失败')
+      })
+    }
+    this.host.store.recordEvent({
+      botId, chatId, chatName: turn.chatName, routeKey: turn.routeKey, sessionId: turn.sessionId,
+      traceId: turn.traceId, kind: 'lifecycle', summary,
+    })
+  }
+
+  private admissionController(source: AbortSignal): AbortController {
+    let controller = this.threadAdmissions.get(source)
+    if (!controller) {
+      controller = new AbortController()
+      this.threadAdmissions.set(source, controller)
+    }
+    return controller
+  }
+
+  threadAdmissionSignal(source: AbortSignal): AbortSignal {
+    return this.admissionController(source).signal
   }
 
   isThreadRetired(signal?: AbortSignal): boolean {
-    return !!signal && this.retiredThreads.has(signal)
+    return !!signal && this.threadAdmissions.get(signal)?.signal.aborted === true
   }
 
   listInflightCancels(): readonly InflightCancelEntry[] {
