@@ -8,9 +8,9 @@ afterEach(() => vi.unstubAllGlobals())
 
 // The VM runs only fixed test fixtures. Simulate the browser's currentScript
 // callback so the guest boots through the very same document as the preview.
-function stream() {
+function stream(initialHtml?: string) {
   vi.stubGlobal('document', { querySelector: () => ({ nonce: 'host-policy' }) })
-  const markup = frameDocument(undefined, 'channel', { colorScheme: 'light' } as PageTheme)
+  const markup = frameDocument(initialHtml, 'channel', { colorScheme: 'light' } as PageTheme)
   const win = createWindow(markup)
   const doc = win.document
   const bootstrap = doc.querySelector('script')!
@@ -182,6 +182,83 @@ it('keeps range edits local across chunks and recomputes all readings on authori
     { type: 'resize', height: 210, nonce: 'channel' }, { type: 'ready', nonce: 'channel' },
     { type: 'pong', nonce: 'channel' },
   ])
+})
+
+const stageExample = `<style>
+  input { display: block; width: 100% }
+  #track { background: var(--wm-border); border-radius: 4px; overflow: hidden }
+  #bar { height: 8px; background: var(--wm-accent); width: calc(var(--wm-ratio) * 100%) }
+  li { display: flex; justify-content: space-between }
+  .done { color: var(--wm-action); font-weight: 600 }
+</style>
+<section><h2>样刊制作进度</h2><output for="pct">40</output>% <small id="left"></small>
+<input type="range" id="pct" data-wm-range min="0" max="100" step="1" value="40" aria-label="进度">
+<div id="track"><div id="bar"></div></div></section>
+<ol><li>排版 25%<span></span></li><li>校对 50%<span></span></li><li>印刷 90%<span></span></li></ol>
+<script>
+  const slider = document.getElementById('pct')
+  const rows = document.querySelectorAll('li')
+  function draw() {
+    const value = Number(slider.value)
+    document.querySelector('output').textContent = slider.value
+    slider.parentElement.style.setProperty('--wm-ratio', String(value / 100))
+    document.getElementById('left').textContent = '剩余 ' + (100 - value) + '%'
+    const thresholds = [25, 50, 90]
+    for (let i = 0; i < rows.length; i++) {
+      const reached = value >= thresholds[i]
+      rows[i].className = reached ? 'done' : ''
+      rows[i].querySelector('span').textContent = reached ? '✓ 已完成' : '未完成'
+    }
+  }
+  slider.addEventListener('input', draw)
+  draw()
+</script>`
+
+const stageNames = ['排版 25%', '校对 50%', '印刷 90%']
+
+function expectFinalStages(doc: Document, value: number, completed: number) {
+  expect(doc.querySelector('input')!.value).toBe(String(value))
+  expect(doc.querySelector('output')!.textContent).toBe(String(value))
+  expect(doc.querySelector('section')!.style.getPropertyValue('--wm-ratio')).toBe(String(value / 100))
+  expect(doc.getElementById('left')!.textContent).toBe('剩余 ' + (100 - value) + '%')
+  const rows = Array.from(doc.querySelectorAll('li'))
+  expect(rows).toHaveLength(stageNames.length)
+  for (const [i, row] of rows.entries()) {
+    expect(row.className).toBe(i < completed ? 'done' : '')
+    expect(row.textContent).toBe(stageNames[i] + (i < completed ? '✓ 已完成' : '未完成'))
+  }
+}
+
+it('keeps thresholds neutral as they arrive and calculates them from the edited value on Web takeover', () => {
+  const { doc, send, edit, loaded } = stream()
+  send(draft(stageExample.slice(0, stageExample.indexOf('<ol>'))))
+  const slider = doc.querySelector('input')!
+  expect(slider.disabled).toBe(false)
+  edit(slider, '71')
+  const ends = [...stageExample.matchAll(/<\/li>/g)]
+  expect(ends).toHaveLength(stageNames.length)
+  for (const [i, end] of ends.entries()) {
+    send(draft(stageExample.slice(0, end.index + end[0].length)))
+    const rows = Array.from(doc.querySelectorAll('li'), row => [row.textContent, row.className])
+    expect(rows).toEqual(stageNames.slice(0, i + 1).map(name => [name, '']))
+    expect(doc.querySelector('output')!.textContent).toBe('71')
+    expect(doc.querySelector('section')!.style.getPropertyValue('--wm-ratio')).toBe('0.71')
+    expect(doc.getElementById('left')!.textContent).toBe('')
+  }
+  expect(loaded).not.toHaveBeenCalled()
+  send({ type: 'stream-commit', ...compileFrame(stageExample) })
+  expectFinalStages(doc, 71, 2)
+  edit(slider, '40')
+  expectFinalStages(doc, 40, 1)
+})
+
+it('starts a separately opened final page at its own initial value and updates at each threshold', () => {
+  const { doc, edit } = stream(stageExample)
+  expectFinalStages(doc, 40, 1)
+  for (const [value, completed] of [[71, 2], [90, 3], [24, 0], [25, 1], [50, 2]] as const) {
+    edit(doc.querySelector('input')!, String(value))
+    expectFinalStages(doc, value, completed)
+  }
 })
 
 it('uses the declared interval for a linear ratio and preserves separate controls', () => {
