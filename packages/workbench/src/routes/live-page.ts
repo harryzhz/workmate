@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isTopLevelDocumentNavigation, matchesAnyAllowedAuthority, sendHtml, sendPlainText } from '../http-navigation-guard.js'
+import { PAGE_BOOTSTRAP } from './live-page-shell.js'
 import { servePreview } from './live-stream.js'
 import type { LiveService } from '../live/service.js'
 
@@ -26,12 +27,14 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
       return res.end(req.method === 'HEAD' ? undefined : script)
     }
     if (req.url !== LIVE_PAGE || !isTopLevelDocumentNavigation(req)) return deny()
-    // srcdoc inherits script-src. Authorize the generated bootstrap without
-    // enabling inline scripts on the shell or allowing external frames.
+    // srcdoc inherits script-src. Only nonce-bearing inline code may run in
+    // the shell and sandbox. External frames remain forbidden.
     const nonce = randomBytes(18).toString('base64')
     return sendHtml(res, req.method, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate 交互页</title></head>
-      <body><main></main><script nonce="${nonce}" src="/workmate-live?client"></script></body></html>`, 200, {
+      <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+      <title>WorkMate 交互页</title></head>
+      <body><main><p id="opening" role="status">正在打开交互页…</p></main>
+      <script nonce="${nonce}">${PAGE_BOOTSTRAP}</script></body></html>`, 200, {
       contentSecurityPolicy: `default-src 'none'; script-src 'self' 'nonce-${nonce}'; frame-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
     })
   }

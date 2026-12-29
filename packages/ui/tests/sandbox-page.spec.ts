@@ -174,6 +174,19 @@ it('ignores forged peers and malformed sizes, clamps the height and discards the
   expect(frame().style.height).not.toBe('490px')
 })
 
+it('clears a failed iframe on a non-bubbling error and reloads it without another read', async () => {
+  const { frame, click, request } = await mount({ sidebar: true })
+  const first = frame()
+  await act(async () => { first.dispatchEvent(new window.Event('error', { bubbles: false })) })
+  expect(first.getAttribute('srcdoc')).toBe('')
+  expect(frame()).toBeFalsy()
+  expect(document.body.textContent).toContain('交互页加载失败')
+  await click('重新加载')
+  expect(frame()).toBeTruthy()
+  expect(frame()).not.toBe(first)
+  expect(request).toHaveBeenCalledTimes(1)
+})
+
 it.each(['startup', 'running'])('breaks the watchdog on %s timeout and reloads without an action request', async mode => {
   const { send, frame, tick, click, request } = await mount()
   const first = frame()
