@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
+import { getGlobalUpdateState } from './updater/types.js'
 
 const GLOBAL_HANDOFF_KEY = Symbol.for('workmate.hot-reload-handoff')
 const CORDIS_ROOT_SYMBOL = Symbol.for('cordis.root')
@@ -161,16 +162,28 @@ export function markBridgeHotReloadSwap(
   })
 }
 
-export function isBridgeHotReloadSwapping(dataDir: string, nowMs = Date.now()): boolean {
+function isActiveUpdate(marker?: SwapMarker): boolean {
+  return marker?.operationId !== undefined && getGlobalUpdateState().active?.operationId === marker.operationId
+}
+
+function getBridgeHotReloadSwap(dataDir: string, nowMs = Date.now()): SwapMarker | undefined {
   const key = normalizeDataDirKey(dataDir)
   const state = getGlobalHandoffState()
   const marker = state.activeSwaps.get(key)
-  if (!marker) return false
-  if (nowMs >= marker.expiresAtMs) {
-    state.activeSwaps.delete(key)
-    return false
-  }
-  return true
+  // The TTL only discards orphan markers. A slow install can still roll back.
+  if (!marker || nowMs < marker.expiresAtMs || isActiveUpdate(marker)) return marker
+  state.activeSwaps.delete(key)
+  return undefined
+}
+
+export function isBridgeHotReloadSwapping(dataDir: string, nowMs = Date.now()): boolean {
+  return getBridgeHotReloadSwap(dataDir, nowMs) !== undefined
+}
+
+/** Startup consumes the marker before installBundle returns. Keep the incoming instance fenced until settlement. */
+export function createBridgeSwapGuard(dataDir: string): () => boolean {
+  const incoming = getBridgeHotReloadSwap(dataDir)
+  return () => isBridgeHotReloadSwapping(dataDir) || isActiveUpdate(incoming)
 }
 
 export function clearBridgeHotReloadSwap(dataDir: string, operationId?: string): void {

@@ -48,6 +48,7 @@ import { DreamingService } from './dreaming-service.js'
 import { ExternalSessionLinkTracker } from './external-session-links.js'
 import {
   clearBridgeHotReloadSwap,
+  createBridgeSwapGuard,
   getHotReloadRecoveryReport,
   isBridgeHotReloadSwapping,
   markBridgeHotReloadSwap,
@@ -60,6 +61,7 @@ import { normalizeOriginHuman } from './inbound/origin-human.js'
 import { InstanceLock } from './instance-lock.js'
 import {
   BridgeDrainController,
+  runDrainActions,
   withShutdownBudget,
 } from './lifecycle/bridge-drain-controller.js'
 import { MemoryService } from './memory-service.js'
@@ -229,17 +231,17 @@ export class LarkBridgeManager {
         typeof this.store.countPendingTurns === 'function'
           ? this.store.countPendingTurns()
           : this.store.listPendingTurns().length,
-      pauseWorkloads: async () => {
-        this.reminders.pauseDispatch()
-        this.dreaming.pauseDispatch()
-        this.inbound.flushListenerDebounce()
-        await this.connections.pauseAllInbound()
-      },
-      resumeWorkloads: async () => {
-        this.reminders.resumeDispatch()
-        this.dreaming.resumeDispatch()
-        await this.connections.resumeAllInbound()
-      },
+      pauseWorkloads: () => runDrainActions([
+        () => this.dreaming.pauseDispatch(),
+        () => this.reminders.pauseDispatch(),
+        () => this.inbound.flushListenerDebounce(),
+        () => this.connections.pauseAllInbound(),
+      ], '多个入口暂停失败'),
+      resumeWorkloads: () => runDrainActions([
+        () => this.dreaming.resumeDispatch(),
+        () => this.reminders.resumeDispatch(),
+        () => this.connections.resumeAllInbound(),
+      ], '多个入口恢复失败'),
       recordLifecycleEvent: (summary) => {
         this.store.recordEvent({ botId: 'system', kind: 'lifecycle', summary })
       },
@@ -587,8 +589,10 @@ export class LarkBridgeManager {
       sendScheduleMessage: (input) => this.facade.sendScheduleMessage(input),
     })
 
+    const swapInProgress = createBridgeSwapGuard(config.dataDir)
     this.dreaming = new DreamingService({
       ctx,
+      isDispatchBlocked: () => this.disposed || swapInProgress(),
       dataDir: config.dataDir,
       store,
       memory: this.memory,
@@ -716,10 +720,12 @@ export class LarkBridgeManager {
       dataDir: config.dataDir,
       lifecycle: {
         getLifecycleStatus: () => this.getLifecycleStatus(),
-        beginDrain: (opts) => this.beginDrain(opts),
+        getDreamingDispatchStatus: () => this.dreaming.getDispatchStatus(),
+        beginDrain: (opts) => this.drain.beginDrain(opts),
         waitForDrain: (timeoutMs, signal) => this.waitForDrain(timeoutMs, signal),
-        cancelDrain: () => this.cancelDrain(),
+        cancelDrain: (updateId) => this.drain.cancelDrain(updateId),
         prepareHotReloadSwap: (operationId) => {
+          this.drain.commitHotReloadSwap(operationId)
           markBridgeHotReloadSwap(config.dataDir, operationId)
         },
         finishHotReloadSwap: (operationId, opts) => {

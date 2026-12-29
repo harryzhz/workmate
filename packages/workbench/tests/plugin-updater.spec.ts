@@ -34,6 +34,7 @@ import {
   type PluginUpdateLifecycleHost,
 } from '../src/index.js'
 import { getGlobalUpdateState } from '../src/updater/types.js'
+import type { BridgeLifecycleStatus } from '../src/types.js'
 
 const tempDirs: string[] = []
 
@@ -69,8 +70,11 @@ function writeProfileFixtures(
   }
 }
 
-function makeFakeLifecycle(overrides: Partial<PluginUpdateLifecycleHost> = {}): PluginUpdateLifecycleHost {
-  const baseStatus = {
+function makeFakeLifecycle(
+  overrides: Partial<PluginUpdateLifecycleHost> = {},
+  initial: Partial<BridgeLifecycleStatus> = {},
+): PluginUpdateLifecycleHost {
+  const baseStatus: BridgeLifecycleStatus = {
     phase: 'running' as const,
     draining: false,
     drained: true,
@@ -82,12 +86,22 @@ function makeFakeLifecycle(overrides: Partial<PluginUpdateLifecycleHost> = {}): 
     persistedPendingTurns: 0,
     pid: process.pid,
     startedAtMs: Date.now(),
+    ...initial,
   }
+  let status = baseStatus
   return {
-    getLifecycleStatus: vi.fn(() => baseStatus),
-    beginDrain: vi.fn(async () => ({ ...baseStatus, phase: 'draining', draining: true })),
-    waitForDrain: vi.fn(async () => ({ ...baseStatus, phase: 'draining', draining: true, drained: true })),
-    cancelDrain: vi.fn(async () => baseStatus),
+    getLifecycleStatus: vi.fn(() => status),
+    prepareHotReloadSwap: vi.fn(),
+    getDreamingDispatchStatus: () => ({ paused: status.draining, queued: false }),
+    beginDrain: vi.fn(async (opts) => {
+      status = { ...baseStatus, phase: 'draining', draining: true, drainReason: opts?.reason }
+      return status
+    }),
+    waitForDrain: vi.fn(async () => status),
+    cancelDrain: vi.fn(async () => {
+      status = baseStatus
+      return status
+    }),
     countActiveExternalAgents: vi.fn(() => 0),
     recordUpdateEvent: vi.fn(),
     ...overrides,
@@ -706,19 +720,12 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       startedAtMs: Date.now(),
     }
 
-    const waitForDrain = vi.fn(async () => ({ ...busyStatus, draining: true, drained: false }))
     const prepareHotReloadSwap = vi.fn()
-    const finishHotReloadSwap = vi.fn()
-
-    const lifecycle: PluginUpdateLifecycleHost = {
-      getLifecycleStatus: vi.fn(() => busyStatus),
-      beginDrain: vi.fn(async () => ({ ...busyStatus, draining: true })),
-      waitForDrain,
-      cancelDrain: vi.fn(async () => busyStatus),
+    const lifecycle = makeFakeLifecycle({
       prepareHotReloadSwap,
-      finishHotReloadSwap,
+      finishHotReloadSwap: vi.fn(),
       countActiveExternalAgents: vi.fn(() => 1),
-    }
+    }, busyStatus)
 
     const service = new PluginUpdateService({
       ctx: makeFakeContext({
@@ -737,6 +744,18 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(overview.activeExternalAgents).toBe(1)
     expect(overview.bridgeSeamlessReload).toBe(true)
 
+    // A resumable turn cannot make a concurrent non-resumable dream safe to unload.
+    vi.mocked(lifecycle.getLifecycleStatus).mockReturnValueOnce({
+      ...busyStatus, activeDreamingCount: 1, totalInFlight: 2,
+    })
+    const blocked = await service.startUpdate({ target: 'workmate' })
+    expect(await waitForSettledOp(service, blocked.operationId)).toMatchObject({
+      status: 'failed', message: expect.stringMatching(/整理.*重试/),
+    })
+    expect(lifecycle.beginDrain).not.toHaveBeenCalled()
+    expect(prepareHotReloadSwap).not.toHaveBeenCalled()
+    expect(removed).toEqual([])
+
     const op = await service.startUpdate({ target: 'workmate', drainTimeoutMs: 50 })
     const settled = await waitForSettledOp(service, op.operationId)
     expect(settled.status).toBe('succeeded')
@@ -744,7 +763,7 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
     expect(settled.preservedTurns).toBe(1)
     expect(settled.message).toContain('无损热更新')
     expect(settled.message).toContain('1 个后台运行中的会话')
-    expect(waitForDrain).not.toHaveBeenCalled()
+    expect(lifecycle.waitForDrain).not.toHaveBeenCalled()
     expect(prepareHotReloadSwap).toHaveBeenCalledWith(op.operationId)
     expect(removed).toEqual(['@harryzhz/workmate'])
 
@@ -1317,17 +1336,9 @@ describe('PluginUpdateService release detection & restart-free hot update', () =
       pid: process.pid,
       startedAtMs: Date.now(),
     }
-    const drainedStatus = { ...busyStatus, draining: true, drained: true, totalInFlight: 0 }
-
-    const beginDrain = vi.fn(async () => ({ ...busyStatus, draining: true }))
-    const cancelDrain = vi.fn(async () => busyStatus)
-    const lifecycle: PluginUpdateLifecycleHost = {
-      getLifecycleStatus: vi.fn(() => busyStatus),
-      beginDrain,
-      waitForDrain: vi.fn(async () => drainedStatus),
-      cancelDrain,
-      countActiveExternalAgents: vi.fn(() => 0),
-    }
+    const lifecycle = makeFakeLifecycle({}, busyStatus)
+    const beginDrain = vi.mocked(lifecycle.beginDrain)
+    const cancelDrain = vi.mocked(lifecycle.cancelDrain)
 
     const service = new PluginUpdateService({
       ctx: makeFakeContext({

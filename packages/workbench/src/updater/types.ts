@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { atomicWriteTextFile } from '../atomic-fs.js'
+import type { DreamingService } from '../dreaming-service.js'
 import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { BridgeLifecycleStatus } from '../types.js'
 
@@ -197,10 +198,11 @@ export interface HostHmrLike {
 
 export interface PluginUpdateLifecycleHost {
   getLifecycleStatus(): BridgeLifecycleStatus
-  beginDrain(options?: { readonly reason?: string }): Promise<BridgeLifecycleStatus>
+  readonly getDreamingDispatchStatus: DreamingService['getDispatchStatus']
+  beginDrain(options?: { readonly reason?: string; readonly updateId?: string }): Promise<BridgeLifecycleStatus>
   waitForDrain(timeoutMs?: number, signal?: AbortSignal): Promise<BridgeLifecycleStatus>
-  cancelDrain(): Promise<BridgeLifecycleStatus>
-  prepareHotReloadSwap?(operationId: string): void
+  cancelDrain(updateId?: string): Promise<BridgeLifecycleStatus>
+  prepareHotReloadSwap(operationId: string): void
   finishHotReloadSwap?(operationId: string, options?: { readonly disposeDetached?: boolean }): void
   countActiveExternalAgents?(): number
   recordUpdateEvent?(summary: string, isError?: boolean): void

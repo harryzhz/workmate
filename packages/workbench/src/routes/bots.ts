@@ -6,7 +6,7 @@ import {
   type LarkBotStatus,
 } from '@workmate/channel-lark'
 import type { LarkBridgeManager } from '../bridge-manager.js'
-import { DreamingAlreadyRunningError } from '../dreaming-service.js'
+import { DreamingAlreadyRunningError, DreamingUnavailableError } from '../dreaming-service.js'
 import { assertExistingWorkingDirectory } from '../fs-browser.js'
 import { inspectChatTopicSurfaceState } from '../topics/topic-surface-state.js'
 import type { GeneratePromptInput, PromptGenerationTarget } from '../prompt-generator-service.js'
@@ -686,36 +686,25 @@ export const botRoutes: readonly LarkRouteDefinition[] = [
           ? { includeRuleReflection: Boolean(body.includeRuleReflection) }
           : {}),
       }
-      if (body.wait === true) {
-        try {
+      try {
+        if (body.wait === true) {
           const dreamState = await manager.dreaming.runForBot(botId, opts)
           return ok({ ok: true, accepted: false, dreamState }, 200)
-        } catch (err) {
-          if (err instanceof DreamingAlreadyRunningError) {
-            return ok(
-              {
-                ok: false,
-                error: 'dreaming_already_running',
-                dreamState: manager.store.getDreamState(botId),
-              },
-              409,
-            )
-          }
-          throw err
         }
+        const started = manager.dreaming.startForBot(botId, opts)
+        if (started.alreadyRunning) {
+          return ok({ ok: false, error: 'dreaming_already_running', dreamState: started.dreamState }, 409)
+        }
+        return ok({ ok: true, accepted: true, dreamState: started.dreamState }, 202)
+      } catch (err) {
+        if (err instanceof DreamingUnavailableError) {
+          return ok({ ok: false, error: 'dreaming_service_unavailable', message: err.message }, 503)
+        }
+        if (err instanceof DreamingAlreadyRunningError) {
+          return ok({ ok: false, error: err.code, dreamState: manager.store.getDreamState(botId) }, 409)
+        }
+        throw err
       }
-      const started = manager.dreaming.startForBot(botId, opts)
-      if (started.alreadyRunning) {
-        return ok(
-          {
-            ok: false,
-            error: 'dreaming_already_running',
-            dreamState: started.dreamState,
-          },
-          409,
-        )
-      }
-      return ok({ ok: true, accepted: true, dreamState: started.dreamState }, 202)
     },
   },
   {

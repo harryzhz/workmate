@@ -13,6 +13,7 @@ import {
   classifyResumeError,
   formatHotReloadSuccessMessage,
   getHotReloadRecoveryReport,
+  isBridgeHotReloadSwapping,
   markBridgeHotReloadSwap,
   resetGlobalHotReloadHandoffForTest,
   resetGlobalPluginUpdateStateForTest,
@@ -21,6 +22,7 @@ import {
 } from '../src/index.js'
 import { buildSessionRecoveryPlans } from '../src/inbound/recovery-grouping.js'
 import type { LarkPendingTurn } from '../src/types.js'
+import { getGlobalUpdateState } from '../src/updater/types.js'
 
 const tempDirs: string[] = []
 
@@ -354,6 +356,76 @@ function seedBot(store: LarkBridgeStore, workDir: string, overrides: { runtimePr
 }
 
 describe('Hot-reload continuity, session binding lock & recovery grouping', () => {
+  it('expires orphan swap markers without an active installation', () => {
+    const dataDir = makeTempDir('wm-expired-swap-')
+    const now = Date.now()
+    markBridgeHotReloadSwap(dataDir, 'upd_orphan')
+    expect(isBridgeHotReloadSwapping(dataDir, now + 4 * 60_000)).toBe(false)
+  })
+
+  it('keeps the incoming instance closed to dreams even when installation outlasts the swap marker', async () => {
+    const dataDir = makeTempDir('wm-incoming-swap-')
+    const store = new LarkBridgeStore(dataDir)
+    const operationId = 'upd_incoming'
+    const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(Date.now() - 4 * 60_000)
+    markBridgeHotReloadSwap(dataDir, operationId)
+    clock.mockRestore()
+    const update = getGlobalUpdateState()
+    update.active = {
+      operationId, status: 'installing', message: 'installing', items: [],
+      startedAtMs: Date.now(), updatedAtMs: Date.now(), hotReloaded: false, restartRequired: false,
+    }
+    const manager = new LarkBridgeManager(createHostFixture().makePluginCtx(), {
+      dataDir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 100,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    try {
+      const bot = store.upsertBot({
+        id: 'incoming', name: 'Demo', enabled: true, defaultWorkingDir: dataDir,
+        larkAppId: 'cli_demo', larkAppSecret: 'sec_test',
+        experimental: { dreaming: { enabled: true, scheduleTime: '03:00', minNewSessions: 1 } },
+      })
+      const now = new Date(2026, 0, 2, 3, 5)
+      vi.spyOn(manager.connections, 'startAllEnabled').mockResolvedValue(undefined)
+      const assertClosed = async () => {
+        await manager.dreaming.tick(now)
+        expect(() => manager.dreaming.startForBot(bot.id)).toThrow(/暂停/)
+        await expect(manager.dreaming.runForBot(bot.id)).rejects.toThrow(/暂停/)
+        expect(store.getDreamState(bot.id)).toBeUndefined()
+      }
+      await assertClosed()
+      await manager.start()
+      await assertClosed()
+      update.active = undefined
+      await manager.dreaming.tick(now)
+      expect(store.getDreamState(bot.id)?.status).toBe('skipped')
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+
+  it('reopens Dreaming and inbound intake even when rearming reminders fails', async () => {
+    const dataDir = makeTempDir('wm-drain-resume-')
+    const store = new LarkBridgeStore(dataDir)
+    const manager = new LarkBridgeManager(createHostFixture().makePluginCtx(), {
+      dataDir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 100,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    try {
+      const resume = vi.spyOn(manager.connections, 'resumeAllInbound')
+      await manager.beginDrain({ reason: 'test' })
+      expect(manager.dreaming.getDispatchStatus().paused).toBe(true)
+      vi.spyOn(store, 'listReminders').mockImplementationOnce(() => { throw new Error('read failed') })
+      await expect(manager.cancelDrain()).rejects.toThrow('read failed')
+      expect(manager.dreaming.getDispatchStatus().paused).toBe(false)
+      expect(resume).toHaveBeenCalledTimes(1)
+    } finally {
+      await manager.stop()
+      store.close()
+    }
+  })
+
   it('keeps existing bound session on its original runtime/profile after bot defaults change, for both normal follow-up and hot-reload cold recovery', async () => {
     const dir = makeTempDir('wm-profile-lock-')
     const fixture = createHostFixture({ autoComplete: false })
@@ -756,6 +828,8 @@ describe('Hot-reload continuity, session binding lock & recovery grouping', () =
         pid: process.pid,
         startedAtMs: now,
       })),
+      prepareHotReloadSwap: vi.fn(),
+      getDreamingDispatchStatus: () => ({ paused: false, queued: false }),
       beginDrain: vi.fn(async () => lifecycle.getLifecycleStatus()),
       waitForDrain: vi.fn(async () => lifecycle.getLifecycleStatus()),
       cancelDrain: vi.fn(async () => lifecycle.getLifecycleStatus()),

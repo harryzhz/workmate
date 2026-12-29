@@ -2,13 +2,19 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { BotConnectionPool } from '../src/bot-connection-pool.js'
+import { BridgeDrainController } from '../src/lifecycle/bridge-drain-controller.js'
+import { DreamingService } from '../src/dreaming-service.js'
+import { LarkBridgeStore } from '../src/store.js'
 import {
   forceActiveDrainOperation,
+  orchestratePluginUpdate,
   planUpdateTargets,
   type OrchestratorDeps,
 } from '../src/updater/hot-reload-orchestrator.js'
 import {
+  getPluginManager,
   readLockfileBackup,
   restoreLockfileBackup,
   retryOnMissingTarballIntegrity,
@@ -327,6 +333,8 @@ describe('updater/hot-reload-orchestrator contracts', () => {
         pid: process.pid,
         startedAtMs: Date.now(),
       })),
+      prepareHotReloadSwap: vi.fn(),
+      getDreamingDispatchStatus: () => ({ paused: false, queued: false }),
       beginDrain: vi.fn(),
       waitForDrain: vi.fn(),
       cancelDrain: vi.fn(),
@@ -365,6 +373,349 @@ describe('updater/hot-reload-orchestrator contracts', () => {
       computeVerifiedTarballIntegrity: vi.fn(async () => undefined),
     }
   }
+
+  function makeSwap() {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date(2026, 0, 2, 3, 5))
+    const deps = makeDeps({ latestVersion: '0.5.1' })
+    const pm = getPluginManager(deps.ctx)!
+    const store = new LarkBridgeStore(deps.dataDir)
+    const bot = store.upsertBot({
+      id: 'queued', name: 'Test', enabled: true,
+      larkAppId: 'cli_test', larkAppSecret: 'sec_test', defaultWorkingDir: deps.dataDir,
+      experimental: {
+        dreaming: { enabled: true, scheduleTime: '03:00', minNewSessions: 1, deepConsolidation: false },
+      },
+    })
+    const open = vi.fn()
+    const onActivityChange = vi.fn()
+    const dreaming = new DreamingService({
+      ctx: {
+        get: (key: string) => key === 'sessionPersistence' ? { open } : undefined,
+        logger: { error: vi.fn() },
+      } as never,
+      dataDir: deps.dataDir, store, runtimes: {} as never, onActivityChange,
+      workspaces: {} as never, runTurn: vi.fn(),
+    })
+    onTestFinished(async () => {
+      await dreaming.stop()
+      store.close()
+      vi.useRealTimers()
+    })
+    const pause = vi.fn(async () => dreaming.pauseDispatch())
+    const resume = vi.fn(async () => dreaming.resumeDispatch())
+    const active = vi.fn(() => dreaming.getActiveCount())
+    const drain = new BridgeDrainController({
+      isDisposed: () => false, isStoreOpen: () => true,
+      listActiveTurnSummaries: () => [], getActiveTurnsCount: () => 0,
+      getActiveTriageCount: () => 0, getActiveRemindersCount: () => 0,
+      getActiveDreamingCount: active, countPendingTurns: () => 0,
+      pauseWorkloads: pause, resumeWorkloads: resume, recordLifecycleEvent: vi.fn(),
+    })
+    drain.setPhase('running')
+    const lifecycle: PluginUpdateLifecycleHost = {
+      getLifecycleStatus: () => drain.getLifecycleStatus(),
+      getDreamingDispatchStatus: () => dreaming.getDispatchStatus(),
+      beginDrain: (options) => drain.beginDrain(options),
+      waitForDrain: vi.fn(),
+      cancelDrain: (id) => drain.cancelDrain(id),
+      prepareHotReloadSwap: vi.fn((id) => drain.commitHotReloadSwap(id)),
+    }
+    const update = async (force = false) => {
+      await orchestratePluginUpdate({ ...deps, lifecycle }, { force })
+      await vi.runAllTimersAsync()
+      expect(getGlobalUpdateState().active).toBeUndefined()
+      expect(lifecycle.waitForDrain).not.toHaveBeenCalled()
+      const op = getGlobalUpdateState().last!
+      if (op.status === 'failed') {
+        expect(lifecycle.prepareHotReloadSwap).not.toHaveBeenCalled()
+        expect(pm.removeBundle).not.toHaveBeenCalled()
+        expect(pm.installBundle).not.toHaveBeenCalled()
+      }
+      return op
+    }
+    const enqueue = async (scanTime?: Date) => {
+      // Finish a manual run between ticks, leaving just the other bot queued beyond the scan window.
+      store.upsertBot({ ...bot, id: 'manual', larkAppId: 'cli_manual' })
+      const running = dreaming.runForBot('manual')
+      await dreaming.tick(scanTime)
+      await running
+      vi.setSystemTime(new Date(2026, 0, 2, 6, 5))
+      expect(dreaming.getActiveCount()).toBe(0)
+      expect(store.getDreamState(bot.id)).toBeUndefined()
+      expect(dreaming.getDispatchStatus().queued).toBe(true)
+    }
+    return {
+      deps, pm, drain, pause, resume, active, lifecycle, update, enqueue,
+      dreaming, store, bot, open, onActivityChange,
+    }
+  }
+
+  it('leaves running dreams alone, then allows a normal update once idle', async () => {
+    const f = makeSwap()
+    const gate = Promise.withResolvers<void>()
+    f.store.upsertManagedSession({
+      sessionId: 'pending', botId: f.bot.id, trigger: 'mention', chatId: 'oc_demo',
+      routeKey: 'demo', createdAtMs: Date.now(), lastActivityMs: Date.now(),
+    })
+    f.open.mockImplementationOnce(async () => {
+      await gate.promise
+      return { stat: async () => ({ eventCount: 0 }), close: async () => {} }
+    })
+    const running = f.dreaming.runForBot(f.bot.id)
+    expect(f.dreaming.getActiveCount()).toBe(1)
+    expect(await f.update()).toMatchObject({ status: 'failed', message: expect.stringMatching(/整理.*重试/) })
+    expect(f.pause).not.toHaveBeenCalled()
+    expect(f.dreaming.getActiveCount()).toBe(1)
+    gate.resolve()
+    await expect(running).resolves.toMatchObject({ status: 'skipped' })
+    expect((await f.update()).status).toBe('succeeded')
+    expect(f.pm.removeBundle).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a valid same-day queue intact through rejection and synchronous start failures', async () => {
+    const f = makeSwap()
+    await f.enqueue()
+    expect((await f.update()).status).toBe('failed')
+    expect(f.pause).not.toHaveBeenCalled()
+    vi.spyOn(f.store, 'upsertDreamState').mockImplementationOnce(() => { throw new Error('write failed') })
+    expect(() => f.dreaming.startForBot(f.bot.id)).toThrow('write failed')
+    vi.spyOn(f.store, 'getDreamState').mockImplementationOnce(() => { throw new Error('read failed') })
+    await expect(f.dreaming.runForBot(f.bot.id)).rejects.toThrow('read failed')
+    expect(f.dreaming.getActiveCount()).toBe(0)
+    expect(f.dreaming.cancelForBot(f.bot.id).cancelled).toBe(false)
+    await f.dreaming.tick()
+    expect(f.store.getDreamState(f.bot.id)?.lastCheckedDateKey).toBe('2026-01-02')
+    expect((await f.update()).status).toBe('succeeded')
+  })
+
+  it('retains the entry until the next tick when admission throws and releases the lock', async () => {
+    const f = makeSwap()
+    await f.enqueue()
+    f.onActivityChange.mockImplementationOnce(() => { throw new Error('activity failed') })
+    await f.dreaming.tick()
+    expect(f.dreaming.getActiveCount()).toBe(0)
+    expect(f.dreaming.getDispatchStatus().queued).toBe(true)
+    expect(f.store.getDreamState(f.bot.id)).toBeUndefined()
+    await f.dreaming.tick()
+    expect(f.store.getDreamState(f.bot.id)?.status).toBe('skipped')
+  })
+
+  it('rolls back an operator pause failure before admitting another drain', async () => {
+    const f = makeSwap()
+    f.pause.mockImplementationOnce(async () => {
+      f.dreaming.pauseDispatch()
+      throw new Error('pause failed')
+    })
+    await expect(f.drain.beginDrain()).rejects.toThrow('pause failed')
+    expect(f.resume).toHaveBeenCalledTimes(1)
+    expect(f.dreaming.getDispatchStatus().paused).toBe(false)
+    expect((await f.update()).status).toBe('succeeded')
+  })
+
+  it('uses the update day, not a retained scan timestamp, to expire a queued dream', async () => {
+    const f = makeSwap()
+    await f.enqueue(new Date())
+    vi.setSystemTime(new Date(2026, 0, 3, 0, 1))
+    expect(f.dreaming.getDispatchStatus().queued).toBe(false)
+    expect((await f.update()).status).toBe('succeeded')
+  })
+
+  it.each(['yesterday', 'disabled', 'off', 'deleted', 'checked'])('ignores %s queue entries', async (mode) => {
+    const f = makeSwap()
+    await f.enqueue()
+    const { bot, store } = f
+    if (mode === 'yesterday') vi.setSystemTime(new Date(2026, 0, 3, 0, 1))
+    if (mode === 'disabled') store.upsertBot({ ...bot, enabled: false })
+    if (mode === 'off') store.upsertBot({
+      ...bot, experimental: { ...bot.experimental, dreaming: { ...bot.experimental.dreaming, enabled: false } },
+    })
+    if (mode === 'deleted') store.deleteBot(bot.id)
+    if (mode === 'checked') store.upsertDreamState({
+      botId: bot.id, status: 'skipped', processedSessionIds: [], lastCheckedDateKey: '2026-01-02',
+    })
+    expect((await f.update()).status).toBe('succeeded')
+    expect(f.pm.removeBundle).toHaveBeenCalledTimes(1)
+  })
+
+  it('seals the old instance during ordinary removal and through shutdown', async () => {
+    const f = makeSwap()
+    vi.mocked(f.pm.removeBundle).mockImplementationOnce(async () => {
+      expect((await f.drain.cancelDrain()).draining).toBe(true)
+      await f.dreaming.tick()
+      expect(() => f.dreaming.startForBot(f.bot.id)).toThrow(/暂停/)
+      await expect(f.dreaming.runForBot(f.bot.id)).rejects.toThrow(/暂停/)
+      expect(f.store.getDreamState(f.bot.id)).toBeUndefined()
+      f.dreaming.prepareShutdown()
+      return { application: 'applied', changed: true, stage: 'remove' }
+    })
+    expect((await f.update()).status).toBe('succeeded')
+    f.dreaming.resumeDispatch()
+    await expect(f.dreaming.runForBot(f.bot.id)).rejects.toThrow(/暂停/)
+    expect(f.resume).not.toHaveBeenCalled()
+  })
+
+  it('honors explicit force with known busy work and seals intake until removal finishes', async () => {
+    const f = makeSwap()
+    await f.enqueue()
+    f.active.mockReturnValue(1)
+    vi.mocked(f.pm.removeBundle).mockImplementationOnce(async () => {
+      expect((await f.drain.cancelDrain()).draining).toBe(true)
+      expect(() => f.dreaming.startForBot(f.bot.id, { force: true })).toThrow(/暂停/)
+      await expect(f.dreaming.runForBot(f.bot.id, { force: true })).rejects.toThrow(/暂停/)
+      return { application: 'applied', changed: true, stage: 'remove' }
+    })
+    expect(await f.update(true)).toMatchObject({ status: 'succeeded', forced: true })
+    expect(f.pm.removeBundle).toHaveBeenCalledTimes(1)
+    expect(f.resume).not.toHaveBeenCalled()
+  })
+
+  it('rechecks after profile preparation without interrupting intake', async () => {
+    const f = makeSwap()
+    vi.mocked(f.deps.invalidateInstalledPackagesCache).mockImplementation(() => f.active.mockReturnValue(1))
+    expect((await f.update()).status).toBe('failed')
+    expect(f.pause).not.toHaveBeenCalled()
+  })
+
+  it('does not unpause existing or replacement maintenance', async () => {
+    const f = makeSwap()
+    await f.drain.beginDrain({ reason: 'maintenance' })
+    expect((await f.update()).status).toBe('failed')
+    expect(f.resume).not.toHaveBeenCalled()
+    await f.drain.cancelDrain()
+    vi.spyOn(f.lifecycle, 'beginDrain').mockImplementationOnce(async (options) => {
+      const stale = await f.drain.beginDrain(options)
+      await f.drain.cancelDrain()
+      await f.drain.beginDrain({ reason: 'maintenance' })
+      return stale
+    })
+    expect((await f.update()).status).toBe('failed')
+    expect(f.drain.getLifecycleStatus().drainReason).toBe('maintenance')
+    expect(f.resume).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects a missing pause receipt even if a subsequent status read looks healthy', async () => {
+    const f = makeSwap()
+    vi.spyOn(f.lifecycle, 'beginDrain').mockImplementationOnce(async (options) => {
+      await f.drain.beginDrain(options)
+      return undefined as never
+    })
+    expect((await f.update()).status).toBe('failed')
+    expect(f.resume).toHaveBeenCalledTimes(1)
+    expect(f.dreaming.getDispatchStatus().paused).toBe(false)
+  })
+
+  it('does not commit or release a replacement drain with the same reason', async () => {
+    const f = makeSwap()
+    await f.drain.beginDrain({ updateId: 'first', reason: 'same' })
+    await f.drain.cancelDrain()
+    await f.drain.beginDrain({ reason: 'same' })
+    expect(() => f.drain.commitHotReloadSwap('first')).toThrow(/取消或变更/)
+    expect((await f.drain.cancelDrain('first')).draining).toBe(true)
+    expect(f.dreaming.getDispatchStatus().paused).toBe(true)
+    expect(f.resume).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['running', 'queue', 'cancelled', 'status failure', 'pause failure', 'not paused'])(
+    'aborts on %s during drain, reopens both entry points and keeps the next tick usable', async (mode) => {
+      const f = makeSwap()
+      f.pause.mockImplementationOnce(async () => {
+        if (mode === 'not paused') return
+        if (mode === 'queue') await f.enqueue()
+        f.dreaming.pauseDispatch()
+        if (mode === 'running') f.active.mockReturnValueOnce(1)
+        if (mode === 'pause failure') throw new Error('pause failed')
+        if (mode === 'status failure') f.active.mockImplementationOnce(() => { throw new Error('status failed') })
+      })
+      if (mode === 'cancelled') {
+        vi.spyOn(f.lifecycle, 'beginDrain').mockImplementationOnce(async (options) => {
+          const stale = await f.drain.beginDrain(options)
+          await f.drain.cancelDrain()
+          return stale
+        })
+      }
+      expect((await f.update()).status).toBe('failed')
+      expect(f.resume).toHaveBeenCalledTimes(1)
+      expect(f.drain.phase).toBe('running')
+      await f.dreaming.tick()
+      expect(f.store.getDreamState(f.bot.id)?.status).toBe('skipped')
+      await expect(f.dreaming.runForBot(f.bot.id)).resolves.toMatchObject({ status: 'skipped' })
+    },
+  )
+
+  it('keeps intake closed for both manual entry points while draining, even if cancellation races pause', async () => {
+    const f = makeSwap()
+    const gate = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    f.pause.mockImplementationOnce(async () => {
+      f.dreaming.pauseDispatch()
+      entered.resolve()
+      await gate.promise
+    })
+    const updating = f.update()
+    await entered.promise
+    await f.dreaming.tick()
+    expect(() => f.dreaming.startForBot(f.bot.id, { force: true })).toThrow(/暂停/)
+    await expect(f.dreaming.runForBot(f.bot.id, { force: true })).rejects.toThrow(/暂停/)
+    expect(f.store.getDreamState(f.bot.id)).toBeUndefined()
+    const cancelling = f.drain.cancelDrain()
+    expect(f.resume).not.toHaveBeenCalled()
+    gate.resolve()
+    await cancelling
+    expect((await updating).status).toBe('failed')
+    expect(f.resume).toHaveBeenCalledTimes(1)
+    await f.dreaming.tick()
+    expect(f.store.getDreamState(f.bot.id)?.status).toBe('skipped')
+  })
+
+  it('reports a transport failure only after slower pauses finish', async () => {
+    const f = makeSwap()
+    const pool = new BotConnectionPool({} as never)
+    const gate = Promise.withResolvers<void>()
+    for (const [id, pauseInbound] of [
+      ['failing', async () => { throw new Error('pause failed') }],
+      ['slow', async () => gate.promise],
+    ] as const) {
+      pool.transports.set(id, { config: f.bot, transport: { pauseInbound } as never })
+    }
+    const entered = Promise.withResolvers<void>()
+    f.pause.mockImplementationOnce(async () => {
+      f.dreaming.pauseDispatch()
+      entered.resolve()
+      await pool.pauseAllInbound()
+    })
+    const updating = f.update()
+    await entered.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.resume).not.toHaveBeenCalled()
+    gate.resolve()
+    expect(await updating).toMatchObject({ status: 'failed', message: expect.stringContaining('1 个连接暂停失败') })
+    expect(f.resume).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([NaN, -1, 0.5, undefined])('rejects untrusted active count %s even with force', async (value) => {
+    const f = makeSwap()
+    f.active.mockReturnValue(value as number)
+    expect((await f.update(true)).status).toBe('failed')
+    expect(f.pause).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on unreadable queued work and leaves the entry available', async () => {
+    const f = makeSwap()
+    await f.enqueue()
+    vi.spyOn(f.store, 'getDreamState').mockImplementationOnce(() => { throw new Error('queue read failed') })
+    expect(await f.update()).toMatchObject({ status: 'failed', message: expect.stringContaining('queue read failed') })
+    expect(f.pause).not.toHaveBeenCalled()
+    expect(f.dreaming.getDispatchStatus().queued).toBe(true)
+  })
+
+  it('surfaces both pause and recovery failures and settles the operation', async () => {
+    const f = makeSwap()
+    f.pause.mockRejectedValueOnce(new Error('pause failed'))
+    f.resume.mockRejectedValueOnce(new Error('resume failed'))
+    expect(await f.update(true)).toMatchObject({ status: 'failed', message: expect.stringMatching(/pause failed.*resume failed/) })
+    expect(f.resume).toHaveBeenCalledTimes(1)
+  })
 
   it('enforces pluginManager, HMR, and version-upgrade guards in planUpdateTargets', async () => {
     await expect(planUpdateTargets(makeDeps({ hasPm: false }), {})).rejects.toThrow(/pluginManager/)
