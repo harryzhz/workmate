@@ -1,3 +1,4 @@
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { Sidebar } from './Sidebar.js'
 import { PreviewSidebar } from './PreviewSidebar.js'
@@ -6,13 +7,17 @@ import { LIVE_CSS } from '../styles/live.js'
 // Neither preview nor legacy follow grants may remain in the address bar or session history.
 const root = createRoot(document.querySelector('main')!)
 let generation = 0
+let mountedHash: string | undefined
 function mount() {
   const hash = location.hash.slice(1)
   const [id = '', ticket, extra] = hash.split('~')
   const preview = hash.startsWith('preview.')
   if (preview) history.replaceState(null, '', location.pathname)
   else if (hash.includes('~')) history.replaceState(null, '', location.pathname + '#' + id)
-  root.render(<>
+  mountedHash = location.hash
+  generation++
+  // Dispose the previous stream and sandbox before another entry can paint.
+  flushSync(() => root.render(<>
     <style>{`
       :root {
         color-scheme: light dark;
@@ -34,10 +39,21 @@ function mount() {
       }
       ${LIVE_CSS}
     `}</style>
-    {preview ? <PreviewSidebar key={++generation} id={hash.slice('preview.'.length)} />
-      : <Sidebar key={++generation} id={id} ticket={extra === undefined ? ticket : undefined} />}
-  </>)
+    {preview ? <PreviewSidebar key={generation} id={hash.slice('preview.'.length)} />
+      : /^[\w-]{32}$/.test(id) ? <Sidebar key={generation} id={id} ticket={extra === undefined ? ticket : undefined} />
+      : <section className="wm-live wm-program wm-sandbox"><p role="status">请从原会话的本题回复重新打开交互页。</p></section>}
+  </>))
 }
 
 mount()
-window.addEventListener('hashchange', mount)
+// Two scrubbed previews have the same URL. Traversing between them may fire
+// only popstate. A following hashchange must not consume the cleared URL again.
+window.addEventListener('popstate', mount)
+window.addEventListener('hashchange', () => {
+  if (location.hash !== mountedHash) mount()
+})
+window.addEventListener('pagehide', () => {
+  mountedHash = undefined
+  flushSync(() => root.render(null))
+})
+window.addEventListener('pageshow', () => { if (mountedHash === undefined) mount() })

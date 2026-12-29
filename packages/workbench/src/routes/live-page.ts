@@ -26,12 +26,26 @@ export async function serveLivePage(req: IncomingMessage, res: ServerResponse,
       return res.end(req.method === 'HEAD' ? undefined : script)
     }
     if (req.url !== LIVE_PAGE || !isTopLevelDocumentNavigation(req)) return deny()
-    // srcdoc inherits script-src. Authorize the generated bootstrap without
-    // enabling inline scripts on the shell or allowing external frames.
+    // srcdoc inherits script-src. Only nonce-bearing inline code may run in
+    // the shell and sandbox. External frames remain forbidden.
     const nonce = randomBytes(18).toString('base64')
     return sendHtml(res, req.method, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1"><title>WorkMate 交互页</title></head>
-      <body><main></main><script nonce="${nonce}" src="/workmate-live?client"></script></body></html>`, 200, {
+      <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+      <title>WorkMate 交互页</title></head>
+      <body><main><p id="opening" role="status">正在打开交互页…</p></main>
+      <script nonce="${nonce}" src="/workmate-live?client"></script>
+      <script nonce="${nonce}">
+        // A successful synchronous mount replaces the placeholder.
+        const opening = document.getElementById('opening')
+        if (opening) {
+          if (location.hash.startsWith('#preview.') || location.hash.includes('~')) {
+            history.replaceState(null, '', location.pathname)
+          }
+          opening.textContent = location.hash ? '交互页未能加载，请刷新重试。' : '交互页未能加载，请从原会话的本题回复重新打开。'
+          // Reopening a card in the same sidebar can be a fragment-only navigation.
+          window.addEventListener('hashchange', () => { if (location.hash) location.reload() })
+        }
+      </script></body></html>`, 200, {
       contentSecurityPolicy: `default-src 'none'; script-src 'self' 'nonce-${nonce}'; frame-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
     })
   }

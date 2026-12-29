@@ -123,7 +123,8 @@ const draft = (source: string) => {
 
 it('keeps range edits local across chunks and recomputes all readings on authorized takeover', () => {
   const { doc, send, loaded, posted, edit, resize } = stream()
-  const source = meter + `<script>
+  const milestones = '<ol><li>初稿</li><li>评审</li><li>定稿</li></ol>'
+  const source = meter + milestones + `<script>
     const x=document.getElementById('pct')
     function draw(){
       document.querySelector("output").textContent=x.value
@@ -132,8 +133,9 @@ it('keeps range edits local across chunks and recomputes all readings on authori
     x.addEventListener("input",draw)
     draw()
   </script>`
-  const initial = draft(meter)
-  send(initial)
+  send(draft(meter.replace('</div>', '')))
+  expect(doc.querySelector('input')!.disabled).toBe(true)
+  send(draft(meter))
   resize(210)
   const input = doc.querySelector('input')!
   const panel = input.parentElement!
@@ -146,7 +148,12 @@ it('keeps range edits local across chunks and recomputes all readings on authori
   expect(label.textContent).toBe('41')
   expect(panel.style.getPropertyValue('--wm-ratio')).toBe('0.41')
   resize(230)
-  send(draft(meter + '<p>继续生成</p>'))
+  send(draft(meter + milestones))
+  expect(doc.querySelectorAll('li')).toHaveLength(3)
+  expect(doc.querySelector('input')).toBe(input)
+  expect(input.disabled).toBe(false)
+  expect(input.value).toBe('41')
+  expect(doc.querySelector('output')!.textContent).toBe('41')
   const result = compileStreamingPage(streamPrefix + source + '\n```')
   if (result?.kind !== 'complete' || !result.preview) throw Error('Expected a compiled page with preview')
   send(result.preview)

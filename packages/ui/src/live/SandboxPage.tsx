@@ -203,7 +203,7 @@ export function SandboxPage(content: PageContent) {
   </div>
   return <>
     <iframe inert ref={ref} title="WorkMate 交互页" sandbox="allow-scripts" referrerPolicy="no-referrer"
-      onError={() => fail('交互页加载失败')} />
+      onErrorCapture={() => fail('交互页加载失败')} />
     {content.frame && <span className="wm-stream-pulse" aria-hidden="true" />}
   </>
 }

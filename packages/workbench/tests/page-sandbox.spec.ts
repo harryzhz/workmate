@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { describe, expect, it } from 'vitest'
+import { runInNewContext } from 'node:vm'
+import { describe, expect, it, vi } from 'vitest'
 import { MAX_PAGE_BYTES } from '@workmate/live'
 import { validatePage } from '../src/live/page-sandbox.js'
 import { serveLivePage } from '../src/routes/live-page.js'
@@ -97,27 +98,51 @@ describe('page publication', () => {
   })
 })
 
+async function openShell() {
+  const req = { headers: { host: 'example.org' }, method: 'GET', url: '/workmate-live' } as IncomingMessage
+  let csp = ''
+  let html = ''
+  const res = {
+    writeHead(status: number, headers: Record<string, string>) {
+      expect(status).toBe(200)
+      csp = headers['content-security-policy']!
+    },
+    end(body: string) { html = body },
+  } as unknown as ServerResponse
+  await serveLivePage(req, res, { origins: ['https://example.org'], service: {} as never, read: async () => ({}) })
+  const nonce = html.match(/<script nonce="([\w+/=]+)" src="\/workmate-live\?client">/)?.[1]
+  expect(nonce).toHaveLength(24)
+  expect(csp.split('; ')).toEqual([
+    "default-src 'none'", "script-src 'self' 'nonce-" + nonce + "'", "frame-src 'none'",
+    "style-src 'unsafe-inline'", 'img-src data: blob:', 'font-src data:', "connect-src 'self'",
+    "base-uri 'none'", "frame-ancestors 'none'", "form-action 'none'",
+  ])
+  const fallback = html.match(/<script nonce="([\w+/=]+)">([\s\S]*?)<\/script>/)
+  expect(fallback?.[1]).toBe(nonce)
+  expect(html).toContain('正在打开交互页')
+  return { nonce, fallback: fallback![2]! }
+}
+
 it('uses a fresh bootstrap nonce per document while prohibiting other inline scripts and external frames', async () => {
-  async function open() {
-    const req = { headers: { host: 'example.org' }, method: 'GET', url: '/workmate-live' } as IncomingMessage
-    let csp = ''
-    let html = ''
-    const res = {
-      writeHead(status: number, headers: Record<string, string>) {
-        expect(status).toBe(200)
-        csp = headers['content-security-policy']!
-      },
-      end(body: string) { html = body },
-    } as unknown as ServerResponse
-    await serveLivePage(req, res, { origins: ['https://example.org'], service: {} as never, read: async () => ({}) })
-    const nonce = html.match(/<script nonce="([\w+/=]+)" src="\/workmate-live\?client">/)?.[1]
-    expect(nonce).toHaveLength(24)
-    expect(csp.split('; ')).toEqual([
-      "default-src 'none'", "script-src 'self' 'nonce-" + nonce + "'", "frame-src 'none'",
-      "style-src 'unsafe-inline'", 'img-src data: blob:', 'font-src data:', "connect-src 'self'",
-      "base-uri 'none'", "frame-ancestors 'none'", "form-action 'none'",
-    ])
-    return nonce
-  }
-  expect(await open()).not.toBe(await open())
+  expect((await openShell()).nonce).not.toBe((await openShell()).nonce)
+})
+
+it.each(['#preview.draft', '#answer~follow', '#answer'])('handles a failed client load for %s without replaying it', async hash => {
+  const { fallback } = await openShell()
+  const opening = { textContent: '' }
+  const reload = vi.fn()
+  const location = { hash, pathname: '/workmate-live', reload }
+  const replaceState = vi.fn(() => { location.hash = '' })
+  const window = new EventTarget()
+  const context = { window, history: { replaceState }, location }
+  runInNewContext(fallback, { ...context, document: { getElementById: () => null } })
+  expect(replaceState).not.toHaveBeenCalled()
+  runInNewContext(fallback, { ...context, document: { getElementById: () => opening } })
+  expect(opening.textContent).toContain(hash === '#answer' ? '刷新重试' : '原会话')
+  if (hash === '#answer') expect(replaceState).not.toHaveBeenCalled()
+  else expect(replaceState).toHaveBeenCalledExactlyOnceWith(null, '', location.pathname)
+  expect(reload).not.toHaveBeenCalled()
+  location.hash = '#preview.new'
+  window.dispatchEvent(new Event('hashchange'))
+  expect(reload).toHaveBeenCalledOnce()
 })

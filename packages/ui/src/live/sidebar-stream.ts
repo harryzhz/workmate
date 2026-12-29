@@ -3,8 +3,8 @@ import { readStaticFrame } from '@workmate/live/sandbox'
 import type { StreamingPageFrame } from '@workmate/live/stream-page'
 import { PAGE_PATH, pagePost } from './sidebar-request.js'
 
-export type PreviewState = StreamingPageFrame | 'waiting' | 'commit' | 'ended'
-type Outcome = 'commit' | 'ended' | 'disconnected'
+type Outcome = 'commit' | 'ended' | 'unavailable' | 'disconnected'
+export type PreviewState = StreamingPageFrame | Outcome | 'connecting' | 'waiting' | 'offline' | 'reconnecting'
 const STREAM_TYPE = 'text/event-stream'
 // Quotes and newlines can double the serialized frame size in JSON.
 const MAX_EVENT_BYTES = MAX_PROGRAM_ANSWER * 2 + 2048
@@ -32,7 +32,7 @@ function decoder() {
   let cr = false
   let started = false
   return (bytes: Uint8Array, heartbeat: () => void) => {
-    let latest: StreamingPageFrame | undefined
+    let latest: StreamingPageFrame | 'waiting' | undefined
     for (const byte of bytes) {
       const skip = cr && byte === 10
       cr = byte === 13
@@ -47,7 +47,7 @@ function decoder() {
         if (event === 'heartbeat') continue
         if (started === event.snapshot) return 'ended'
         started = true
-        latest = event.frame
+        latest = event.frame ?? 'waiting'
         continue
       }
       if (length >= buffer.length) return 'ended'
@@ -64,13 +64,15 @@ function cancelStream(stream: Pick<ReadableStream, 'cancel'>) {
 }
 
 async function readPreview(id: string, signal: AbortSignal, heartbeat: () => void,
-  paint: (frame: StreamingPageFrame) => void): Promise<Outcome> {
+  paint: (frame: StreamingPageFrame | 'waiting') => void): Promise<Outcome> {
   const endpoint = location.origin + PAGE_PATH
   const response = await fetch(endpoint, pagePost({ op: 'stream', id }, signal, STREAM_TYPE))
   if (signal.aborted || response.status !== 200 || !response.body || response.redirected ||
       response.url !== endpoint || response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== STREAM_TYPE) {
     if (response.body) cancelStream(response.body)
-    return 'ended'
+    // Pending receipts, unknown grants and closed previews all return 403.
+    // Never probe again or infer an outcome from a refused subscription.
+    return 'unavailable'
   }
   const reader = response.body.getReader()
   const decode = decoder()
@@ -82,7 +84,7 @@ async function readPreview(id: string, signal: AbortSignal, heartbeat: () => voi
       if (done || signal.aborted) return 'disconnected'
       try {
         const event = decode(value, heartbeat)
-        if (typeof event === 'string') return event
+        if (event === 'commit' || event === 'ended') return event
         if (event) paint(event)
       } catch {
         // A malformed stream loses its grant. Never retry it as an ordinary page.
@@ -111,9 +113,9 @@ export function observePreview(id: string, publish: (state: PreviewState) => voi
     current?.abort()
     current = undefined
   }
-  function suspend() {
+  function suspend(state: 'connecting' | 'reconnecting' = 'connecting') {
     disconnect()
-    publish('waiting')
+    publish(offline ? 'offline' : state)
   }
   function dispose() {
     closed = true
@@ -125,7 +127,7 @@ export function observePreview(id: string, publish: (state: PreviewState) => voi
     window.removeEventListener('offline', lost)
     window.removeEventListener('online', online)
   }
-  function end(state: 'ended' | 'commit') {
+  function end(state: Outcome) {
     dispose()
     publish(state)
   }
@@ -133,16 +135,21 @@ export function observePreview(id: string, publish: (state: PreviewState) => voi
   function leave() { away = true; suspend() }
   function resume() { away = false; connect() }
   function lost() { offline = true; suspend() }
-  function online() { offline = false; connect() }
+  function online() {
+    if (!offline) return
+    offline = false
+    publish('connecting')
+    connect()
+  }
   function connect() {
     if (closed || current || away || document.hidden || offline) return
-    if (Date.now() >= deadline || attempts >= MAX_CONNECTIONS) return end('ended')
+    if (Date.now() >= deadline) return end('ended')
+    if (attempts >= MAX_CONNECTIONS) return end('disconnected')
     const controller = current = new AbortController()
     const finish = (result: Outcome) => {
       if (current !== controller) return
-      if (result !== 'disconnected') return end(result)
-      if (attempts >= MAX_CONNECTIONS) return end('ended')
-      suspend()
+      if (result !== 'disconnected' || attempts >= MAX_CONNECTIONS) return end(result)
+      suspend('reconnecting')
       timer = setTimeout(connect, Math.min(4000, 500 * 2 ** (attempts - 1)))
     }
     const heartbeat = () => {
