@@ -1,6 +1,6 @@
 {
   "name": "@workmate/runtime-codex",
-  "version": "0.1.170",
+  "version": "0.1.171",
   "private": true,
   "sideEffects": false,
   "type": "module",
