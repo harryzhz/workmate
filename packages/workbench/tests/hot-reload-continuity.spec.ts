@@ -10,18 +10,23 @@ import {
   LarkBridgeManager,
   LarkBridgeStore,
   PluginUpdateService,
+  claimDetachedAgentHandle,
   classifyResumeError,
+  dispatchLarkApiRequest,
   formatHotReloadSuccessMessage,
   getHotReloadRecoveryReport,
   isBridgeHotReloadSwapping,
   markBridgeHotReloadSwap,
   resetGlobalHotReloadHandoffForTest,
   resetGlobalPluginUpdateStateForTest,
+  stashDetachedAgentHandle,
+  type HostChangeResultLike,
   type HotReloadRecoveryReport,
   type PluginUpdateLifecycleHost,
 } from '../src/index.js'
 import { buildSessionRecoveryPlans } from '../src/inbound/recovery-grouping.js'
 import type { LarkPendingTurn } from '../src/types.js'
+import { ReleaseCatalog } from '../src/updater/release-catalog.js'
 import { getGlobalUpdateState } from '../src/updater/types.js'
 
 const tempDirs: string[] = []
@@ -354,6 +359,187 @@ function seedBot(store: LarkBridgeStore, workDir: string, overrides: { runtimePr
     sessionMode: 'thread',
   })
 }
+
+describe('Bridge update lifecycle across host reloads', () => {
+  const instances = new Set<() => Promise<void>>()
+
+  afterEach(async () => {
+    for (const stop of instances) await stop()
+    vi.restoreAllMocks()
+  })
+
+  function setupUpdate() {
+    const dataDir = makeTempDir('wm-swap-')
+    const name = '@harryzhz/workmate'
+    const bundle = { name, source: 'https://example.com/old.tgz', version: '1.0.0', enabled: true, installed: true }
+    const pm = {
+      listBundles: vi.fn(async () => [bundle]),
+      removeBundle: vi.fn(async (): Promise<HostChangeResultLike> => ({ application: 'applied' })),
+      installBundle: vi.fn(async (): Promise<HostChangeResultLike> => ({ application: 'applied' })),
+      setBundleEnabled: vi.fn(async () => ({ application: 'applied' as const, changed: false })),
+    }
+    vi.spyOn(ReleaseCatalog.prototype, 'resolveLatestRelease').mockResolvedValue({
+      version: '1.1.0', tagName: 'v1.1.0', tarballUrl: 'https://example.com/new.tgz',
+      assetName: 'new.tgz', source: 'github-api',
+    })
+    vi.spyOn(ReleaseCatalog.prototype, 'verifyReleaseAsset').mockResolvedValue({ bytes: 1, sha256: 'a'.repeat(64) })
+
+    function instance() {
+      const ctx = createHostFixture().makePluginCtx()
+      const lookup = ctx.get
+      const hmr = { runExclusive: vi.fn(), reconcileProfile: vi.fn() }
+      ctx.get = ((key: string) => {
+        if (key === 'pluginManager') return pm
+        if (key === 'hmr') return hmr
+        return lookup(key as never)
+      }) as Context['get']
+      const store = new LarkBridgeStore(dataDir)
+      const manager = new LarkBridgeManager(ctx, {
+        dataDir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 100,
+        autoInstallCliAndSkill: false, enableInstanceLock: false,
+      }, store)
+      const pause = vi.spyOn(manager.connections, 'pauseAllInbound')
+      const resume = vi.spyOn(manager.connections, 'resumeAllInbound')
+      const suspend = vi.spyOn(manager.inbound, 'suspendActiveTurnsForShutdown')
+      const stop = async () => {
+        if (!instances.delete(stop)) return
+        await manager.stop()
+        store.close()
+      }
+      instances.add(stop)
+      const post = (path: string, body = {}) => dispatchLarkApiRequest(ctx, manager, {
+        method: 'POST', path, body, isCliAuthenticated: false, principalKind: 'owner',
+      })
+      return { manager, store, post, stop, pause, resume, suspend }
+    }
+
+    const old = instance()
+    const update = async () => {
+      const result = await old.post('/plugins/update', { target: 'workmate' })
+      expect(result.status).toBe(202)
+      const { operation } = result.payload as { operation: { operationId: string } }
+      await waitUntil(() => !getGlobalUpdateState().active)
+      return old.manager.pluginUpdater.getOperation(operation.operationId)!
+    }
+    return { old, instance, pm, dataDir, update, name }
+  }
+
+  it.each(['not-removable', 'operation-error'])('resumes a surviving bridge exactly once after %s', async (code) => {
+    const { old, pm, update, name, dataDir } = setupUpdate()
+    await old.manager.start()
+    pm.removeBundle.mockResolvedValueOnce({ application: 'failed', stage: 'remove', changed: false, error: { code } })
+    expect((await update()).status).toBe('rolled_back')
+    expect(pm.setBundleEnabled).toHaveBeenCalledWith(name, true)
+    expect(old.suspend).not.toHaveBeenCalled()
+    expect(old.pause).toHaveBeenCalledTimes(1)
+    expect(old.resume).toHaveBeenCalledTimes(1)
+    expect(old.manager.getLifecycleStatus().phase).toBe('running')
+    expect(old.manager.dreaming.getDispatchStatus().paused).toBe(false)
+    expect(isBridgeHotReloadSwapping(dataDir)).toBe(false)
+    expect((await old.post('/lifecycle/resume-intake')).payload).toMatchObject({ phase: 'running' })
+    expect(old.resume).toHaveBeenCalledTimes(1)
+
+    pm.removeBundle.mockImplementationOnce(async () => {
+      await old.stop()
+      return { application: 'applied' }
+    })
+    expect((await update()).status).toBe('succeeded')
+    expect(pm.removeBundle).toHaveBeenCalledTimes(2)
+    expect(old.resume).toHaveBeenCalledTimes(1)
+  })
+
+  it('releases the original drain if installing the previous bundle leaves the bridge alive', async () => {
+    const { old, pm, update, dataDir } = setupUpdate()
+    await old.manager.start()
+    pm.installBundle.mockResolvedValueOnce({ application: 'failed', stage: 'install' })
+    expect((await update()).status).toBe('rolled_back')
+    expect(pm.installBundle).toHaveBeenCalledTimes(2)
+    expect(old.resume).toHaveBeenCalledTimes(1)
+    expect(old.manager.getLifecycleStatus().draining).toBe(false)
+    expect(old.manager.dreaming.getDispatchStatus().paused).toBe(false)
+    expect(isBridgeHotReloadSwapping(dataDir)).toBe(false)
+  })
+
+  it('reports both the host failure and a failed intake recovery without attempting it twice', async () => {
+    const { old, pm, update } = setupUpdate()
+    await old.manager.start()
+    pm.removeBundle.mockResolvedValueOnce({ application: 'failed', error: { code: 'operation-error' } })
+    old.resume.mockRejectedValueOnce(new Error('resume failed'))
+    expect(await update()).toMatchObject({
+      status: 'failed', failureCode: 'install_failed', error: expect.stringMatching(/operation-error.*resume failed/),
+      items: [expect.objectContaining({ status: 'failed' })],
+    })
+    expect(old.resume).toHaveBeenCalledTimes(1)
+    expect(old.manager.dreaming.getDispatchStatus().paused).toBe(false)
+  })
+
+  it('does not resume an already stopped bridge when rollback re-enables the package', async () => {
+    const { old, pm, update } = setupUpdate()
+    await old.manager.start()
+    pm.removeBundle.mockImplementationOnce(async () => {
+      await old.stop()
+      return { application: 'failed', error: { code: 'operation-error' } }
+    })
+    expect((await update()).status).toBe('rolled_back')
+    expect(old.resume).not.toHaveBeenCalled()
+  })
+
+  it.each(['before', 'during'])('protects turns and defers the daily check when startup finishes %s removal', async (when) => {
+    const { old, instance, pm, update, dataDir } = setupUpdate()
+    const recovering = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.spyOn(old.manager.inbound, 'recoverStalePendingTurns').mockImplementationOnce(async () => {
+      recovering.resolve()
+      await release.promise
+      return 0
+    })
+    const startup = old.manager.start()
+    await recovering.promise
+    if (when === 'before') {
+      release.resolve()
+      await startup
+    }
+    pm.removeBundle.mockImplementationOnce(async () => {
+      expect((await old.post('/lifecycle/resume-intake')).payload).toMatchObject({ draining: true })
+      const handle = { agent: { status: 'idle' }, dispose: vi.fn(async () => {}) } as unknown as AgentHandle
+      stashDetachedAgentHandle(dataDir, 'finishing', handle)
+      release.resolve()
+      await startup
+      expect(isBridgeHotReloadSwapping(dataDir)).toBe(true)
+      expect(claimDetachedAgentHandle(dataDir, 'finishing')).toBe(handle)
+      expect(handle.dispose).not.toHaveBeenCalled()
+      await old.stop()
+      expect(old.suspend).toHaveBeenCalledWith({ preserveLiveAgents: true })
+      return { application: 'applied' }
+    })
+    let next!: ReturnType<typeof instance>
+    pm.installBundle.mockImplementationOnce(async () => {
+      next = instance()
+      expect(next.manager.dreaming.getDispatchStatus().paused).toBe(true)
+      await next.manager.start()
+      next.store.upsertBot({
+        id: 'check', name: 'Demo', enabled: true, defaultWorkingDir: dataDir,
+        larkAppId: 'cli_demo', larkAppSecret: 'sec_test',
+        experimental: { dreaming: { enabled: true, scheduleTime: '03:00', minNewSessions: 1 } },
+      })
+      expect(getGlobalUpdateState().active?.status).toBe('installing')
+      await next.manager.dreaming.tick(new Date(2026, 0, 2, 3, 5))
+      expect(next.store.getDreamState('check')).toBeUndefined()
+      for (const wait of [true, false]) {
+        expect((await next.post('/bots/check/dream', { wait })).status).toBe(503)
+      }
+      expect(next.store.getDreamState('check')).toBeUndefined()
+      return { application: 'applied' }
+    })
+    expect(await update()).toMatchObject({ status: 'succeeded' })
+    expect(old.resume).not.toHaveBeenCalled()
+    const run = vi.spyOn(next.manager.dreaming, 'runForBot')
+    await next.manager.dreaming.tick(new Date(2026, 0, 2, 3, 6))
+    await next.manager.dreaming.tick(new Date(2026, 0, 2, 3, 7))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(next.store.getDreamState('check')).toMatchObject({ status: 'skipped', lastCheckedDateKey: '2026-01-02' })
+  })
+})
 
 describe('Hot-reload continuity, session binding lock & recovery grouping', () => {
   it('expires orphan swap markers without an active installation', () => {

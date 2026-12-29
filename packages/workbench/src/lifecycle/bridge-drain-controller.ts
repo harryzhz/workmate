@@ -193,7 +193,7 @@ export class BridgeDrainController {
       return this.getLifecycleStatus()
     }
     if (
-      this.host.isDisposed() || this.currentPhase !== 'draining' ||
+      this.host.isDisposed() || !this.host.isStoreOpen() || this.currentPhase !== 'draining' ||
       (updateId !== undefined && this.updateId !== updateId) ||
       (this.swapCommitted && updateId === undefined)
     ) {
@@ -216,8 +216,9 @@ export class BridgeDrainController {
   private async resumeAfterPause(): Promise<void> {
     // beginDrain reports the pause failure. Recovery must run even if the pause failed.
     if (this.pausing) await Promise.allSettled([this.pausing])
-    if (this.host.isDisposed()) return
+    if (this.host.isDisposed() || !this.host.isStoreOpen()) return
     await this.host.resumeWorkloads()
+    if (this.host.isDisposed() || !this.host.isStoreOpen()) return
     this.host.recordLifecycleEvent('已取消排空模式并恢复飞书消息接入')
   }
 

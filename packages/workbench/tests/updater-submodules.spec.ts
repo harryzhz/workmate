@@ -546,6 +546,7 @@ describe('updater/hot-reload-orchestrator contracts', () => {
       expect(() => f.dreaming.startForBot(f.bot.id)).toThrow(/暂停/)
       await expect(f.dreaming.runForBot(f.bot.id)).rejects.toThrow(/暂停/)
       expect(f.store.getDreamState(f.bot.id)).toBeUndefined()
+      f.drain.setPhase('stopping')
       f.dreaming.prepareShutdown()
       return { application: 'applied', changed: true, stage: 'remove' }
     })
@@ -563,6 +564,8 @@ describe('updater/hot-reload-orchestrator contracts', () => {
       expect((await f.drain.cancelDrain()).draining).toBe(true)
       expect(() => f.dreaming.startForBot(f.bot.id, { force: true })).toThrow(/暂停/)
       await expect(f.dreaming.runForBot(f.bot.id, { force: true })).rejects.toThrow(/暂停/)
+      f.drain.setPhase('stopping')
+      f.dreaming.prepareShutdown()
       return { application: 'applied', changed: true, stage: 'remove' }
     })
     expect(await f.update(true)).toMatchObject({ status: 'succeeded', forced: true })

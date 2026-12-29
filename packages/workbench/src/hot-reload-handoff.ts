@@ -180,10 +180,19 @@ export function isBridgeHotReloadSwapping(dataDir: string, nowMs = Date.now()): 
   return getBridgeHotReloadSwap(dataDir, nowMs) !== undefined
 }
 
-/** Startup consumes the marker before installBundle returns. Keep the incoming instance fenced until settlement. */
-export function createBridgeSwapGuard(dataDir: string): () => boolean {
+/** Each instance may consume only the handoff it received at construction. */
+export function createBridgeSwapGuard(dataDir: string) {
   const incoming = getBridgeHotReloadSwap(dataDir)
-  return () => isBridgeHotReloadSwapping(dataDir) || isActiveUpdate(incoming)
+  return {
+    // The host can still roll back after startup consumes the marker.
+    isSwapping: () => isBridgeHotReloadSwapping(dataDir) || isActiveUpdate(incoming),
+    async finishStartup(): Promise<void> {
+      // A later swap owns both the marker and any handles awaiting reattachment.
+      if (!incoming || getBridgeHotReloadSwap(dataDir) !== incoming) return
+      clearBridgeHotReloadSwap(dataDir, incoming.operationId)
+      await sweepUnclaimedDetachedHandles(dataDir)
+    },
+  }
 }
 
 export function clearBridgeHotReloadSwap(dataDir: string, operationId?: string): void {

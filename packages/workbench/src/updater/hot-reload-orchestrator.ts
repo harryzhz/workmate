@@ -74,7 +74,6 @@ interface PipelineRuntime {
   readonly computeVerifiedTarballIntegrity: (tarballUrl: string) => Promise<string | undefined>
   current: PluginUpdateOperation
   drainedByUs: boolean
-  bridgeHotReloaded: boolean
   markedHotReloadSwap: boolean
   releaseClientModulesHold?: () => Promise<void>
   updateOp: (patch: Partial<PluginUpdateOperation>) => void
@@ -412,9 +411,6 @@ async function handleRemoveFailure(
     if (stillInstalled && typeof runtime.pm.setBundleEnabled === 'function') {
       const enableRes = await runtime.pm.setBundleEnabled(target.installedKey, true).catch(() => undefined)
       restored = !isFailedOrCancelledChange(enableRes)
-      if (target.spec.id === 'workmate' && enableRes?.application === 'applied') {
-        runtime.bridgeHotReloaded = true
-      }
     }
     if (!restored && !stillInstalled && target.previousSpec) {
       const previousSpec = target.previousSpec
@@ -424,28 +420,10 @@ async function handleRemoveFailure(
         true,
       )
       restored = !isFailedOrCancelledChange(reinstallRes)
-      if (target.spec.id === 'workmate' && reinstallRes?.application === 'applied') {
-        runtime.bridgeHotReloaded = true
-      }
     }
   }
 
-  runtime.finishSwapMarker(!restored)
-  await runtime.resumeDrainIfNeeded()
-  runtime.updateItem(index, {
-    status: restored ? 'rolled_back' : 'failed',
-    error: errMsg,
-    rolledBack: restored,
-  })
-  runtime.updateOp({
-    status: restored ? 'rolled_back' : 'failed',
-    failureCode: 'install_failed',
-    error: errMsg,
-    message: restored ? `${errMsg}（已自动恢复原版本并重新启用）` : errMsg,
-    finishedAtMs: Date.now(),
-    hotReloaded: false,
-    restartRequired: false,
-  })
+  await settleFailedSwap(runtime, index, restored, errMsg, '已自动恢复原版本并重新启用')
 }
 
 async function handleInstallFailure(
@@ -480,23 +458,35 @@ async function handleInstallFailure(
       true,
     )
     rolledBack = !isFailedOrCancelledChange(restoreRes)
-    if (target.spec.id === 'workmate' && restoreRes?.application === 'applied') {
-      runtime.bridgeHotReloaded = true
-    }
   }
 
-  runtime.finishSwapMarker(!rolledBack)
-  await runtime.resumeDrainIfNeeded()
-  runtime.updateItem(index, {
-    status: rolledBack ? 'rolled_back' : 'failed',
-    error: errMsg,
-    rolledBack,
-  })
+  await settleFailedSwap(runtime, index, rolledBack, errMsg, '已自动回滚到原版本')
+}
+
+async function settleFailedSwap(
+  runtime: PipelineRuntime,
+  index: number,
+  packageRestored: boolean,
+  failure: string,
+  recoveryMessage: string,
+): Promise<void> {
+  runtime.finishSwapMarker(!packageRestored)
+  let error = failure
+  let recovered = packageRestored
+  try {
+    // The host can report "applied" without replacing the already-enabled bridge.
+    await runtime.resumeDrainIfNeeded()
+  } catch (err) {
+    recovered = false
+    error += `。恢复接入失败：${err instanceof Error ? err.message : String(err)}`
+  }
+  const status = recovered ? 'rolled_back' : 'failed'
+  runtime.updateItem(index, { status, error, rolledBack: recovered })
   runtime.updateOp({
-    status: rolledBack ? 'rolled_back' : 'failed',
+    status,
     failureCode: 'install_failed',
-    error: errMsg,
-    message: rolledBack ? `${errMsg}（已自动回滚到原版本）` : errMsg,
+    error,
+    message: recovered ? `${error}（${recoveryMessage}）` : error,
     finishedAtMs: Date.now(),
     hotReloaded: false,
     restartRequired: false,
@@ -578,11 +568,7 @@ async function swapSingleTarget(
 
   const hotReloaded = installRes.application === 'applied'
   const restartRequired = installRes.application === 'restart-required'
-  if (target.spec.id === 'workmate' && hotReloaded) {
-    runtime.bridgeHotReloaded = true
-  } else if (target.spec.id === 'workmate') {
-    runtime.finishSwapMarker(false)
-  }
+  if (target.spec.id === 'workmate') runtime.finishSwapMarker(false)
 
   runtime.updateItem(index, {
     status: 'succeeded',
@@ -699,7 +685,6 @@ function createPipelineRuntime(
     computeVerifiedTarballIntegrity: deps.computeVerifiedTarballIntegrity,
     current: initialOp,
     drainedByUs: false,
-    bridgeHotReloaded: false,
     markedHotReloadSwap: false,
     updateOp(patch) {
       runtime.current = publishOp({
@@ -715,7 +700,7 @@ function createPipelineRuntime(
       runtime.updateOp({ items: nextItems })
     },
     async resumeDrainIfNeeded() {
-      if (runtime.drainedByUs && !runtime.bridgeHotReloaded) {
+      if (runtime.drainedByUs) {
         runtime.drainedByUs = false
         await runtime.lifecycle.cancelDrain(runtime.operationId)
       }

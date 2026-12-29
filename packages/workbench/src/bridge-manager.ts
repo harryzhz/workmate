@@ -180,6 +180,7 @@ export class LarkBridgeManager {
   private readonly webOrigin: WebOriginResolver
   private readonly externalLinks: ExternalSessionLinkTracker
   private readonly drain: BridgeDrainController
+  private readonly swap: ReturnType<typeof createBridgeSwapGuard>
   private readonly shutdownController = new AbortController()
   private readonly disposers: Array<() => void> = []
   private idleTimer: ReturnType<typeof setInterval> | null = null
@@ -589,10 +590,10 @@ export class LarkBridgeManager {
       sendScheduleMessage: (input) => this.facade.sendScheduleMessage(input),
     })
 
-    const swapInProgress = createBridgeSwapGuard(config.dataDir)
+    this.swap = createBridgeSwapGuard(config.dataDir)
     this.dreaming = new DreamingService({
       ctx,
-      isDispatchBlocked: () => this.disposed || swapInProgress(),
+      isDispatchBlocked: () => this.disposed || this.swap.isSwapping(),
       dataDir: config.dataDir,
       store,
       memory: this.memory,
@@ -730,7 +731,7 @@ export class LarkBridgeManager {
         },
         finishHotReloadSwap: (operationId, opts) => {
           clearBridgeHotReloadSwap(config.dataDir, operationId)
-          if (opts?.disposeDetached) {
+          if (opts?.disposeDetached && !isBridgeHotReloadSwapping(config.dataDir)) {
             void sweepUnclaimedDetachedHandles(config.dataDir, { forceAll: true }).catch(() => {})
           }
         },
@@ -918,13 +919,15 @@ export class LarkBridgeManager {
         `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
+    if (this.disposed) return
     this.questions.resumeQueued()
     const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.drain.startedAtMs - 180_000)
     if (hotReloadReport) {
       this.pluginUpdater.applyRecoveryReport(hotReloadReport)
     }
-    clearBridgeHotReloadSwap(this.config.dataDir)
-    void sweepUnclaimedDetachedHandles(this.config.dataDir).catch(() => {})
+    void this.swap.finishStartup().catch((err) => {
+      this.ctx.logger.warn(`[workmate] failed to release unclaimed agents: ${err instanceof Error ? err.message : String(err)}`)
+    })
 
     void this.schedules.refreshScheduleContextCache().catch((err) => {
       if (this.disposed || this.store.isOpen === false) return
@@ -1021,7 +1024,7 @@ export class LarkBridgeManager {
     this.drain.setPhase('stopping')
     this.disposed = true
     this.identity.dispose()
-    const preserveLiveAgents = isBridgeHotReloadSwapping(this.config.dataDir)
+    const preserveLiveAgents = this.swap.isSwapping()
     // 1. Snapshot recoverable in-flight turns to SQLite BEFORE aborting handles so
     //    no turn is prematurely failed or stripped of its Feishu reaction. During a
     //    `workmate` hot-reload swap, active host agents are kept alive for
