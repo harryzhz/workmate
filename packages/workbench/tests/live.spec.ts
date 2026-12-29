@@ -37,18 +37,20 @@ describe('Live admission and delivery', () => {
     expect(hint).toMatch(/草稿不执行页面脚本.*完整 CSS.*闭合.*围栏结束前/)
     expect(hint).toMatch(/同名 radio.*checked.*label\[for\].*:checked ~ .*非空结果/)
     expect(hint).toMatch(/直接读数和线性比例.*直接子元素.*--wm-ratio.*非线性.*终稿/)
-    expect(hint).toMatch(/辅助读数.*留空.*绑定事件后立即.*当前值.*重算.*图形/)
+    expect(hint).toMatch(/固定阈值.*纯 CSS.*准确联动/)
+    expect(hint).toMatch(/需要脚本.*辅助读数.*状态文字.*图标.*留空.*选中样式.*高亮.*中性/)
+    expect(hint).toMatch(/绑定事件后立即.*当前值.*重算.*读数.*图形.*状态.*输入变化/)
     expect(hint).toMatch(/只有 Web 同次授权.*飞书预览结束即清空.*初始值/)
   })
 
-  it('closes the range example before the first milestone so it works while the list is still streaming', () => {
-    const hint = liveReminder(bot, id, 'mention', '/page 展示进度')
+  it.each(['展示制作进度', '/page 展示制作进度'])('keeps the first threshold visible without a preset verdict for %s', text => {
+    const hint = liveReminder(bot, id, 'mention', text)
     const example = hint?.match(/<div>.*?data-wm-range.*?<ol><li>.*?<\/li>/)?.[0]
     const frame = compileStreamingPage(['进度', '```workmate-page', example].join('\n'))
     expect(frame).toMatchObject({ kind: 'streaming', hasScriptPending: false })
     if (frame?.kind !== 'streaming') return
     expect(frame.markup).toMatch(/<output for="([A-Za-z][\w-]*)">(\d+)<\/output>%<input [^>]*id="\1"[^>]*value="\2"/)
-    expect(frame.markup).toContain('</div><ol><li>')
+    expect(frame.markup).toContain('</div><ol><li>校对 50%<span></span></li>')
     expect(frame.markup).not.toContain('disabled')
     expect(liveReminder(bot, id, 'mention', '/page')).not.toContain('data-wm-range')
   })
