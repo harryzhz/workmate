@@ -49,6 +49,17 @@ export function trackHandoff(
   return inserted.changes ? { chatId: topic.chatId, topicAnchor: topic.topicAnchor } : undefined
 }
 
+/** Snapshot only open triggers for this verified recipient. A reservation must not consume them. */
+export function pendingHandoffTriggers(
+  db: BridgeDatabase, key: TopicKey, recipient: Pick<Delivery, 'botId' | 'larkAppId'>,
+): Set<string> {
+  const rows = db.prepare(`SELECT trigger_id FROM topic_handoffs
+    WHERE chat_id = ? AND topic_anchor = ? AND received = 0 AND trigger_id <> ''
+      AND target IN (?, ?)`)
+    .all(key.chatId, key.topicAnchor, 'bot:' + recipient.botId, 'app:' + recipient.larkAppId)
+  return new Set(rows.map(row => String(row.trigger_id)))
+}
+
 export function receiveHandoff(db: BridgeDatabase, key: TopicKey, msg: Delivery): void {
   if (msg.senderType !== 'bot' || !msg.messageId || !msg.botId) return
   const accept = db.prepare(`INSERT INTO topic_handoffs(chat_id, topic_anchor, trigger_id, target, received)

@@ -24,7 +24,7 @@ import type { TopicInteraction } from '../approval-policy.js'
 import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
 import { classifyTopic, type TaskOutcome } from './topic-lifecycle.js'
 import { readTopicWork, type TopicKey } from '../storage/topic-evidence.js'
-import { receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
+import { pendingHandoffTriggers, receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
 import { TopicExecutions, type ExecutionResult, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import {
   admitTurn, captureAdmissions, deliveredMessageIds, findAdmission, isLater, latestMember,
@@ -49,7 +49,8 @@ function sameTopicSource(
   target: InboundLarkMessage, candidate: InboundLarkMessage,
   anchor: ResolvedTopicAnchorInfo, replyMode?: GroupReplyMode,
 ): boolean {
-  if (candidate.botId !== target.botId || candidate.chatId !== target.chatId || candidate.chatType !== 'group') return false
+  if (candidate.botId !== target.botId || candidate.larkAppId !== target.larkAppId) return false
+  if (candidate.chatId !== target.chatId || candidate.chatType !== 'group') return false
   if (candidate.threadId && target.threadId) {
     return candidate.threadId === target.threadId &&
       (!candidate.rootId || !target.rootId || candidate.rootId === target.rootId)
@@ -532,13 +533,27 @@ export class TopicService {
     // Freeze the replay boundary at admission. A recall can change the surviving
     // batch member, while a subsequent failure must not revoke an accepted retry.
     const { isReplay, followUpError } = this.admissionEvidence(existing)
-    const credits = input.recovery && existing ? deliveredMessageIds(this.host.store.db, topic, msg) : undefined
-    const admission = (candidate: InboundLarkMessage) => findAdmission(restored, topic, candidate)
-    const eligible = (candidate: InboundLarkMessage) =>
-      !isStaleTopicMessage(existing, candidate) &&
-      !(candidate.senderType === 'bot' && candidate.threadId && existing?.threadId && candidate.threadId !== existing.threadId) &&
-      (!!admission(candidate) || (!credits?.has(candidate.messageId) && !isReplay(candidate)))
+    const { db, topicRepo } = this.host.store
     const batch = input.recoverySources
+    const mayReceive = msg.senderType === 'bot' || !!batch
+    const recipient = mayReceive ? this.host.store.getBot(msg.botId) : undefined
+    const verified = !!msg.larkAppId && recipient?.larkAppId === msg.larkAppId
+    const open = existing && verified ? pendingHandoffTriggers(db, topic, msg) : undefined
+    const receiving = mayReceive ? this.executions.receiving(topic, msg) : undefined
+    const credits = existing && (input.recovery || mayReceive)
+      ? deliveredMessageIds(db, topic, msg) : undefined
+    const admission = (candidate: InboundLarkMessage) => findAdmission(restored, topic, candidate)
+    const isHandoff = (candidate: InboundLarkMessage) =>
+      candidate.senderType === 'bot' && !!open?.has(candidate.messageId)
+    const eligible = (candidate: InboundLarkMessage) => {
+      if (isStaleTopicMessage(existing, candidate)) return false
+      if (candidate.senderType === 'bot') {
+        if ((recipient && !verified) || receiving?.has(candidate.messageId)) return false
+        if (candidate.threadId && existing?.threadId && candidate.threadId !== existing.threadId) return false
+      }
+      if (credits?.has(candidate.messageId)) return false
+      return !!admission(candidate) || isHandoff(candidate) || !isReplay(candidate)
+    }
     const sources = batch && (() => batch().filter(candidate =>
       sameTopicSource(msg, candidate, anchor, input.replyMode) && eligible(candidate),
     ))
@@ -550,14 +565,13 @@ export class TopicService {
       // Delivery can still proceed. Never join the current execution group or publish its reaction.
       return { topic, outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
     }
-    const { db, topicRepo } = this.host.store
-    const retryOf = input.recovery ? undefined : followUpError
-    const local = source.localBusSynthetic && input.reservation
+    // Accepting a queued handoff does not retry an unrelated failed follow-up.
+    const retryOf = input.recovery || isHandoff(source) ? undefined : followUpError
+    const local = verified && source.localBusSynthetic && input.reservation
     if (!input.reservation) {
       this.admitTask(topic, existing, anchor, source, input.sessionId)
       for (const candidate of sources?.() ?? [source]) {
-        if (candidate.senderType !== 'bot' ||
-          this.host.store.getBot(candidate.botId)?.larkAppId !== candidate.larkAppId) continue
+        if (!verified || candidate.senderType !== 'bot') continue
         receiveHandoff(db, topic, candidate)
       }
     }
@@ -629,9 +643,13 @@ export class TopicService {
     // A successful answer may retire only a failure that existed when that retry began.
     const retrySucceeded = outcome === 'delivered' && result?.retryOf === previous?.followUpError
     if (previous?.followUpError && !retrySucceeded) outcome = 'failed'
+    const executing = this.executions.has(topic)
+    if (outcome === undefined && previous?.outcome === 'running' && !executing && !interaction && !work?.pending) {
+      outcome = 'interrupted'
+    }
     const next = classifyTopic({
       outcome: outcome === undefined ? previous?.outcome ?? undefined : outcome ?? undefined,
-      waiting: interaction === 'waiting', executing: this.executions.has(topic),
+      waiting: interaction === 'waiting', executing,
       handoff: work?.handoff, missingHandoff: work?.missingHandoff,
       pending: interaction === 'queued' || !!work?.pending, followUp: !!work?.followUp,
     })

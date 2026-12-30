@@ -6,6 +6,10 @@ import {
   type InboundLarkMessage, type SendLarkReplyOptions,
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { directApps } from '../src/apps.js'
+import { PreviewRetirements } from '../src/apps/preview-retirement.js'
+import { AppsService } from '../src/apps/service.js'
+import { appsTurn } from '../src/apps/turn.js'
 import { InboundPipeline, type InboundPipelineHost } from '../src/inbound-pipeline.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
@@ -13,7 +17,8 @@ import { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
 import { TurnStateRegistry, type QueuedWorkerTurnItem, type RecoveryRunContext } from '../src/inbound/turn-state-registry.js'
 import { InboundMediaCache } from '../src/media-intake.js'
 import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js'
-import { reconcileTopicHistory } from '../src/storage/topic-evidence.js'
+import { previewReceiptKey } from '../src/storage/preview-receipts.js'
+import { readTopicWork, reconcileTopicHistory } from '../src/storage/topic-evidence.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { taskPage } from '../src/topics/task-service.js'
 import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
@@ -513,9 +518,9 @@ function restartScenario() {
   }))
   const transport = { sendReply, getCachedUserName: () => 'Demo', removeReaction: vi.fn() } as unknown as LarkBotTransport
 
-  function open(finished = true) {
+  function open(finished = true, beforeRead?: () => Promise<void>) {
     const store = new LarkBridgeStore(dir)
-    const { topics, host } = recoveryHost(store, transport, finished ? undefined : null)
+    const { topics, host } = recoveryHost(store, transport, finished ? undefined : null, beforeRead)
     const registry = new TurnStateRegistry(host)
     const delivery = new TurnReplyDelivery(host, registry, new InboundPayloadHydrator(host))
     return { store, topics, host, registry, delivery, close: () => { topics.dispose(); store.close() } }
@@ -541,7 +546,7 @@ function restartScenario() {
       ...msg('om_turn_' + id), botId: id, larkAppId: actor.larkAppId, createTimeMs: startedAtMs,
       rawContent: '{}', mentions: [], msgType: 'text' as const, ...overrides,
     }
-    const routeKey = [actor.larkAppId, scope.chatId, scope.rootId].join(':')
+    const routeKey = [actor.larkAppId, message.chatId, message.rootId].join(':')
     const sessionId = 'session-' + id
     const traceId = 'trace-' + id + '-' + message.messageId
     const sources = recovery?.batchSourceMsgs
@@ -557,9 +562,11 @@ function restartScenario() {
       sendIntermediateMessages: false, allowSilentEmptyReply: false, autoCloseAfterCompletion: false,
       turnReminders: [], userText: message.text, promptText: message.text,
     }
+    const mode = directApps(actor, message, decision, store)
     return function register() {
       const cancelController = new AbortController()
       const activeTurn = registry.registerActiveTurn({
+        ...(mode === 'explicit' ? { appsDelivery: appsTurn(mode, decision) } : {}),
         id: recovery?.pendingTurnId, traceId, botId: id, chatId: scope.chatId, messageId: message.messageId, routeKey, trigger: 'mention',
         allowSilentEmptyReply: false, startedAtMs, transport, inboundMsg: message, replyMode: 'new-topic',
         cancelController, intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
@@ -617,9 +624,9 @@ function restartScenario() {
     return marker!
   }
 
-  function reopen(finished = true) {
+  function reopen(finished = true, beforeRead?: () => Promise<void>) {
     live.close()
-    live = open(finished)
+    live = open(finished, beforeRead)
     reconcileTopicHistory(live.store.db)
   }
 
@@ -687,11 +694,25 @@ function restartScenario() {
     expect(deliveryEvents(turn.sessionId)).toEqual([options.reject ? 'error' : 'reply'])
   }
 
+  function checkPages(status: 'failed' | 'done', turnCount: number, latestSessionId?: string) {
+    const { store, topics } = live
+    const pending = { listPending: () => [] }
+    const expected = { status, turnCount }
+    const host = { store, topics, questions: pending, approvals: pending } as unknown as Parameters<typeof taskPage>[0]
+    const owner = taskPage(host, {
+      view: 'list', limit: 30, offset: 0, offsets: { waiting: 0, active: 0, done: 0 },
+    })
+    const board = new TopicBoardViewerService(store).buildPublicPayload(scope.chatId, 'https://example.com')
+    expect(owner.tasks).toMatchObject([{ ...expected, ...(latestSessionId && { topic: { latestSessionId } }) }])
+    expect(board.items).toMatchObject([expected])
+    expect(owner.counts).toEqual(board.counts)
+    expect(owner.counts).toEqual({ waiting: 0, active: 0, done: 0, [status]: 1 })
+  }
+
   function verify(
     winner: ReturnType<typeof admit>, reason: 'failed' | 'done' | 'interrupted', turnCount: number, followUpError: string | null = null,
   ) {
-    const { store, topics } = live
-    const pending = { listPending: () => [] }
+    const { store } = live
     const status = reason === 'done' ? 'done' : 'failed'
     const expected = { status, turnCount }
     function check() {
@@ -701,15 +722,7 @@ function restartScenario() {
       expect(store.topicRepo.taskEvidence(taskKey)).toMatchObject({
         sourceId: winner.message.messageId, sourceTime: winner.message.createTimeMs, followUpError,
       })
-      const host = { store, topics, questions: pending, approvals: pending } as unknown as Parameters<typeof taskPage>[0]
-      const owner = taskPage(host, {
-        view: 'list', limit: 30, offset: 0, offsets: { waiting: 0, active: 0, done: 0 },
-      })
-      const board = new TopicBoardViewerService(store).buildPublicPayload(scope.chatId, 'https://example.com')
-      expect(owner.tasks).toMatchObject([{ ...expected, topic: { latestSessionId: winner.sessionId } }])
-      expect(board.items).toMatchObject([expected])
-      expect(owner.counts).toEqual(board.counts)
-      expect(owner.counts).toEqual({ waiting: 0, active: 0, done: 0, [status]: 1 })
+      checkPages(status, turnCount, winner.sessionId)
     }
     check()
     expect(reconcileTopicHistory(store.db)).toBe(0)
@@ -717,7 +730,7 @@ function restartScenario() {
   }
   return {
     get live() { return live },
-    admit, prepare, failDelegation, complete, replay, verify, reopen, transport, deliveryEvents,
+    admit, prepare, failDelegation, complete, replay, verify, reopen, transport, deliveryEvents, sendReply, checkPages,
     evidence: () => live.store.topicRepo.taskEvidence(taskKey)!,
     topic: () => live.store.topicRepo.getTopic(scope.chatId, scope.rootId),
     markDone: () => live.topics.markDone({ ...taskKey, botId: bot.id }),
@@ -1029,5 +1042,186 @@ describe('consumed recovery sources', () => {
     f.verify(second, 'done', 2)
     await f.replay(first.pending)
     f.verify(second, 'done', 2)
+  })
+})
+
+describe('Apps recall after restart', () => {
+  function admitApps(f: ReturnType<typeof restartScenario>, id: 'alpha' | 'beta', at: number, topic = scope) {
+    const { store } = f.live
+    store.upsertBot({ ...store.getBot(id)!, experimental: { apps: true, appsPreview: true } })
+    const turn = f.prepare(id, at, { ...topic, text: '/apps 查看趋势', replyAnchorMessageId: 'om_target' })()
+    expect(turn.pending.inboundMsg?.appsDelivery?.mode).toBe('explicit')
+    return turn
+  }
+
+  function restore(f: ReturnType<typeof restartScenario>, beforeRead?: () => Promise<void>) {
+    f.reopen(true, beforeRead)
+    const { host, store, topics } = f.live
+    const stop = new AbortController()
+    onTestFinished(() => stop.abort())
+    const apps = new AppsService({ store, origin: () => 'https://example.org', signal: stop.signal })
+    Object.assign(host, { appsAnswers: apps })
+    const pipeline = new InboundPipeline(host)
+    f.sendReply.mockClear()
+    const changes: string[] = []
+    topics.onTopicChanged(e => changes.push(e.topic.status))
+    // A synchronous queue read during notification must not repeat the same write.
+    const reread = vi.fn(() => store.listPendingTurns().length)
+    store.onTopicWorkChanged(reread)
+    function recall(messageId: string, id = 'alpha', chatId = scope.chatId) {
+      pipeline.handleMessageRecalled(id, f.transport, { botId: id, larkAppId: 'cli_' + id, messageId, chatId })
+    }
+    async function checkRetired(previous: 'none' | 'answered' | 'closed' = 'none') {
+      expect(store.countPendingTurns()).toBe(0)
+      expect(store.getStorageStats().tableCounts.topic_admissions).toBe(0)
+      expect(readTopicWork(store.db)).toEqual([])
+      const status = previous === 'none' ? 'failed' : 'done'
+      expect(changes).toEqual(previous === 'closed' ? [] : [status])
+      expect(f.topic()?.statusReason).toBe({ none: 'interrupted', answered: 'auto_done', closed: 'manual_done' }[previous])
+      f.checkPages(status, previous === 'answered' ? 1 : 0)
+      expect(reconcileTopicHistory(store.db)).toBe(0)
+      expect(await pipeline.recoverStalePendingTurns('alpha')).toBe(0)
+      expect(f.sendReply).not.toHaveBeenCalled()
+    }
+    return { store, pipeline, apps, changes, recall, checkRetired, reread }
+  }
+
+  it.each(['suspended', 'marked', 'reading', 'batch'] as const)('refreshes the affected topic once (%s)', async path => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const { message, activeTurn } = admitApps(f, 'alpha', t)
+    if (path === 'suspended') f.live.registry.suspendSingleTurnForRestart(activeTurn, Date.now(), { preserveLiveAgents: true })
+    if (path === 'batch') admitApps(f, 'beta', t + 1)
+    const r = restore(f, path === 'reading' ? async (): Promise<void> => r.recall(message.messageId) : undefined)
+    expect(f.topic()?.statusReason).toBe('queued')
+    if (path === 'marked') r.apps.revokeSource('alpha', message.messageId, scope.chatId)
+    if (path === 'marked' || path === 'reading') await r.pipeline.recoverStalePendingTurns('alpha')
+    else r.recall(path === 'batch' ? 'om_target' : message.messageId, 'beta')
+    await r.checkRetired()
+    r.recall(message.messageId)
+    expect(r.reread).toHaveBeenCalledOnce()
+    expect(r.reread).toHaveReturnedWith(0)
+  })
+
+  it('updates each canonical topic in a batch and skips missing rows', () => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const first = admitApps(f, 'alpha', t)
+    const second = admitApps(f, 'beta', t + 1, { ...scope, rootId: 'om_other', threadId: 'omt_other' })
+    const r = restore(f)
+    expect(readTopicWork(r.store.db)).toHaveLength(2)
+    const ids = [first.activeTurn.id, second.activeTurn.id, 'missing']
+    r.store.recallPendingApps(ids, [])
+    r.store.recallPendingApps(ids, [])
+    expect(r.reread).toHaveBeenCalledTimes(2)
+    expect(r.changes).toEqual(['failed', 'failed'])
+    expect(reconcileTopicHistory(r.store.db)).toBe(0)
+  })
+
+  it('isolates groups and keeps independent work queued until its own delivery', async () => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const { message } = admitApps(f, 'alpha', t)
+    const other = f.admit('beta', t + 1)
+    const r = restore(f)
+    r.recall(message.messageId, 'beta', 'oc_else')
+    expect(r.store.countPendingTurns()).toBe(2)
+    r.recall(message.messageId)
+    expect(r.store.listPendingTurns()).toMatchObject([{ id: other.activeTurn.id }])
+    expect(f.topic()?.statusReason).toBe('queued')
+    expect(r.changes).toEqual([])
+    await r.pipeline.recoverStalePendingTurns('beta')
+    f.verify(other, 'done', 1)
+  })
+
+  describe.each(['source', 'preview'] as const)('%s withdrawal', kind => {
+    function prepareWithdrawal(f: ReturnType<typeof restartScenario>, turn: ReturnType<typeof admitApps>) {
+      const key = kind === 'preview' ? attachPreview(f, turn) : undefined
+      const r = restore(f)
+      const withdraw = () => key
+        ? new PreviewRetirements(r.store.db).settle(turn.activeTurn.id, key, 'withdrawn')
+        : r.recall(turn.message.messageId)
+      return { ...r, withdraw }
+    }
+
+    it('notifies only the replacement subscriber once a skipped DELETE actually succeeds', () => {
+      const f = restartScenario()
+      const r = prepareWithdrawal(f, admitApps(f, 'alpha', Date.now() - 10_000))
+      const { store } = r
+      store.db.exec('CREATE TEMP TRIGGER skip_delete BEFORE DELETE ON pending_turns BEGIN SELECT RAISE(IGNORE); END')
+      r.withdraw()
+      expect(store.countPendingTurns()).toBe(1)
+      expect(r.reread).not.toHaveBeenCalled()
+      expect(f.topic()?.statusReason).toBe('queued')
+      const replacement = new TopicService({ ctx: f.live.host.ctx, store, getTransport: () => f.transport })
+      onTestFinished(() => replacement.dispose())
+      const notify = vi.fn()
+      replacement.onTopicChanged(notify)
+      f.live.topics.dispose()
+      store.db.exec('DROP TRIGGER skip_delete')
+      expect(store.listPendingTurns()).toEqual([])
+      expect(r.changes).toEqual([])
+      expect(notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        topic: expect.objectContaining({ statusReason: 'interrupted' }),
+      }))
+      expect(r.reread).toHaveBeenCalledOnce()
+      expect(r.reread).toHaveReturnedWith(0)
+    })
+
+    it.each(['none', 'answered', 'closed', 'read', 'timer'] as const)('projects surviving evidence after commit (%s)', async path => {
+      const f = restartScenario()
+      const t = Date.now() - 10_000
+      if (path === 'answered') await f.admit('beta', t - 1).reply()
+      const turn = admitApps(f, 'alpha', t)
+      if (path === 'closed') await f.markDone()
+      const r = prepareWithdrawal(f, turn)
+      const { store, withdraw } = r
+      if (path !== 'timer' && path !== 'read') {
+        withdraw()
+        return r.checkRetired(path)
+      }
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        store.db.exec('PRAGMA query_only=ON')
+        try {
+          withdraw()
+          expect(store.hasPendingTurn(turn.activeTurn.id)).toBe(false)
+          expect(store.countPendingTurns()).toBe(1)
+          expect(r.changes).toEqual([])
+        } finally {
+          store.db.exec('PRAGMA query_only=OFF')
+        }
+        if (path === 'read') store.listPendingTurns()
+        else await vi.advanceTimersByTimeAsync(500)
+        expect(store.countPendingTurns()).toBe(0)
+      } finally {
+        vi.useRealTimers()
+      }
+      await r.checkRetired()
+      expect(r.reread).toHaveBeenCalledOnce()
+      expect(r.reread).toHaveReturnedWith(0)
+    })
+  })
+
+  function attachPreview(f: ReturnType<typeof restartScenario>, { activeTurn, message }: ReturnType<typeof admitApps>, stale = false) {
+    const card = {
+      ...scope, larkAppId: message.larkAppId, parentId: message.replyAnchorMessageId, messageId: 'early', previewHash: 'current',
+    }
+    activeTurn.appsDelivery = { ...activeTurn.appsDelivery!, early: card }
+    f.live.registry.persistActiveTurn(activeTurn)
+    return previewReceiptKey(message, activeTurn.replyMode, stale ? { ...card, previewHash: 'prior' } : card)
+  }
+
+  it.each(['removed', 'stale'] as const)('leaves the turn queued for a %s preview receipt', path => {
+    const f = restartScenario()
+    const turn = admitApps(f, 'alpha', Date.now() - 10_000)
+    const key = attachPreview(f, turn, path === 'stale')
+    const r = restore(f)
+    new PreviewRetirements(r.store.db).settle(turn.activeTurn.id, key, path === 'stale' ? 'withdrawn' : 'removed')
+    const early = r.store.listPendingTurns()[0]?.inboundMsg?.appsDelivery?.early
+    expect(early).toEqual(path === 'removed' ? 'claimed' : turn.activeTurn.appsDelivery!.early)
+    expect(r.reread).not.toHaveBeenCalled()
+    expect(f.topic()?.statusReason).toBe('queued')
+    expect(r.changes).toEqual([])
   })
 })

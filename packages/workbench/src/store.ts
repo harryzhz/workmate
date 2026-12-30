@@ -170,6 +170,7 @@ export class LarkBridgeStore {
     })
     this.runtimeRepo = new RuntimeRepo(this.db)
     this.recallWrites = recallWrites(this.db)
+    this.recallWrites.topics.onChange = topic => this.notifyTopicWork(topic)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)

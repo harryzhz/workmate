@@ -9,6 +9,7 @@ export interface TopicKey {
 interface WorkSource {
   readonly reminderId?: string
   readonly turnId?: string
+  readonly turnIds?: readonly string[]
   readonly botId?: string
   readonly includeInterrupted?: boolean
 }
@@ -49,9 +50,10 @@ function workSources(byChat: boolean, source: WorkSource): string {
         ${byChat ? 'AND chat_id = $chat' : ''}
         ${source.botId !== undefined ? 'AND bot_id = $bot' : ''}
         ${source.turnId !== undefined ? 'AND id = $turn' : ''}
+        ${source.turnIds ? 'AND id IN (SELECT value FROM json_each($turns))' : ''}
     )`
   const reminders = reminderSources(byChat, source)
-  if (source.reminderId === undefined && source.turnId !== undefined) return turns
+  if (source.turnIds || (source.reminderId === undefined && source.turnId !== undefined)) return turns
   if (source.turnId === undefined && source.reminderId !== undefined) return reminders
   return turns + ' UNION ALL ' + reminders
 }
@@ -119,7 +121,7 @@ const RESOLVE_WORK = `
   )`
 
 function aggregateWork(byChat: boolean, source: WorkSource) {
-  const targeted = source.turnId !== undefined || source.reminderId !== undefined || source.botId !== undefined
+  const targeted = source.turnIds !== undefined || source.turnId !== undefined || source.reminderId !== undefined || source.botId !== undefined
   return `
   , current_work AS (
     SELECT r.kind, r.chat_id, r.anchor FROM resolved r
@@ -153,6 +155,7 @@ export function readTopicWork(db: BridgeDatabase, topic?: TopicKey, source: Work
     ...(source.botId !== undefined && { $bot: source.botId }),
     ...(source.reminderId !== undefined && { $reminder: source.reminderId }),
     ...(source.turnId !== undefined && { $turn: source.turnId }),
+    ...(source.turnIds && { $turns: JSON.stringify(source.turnIds) }),
   }) as unknown as Array<TopicKey & { pending: number; followUp: number; handoff: number; missingHandoff: number; interrupted: number }>
   return rows.map(({ chatId, topicAnchor, pending, followUp, handoff, missingHandoff, interrupted }) => ({
     chatId, topicAnchor, pending: !!pending, followUp: !!followUp,

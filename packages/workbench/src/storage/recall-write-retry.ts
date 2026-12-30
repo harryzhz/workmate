@@ -34,7 +34,7 @@ export class RecallWriteRetry {
   private retries = 0
 
   constructor(private readonly write: () => void, private readonly warning: string,
-    private readonly nonBlockingDb?: BridgeDatabase) {}
+    private readonly nonBlockingDb?: BridgeDatabase, private readonly afterFlush?: () => void) {}
 
   close() {
     this.flush()
@@ -62,6 +62,9 @@ export class RecallWriteRetry {
         this.flush()
       }, RETRY_MS[this.retries++])
       this.timer.unref?.()
+    } finally {
+      // Successful entries may coexist with failed entries in a single flush.
+      this.afterFlush?.()
     }
   }
 }

@@ -35,10 +35,32 @@ export interface TopicExecution {
   readonly finish: () => Promise<void>
 }
 
+type Receiver = Pick<InboundLarkMessage, 'botId' | 'larkAppId' | 'messageId'>
+
+function sameRecipient(a: Receiver, b: Receiver): boolean {
+  return a.botId === b.botId && a.larkAppId === b.larkAppId
+}
+
 interface ExecutionGroup {
   running: number
-  reservations: Set<{ accepts: (messageId: string) => boolean; taken: boolean }>
+  receiving: Set<Receiver>
+  reservations: Set<{ accepts: (source: Receiver) => boolean; taken: boolean }>
   receipt?: ExecutionOrder
+}
+
+function claimSources(group: ExecutionGroup, members: readonly InboundLarkMessage[]): Receiver[] {
+  const claims: Receiver[] = []
+  for (const source of members) {
+    if (!source.messageId) continue
+    for (const pending of group.reservations) {
+      if (!pending.taken && pending.accepts(source)) pending.taken = true
+    }
+    if (source.senderType !== 'bot') continue
+    const claim = { botId: source.botId, larkAppId: source.larkAppId, messageId: source.messageId }
+    group.receiving.add(claim)
+    claims.push(claim)
+  }
+  return claims
 }
 
 function keyOf(topic: TopicKey): string {
@@ -52,6 +74,15 @@ function keyOf(topic: TopicKey): string {
  */
 export class TopicExecutions {
   private readonly groups = new Map<string, ExecutionGroup>()
+
+  // Freeze the other live claims before this execution registers its own sources.
+  receiving(topic: TopicKey, recipient: Receiver): Set<string> {
+    const ids = new Set<string>()
+    for (const source of this.groups.get(keyOf(topic))?.receiving ?? []) {
+      if (sameRecipient(source, recipient)) ids.add(source.messageId)
+    }
+    return ids
+  }
 
   begin(
     topic: TopicKey,
@@ -68,22 +99,19 @@ export class TopicExecutions {
     },
   ): TopicExecution {
     const { currentSource, reservation, sources } = options
-    const sourceId = options.source.messageId
     const key = keyOf(topic)
-    const group: ExecutionGroup = this.groups.get(key) ?? { running: 0, reservations: new Set() }
+    const group: ExecutionGroup = this.groups.get(key) ?? { running: 0, reservations: new Set(), receiving: new Set() }
     this.groups.set(key, group)
     group.running++
-    // A different request on the same session cannot consume a queued follow-up.
+    // Two recipients of the same trigger own separate reservations and credits.
+    const members = () => sources?.() ?? [options.source]
     const slot = reservation ? {
       taken: false,
-      accepts: (id: string) => sources ? sources().some(msg => msg.messageId === id) : id === sourceId,
+      accepts: (source: Receiver) => sameRecipient(source, options.source) &&
+        members().some(msg => msg.messageId === source.messageId),
     } : undefined
     if (slot) group.reservations.add(slot)
-    else if (sourceId) {
-      for (const pending of group.reservations) {
-        if (pending.accepts(sourceId)) pending.taken = true
-      }
-    }
+    const claims = slot ? [] : claimSources(group, members())
     let finished = false
     const execution: TopicExecution = {
       topic,
@@ -108,6 +136,7 @@ export class TopicExecutions {
           if (!slot.taken && execution.outcome === 'failed') options.onRefused?.()
         } else if (currentSource && !survivor) execution.outcome = 'interrupted'
         finished = true
+        for (const claim of claims) group.receiving.delete(claim)
         if (--group.running === 0) this.groups.delete(key)
         // A steered input joined the original turn and has no independent result.
         if (execution.outcome === 'joined') return onFinish()
