@@ -1,4 +1,5 @@
 import { stripCapabilityLinks } from './capability-links.js'
+import { replyRequest } from './lark-contact-request.js'
 
 export function assertLarkApiResponseOk(res: unknown, action: string): void {
   if (!res || typeof res !== 'object') return
@@ -288,8 +289,20 @@ export function createLarkSdkLogger(options: {
   readonly onErrorCode?: (code: string, hint?: string) => void
 }): LarkSdkLoggerAdapter {
   const handle = (level: 'info' | 'warn' | 'error', args: unknown[]) => {
+    // The SDK can log nested Axios request bodies, including the recipient and private card.
+    if (replyRequest.getStore()?.sensitive) {
+      if (level !== 'info') options.emit('warn', '[sdk] 私密卡片请求异常，已隐藏详情')
+      return
+    }
     const formatted = formatSdkLogArgs(args)
     if (!formatted.text) return
+    if (level === 'info') {
+      // Only surface connection lifecycle events.
+      if (/connected|reconnect|ready|ws/i.test(formatted.text)) {
+        options.emit('info', `[sdk][bot=${options.botId}] ${formatted.text}`)
+      }
+      return
+    }
     // Suppress noisy SDK warnings for subscribed-but-unhandled Feishu events
     // (e.g. "no im.message.reaction.created_v1 handle") that otherwise flood stderr.
     if (level === 'warn' && /\bno\s+[a-z0-9_.]+\s+handle\b/i.test(formatted.text)) {
@@ -313,14 +326,7 @@ export function createLarkSdkLogger(options: {
   return {
     error: (...args) => handle('error', args),
     warn: (...args) => handle('warn', args),
-    info: (...args) => {
-      // Only surface meaningful connection lifecycle info from SDK, skip noisy debug noise.
-      const formatted = formatSdkLogArgs(args)
-      if (!formatted.text) return
-      if (/connected|reconnect|ready|ws/i.test(formatted.text)) {
-        options.emit('info', `[sdk][bot=${options.botId}] ${formatted.text}`)
-      }
-    },
+    info: (...args) => handle('info', args),
     debug: () => {},
     trace: () => {},
   }

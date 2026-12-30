@@ -343,10 +343,103 @@ describe('Feishu history and PATCH receipts', () => {
     const logger = vi.fn()
     const transport = new LarkBotTransport(createBot(), { onMessage: () => {}, logger }, { outboundMessageStore: store })
     const messages = async () => ({ code: 0, data: { items } })
+    const create = vi.fn<() => Promise<unknown>>()
+    const reply = vi.fn<() => Promise<unknown>>()
     const patch = vi.fn<() => Promise<unknown>>()
-    attachMockClient(transport, { im: { message: { patch, get: messages, list: messages } } })
-    return { store, transport, patch, logger }
+    attachMockClient(transport, { im: { message: { create, reply, patch, get: messages, list: messages } } })
+    return { store, transport, create, reply, patch, logger }
   }
+
+  function privateMessage(signal = new AbortController().signal) {
+    return {
+      privateCard: { signal, deadlineMs: Date.now() + 5000 },
+      receiveIdType: 'open_id', receiveId: 'ou_requester', msgType: 'interactive',
+      content: JSON.stringify(card('私密读数')),
+    } as const
+  }
+
+  it('sends and updates a direct private card without storing either version for history backfill', async () => {
+    const { store, transport, create, reply, patch } = fixture([
+      item('om_private', 'interactive', JSON.stringify({ text: FEISHU_CARD_FALLBACK_TEXT })),
+    ])
+    const record = vi.spyOn(store, 'record')
+    create.mockResolvedValue({ code: 0, data: { message_id: 'om_private', chat_id: 'oc_direct' } })
+    patch.mockResolvedValue({ code: 0 })
+    const options = privateMessage()
+    const { messageId } = await transport.sendProactiveMessage(options)
+    expect(messageId).toBe('om_private')
+    expect(create).toHaveBeenCalledWith({
+      params: { receive_id_type: 'open_id' },
+      data: { receive_id: 'ou_requester', msg_type: 'interactive', content: options.content },
+    })
+    expect(reply).not.toHaveBeenCalled()
+    const updated = card('更新后的私密读数')
+    await transport.patchMessageCard(messageId!, updated, { privateCard: true, throwOnError: true })
+    expect(patch).toHaveBeenCalledWith({
+      path: { message_id: 'om_private' }, data: { content: JSON.stringify(updated) },
+    })
+    expect(record).not.toHaveBeenCalled()
+    expect((await transport.getMessageDetail(messageId!))?.text).toBe(FEISHU_CARD_FALLBACK_TEXT)
+  })
+
+  it('rejects a group, reply, missing recipient or non-card before sending private content', async () => {
+    const { transport, create, reply } = fixture()
+    for (const overrides of [
+      { receiveIdType: 'chat_id', receiveId: 'oc_team' }, { receiveIdType: undefined },
+      { receiveId: undefined }, { receiveId: '   ' }, { replyToMessageId: 'om_group' }, { msgType: 'text' },
+    ] as const) {
+      await expect(transport.sendProactiveMessage({ ...privateMessage(), ...overrides })).rejects.toThrow()
+    }
+    expect(create).not.toHaveBeenCalled()
+    expect(reply).not.toHaveBeenCalled()
+  })
+
+  it('requires explicit SDK success and a nonblank message ID for each private card receipt', async () => {
+    const { transport, store, create, reply, logger } = fixture()
+    const data = { message_id: 'om_private' }
+    for (const response of [
+      undefined, { data }, { code: '0', data }, { code: 1, msg: 'private failure', data },
+      { code: 0 }, { code: 0, data: {} }, { code: 0, data: { message_id: '   ' } },
+      { code: 0, data: { ...data, deleted: true } }, { code: 0, data: { ...data, msg_type: 'text' } },
+    ]) {
+      create.mockResolvedValueOnce(response)
+      await expect(transport.sendProactiveMessage(privateMessage())).rejects.toThrow('回执')
+    }
+    expect(store.getMany([data.message_id]).size).toBe(0)
+    expect(reply).not.toHaveBeenCalled()
+    expect(logger).not.toHaveBeenCalled()
+  })
+
+  it('propagates failures from private card updates without logging or caching the contents', async () => {
+    const { transport, store, patch, logger } = fixture()
+    const update = () => transport.patchMessageCard('om_private', card('私密读数'), {
+      privateCard: true, throwOnError: true,
+    })
+    const interrupted = new Error('connection reset')
+    patch.mockRejectedValueOnce(interrupted).mockResolvedValueOnce({ code: 230025 }).mockResolvedValueOnce({})
+    await expect(update()).rejects.toBe(interrupted)
+    await expect(update()).rejects.toMatchObject({ code: 230025 })
+    await expect(update()).rejects.toThrow('回执')
+    for (const data of [{ message_id: 'other' }, { msg_type: 'text' }, { deleted: true }]) {
+      patch.mockResolvedValueOnce({ code: 0, data })
+      await expect(update()).rejects.toThrow('回执')
+    }
+    expect(store.getMany(['om_private']).size).toBe(0)
+    expect(logger).not.toHaveBeenCalled()
+  })
+
+  it('does not start an SDK call after cancellation of a private card send or update', async () => {
+    const { transport, create, reply, patch } = fixture()
+    const reason = new Error('cancelled')
+    const signal = AbortSignal.abort(reason)
+    await expect(transport.sendProactiveMessage(privateMessage(signal))).rejects.toBe(reason)
+    await expect(transport.patchMessageCard('om_private', card('私密读数'), {
+      privateCard: true, throwOnError: true, signal,
+    })).rejects.toBe(reason)
+    expect(create).not.toHaveBeenCalled()
+    expect(reply).not.toHaveBeenCalled()
+    expect(patch).not.toHaveBeenCalled()
+  })
 
   it('ignores deleted items before reading their bodies, consulting the cache or downloading resources', async () => {
     const deleted = {

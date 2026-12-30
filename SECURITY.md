@@ -39,6 +39,7 @@ WorkMate 是运行在用户本地宿主机的独立数字伙伴工作台（基�
   - **纯 loopback（本机访问）**：`/api/workmate/open` 使用进程级 32 字节随机密钥签发的 HMAC-SHA256 票据完成同源 Owner 跳转，绝不向群聊消息泄露主 `launchToken`。
   - **非 loopback（局域网 / 服务器 / 反向代理）**：`/api/workmate/open` 绝不签发 `launchToken`。已认证的 Owner 点击后直接跳转进入完整会话；未登录的群成员仅在持有对应会话的有效 `v2` HMAC 票据（默认 30 天 TTL，过期自动拒收，群顶栏任务看板标签页剩余不足 7 天自动续期）且开启「允许群成员只读查看」时，通过只读隔离策略进入单会话只读视图，管理员可随时在控制台一键重置签名密钥令历史链接立即失效。
   - **群内指令、私聊豁免与卡片按钮权限**：群聊内 `/agent`（修改本群独立运行时 / `inherit` 恢复默认）、`/model`（修改本群默认模型）、`/cot`、`/admin-cli` 与提醒事项卡片按钮均 fail-closed 限定数字伙伴 `adminUsers` 中的人类管理员；`adminUsers` 私聊豁免 `allowedUsers` 白名单，且在 `p2pEnabled: false` 时保留 `/console` 与 `/admin-cli` 防反锁入口。
+  - **主机订阅额度（`/usage`、`/usage refresh`）** 仅接受已明确识别的私聊或群聊中、本伙伴 `adminUsers` 内的人类发起人。私聊关闭时不增加命令豁免。详情仅向该管理员本人发送不可转发的私聊卡，不写入卡片历史回填。群聊仅给通用提示，私聊失败或缺少回执时也不回传读数。命令审计只记 `/usage`。
   - **控制台一次性登录指令（`/console`）**：仅允许 `bot.adminUsers` 中的人类管理员触发，签发进程内存态 **2 分钟有效、单次使用** 的 256-bit 不透明登录码，群内触发时仅通过私聊发送给该管理员，`GET`/`HEAD` 仅渲染确认页而不消耗凭据，仅在同源 `POST` 确认时原子消费并换取 30 天 `SameSite=Strict` Owner Cookie。
 
 ### 部署建议

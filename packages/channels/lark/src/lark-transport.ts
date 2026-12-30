@@ -205,6 +205,8 @@ export interface SendLarkReplyOptions extends LarkReplyContent {
 }
 
 export interface SendLarkProactiveOptions {
+  /** Require a confirmed, deadline-bound direct card and skip chat history backfill. */
+  readonly privateCard?: LarkContactRequest
   readonly receiveIdType?: 'chat_id' | 'open_id'
   readonly receiveId?: string
   readonly replyToMessageId?: string
@@ -1204,6 +1206,12 @@ export class LarkBotTransport {
   }
 
   async sendProactiveMessage(options: SendLarkProactiveOptions): Promise<SendLarkReplyResult> {
+    const { privateCard, receiveId } = options
+    if (privateCard) {
+      if (options.receiveIdType !== 'open_id' || !options.receiveId?.trim() || options.replyToMessageId ||
+          options.msgType !== 'interactive') throw Error('私密卡片只能直接发送给本人')
+      privateCard.signal.throwIfAborted()
+    }
     if (options.replyToMessageId) {
       const res = await this.client.im.message.reply({
         path: { message_id: options.replyToMessageId },
@@ -1229,21 +1237,30 @@ export class LarkBotTransport {
         threadId: data?.thread_id,
       }
     }
-    if (!options.receiveId) {
+    if (!receiveId) {
       throw new Error('receiveId or replyToMessageId is required')
     }
-    const res = await this.client.im.message.create({
+    const create = () => this.client.im.message.create({
       params: { receive_id_type: options.receiveIdType ?? 'chat_id' },
       data: {
-        receive_id: options.receiveId,
+        receive_id: receiveId,
         msg_type: options.msgType,
         content: options.content,
       },
     })
+    const res = await (privateCard ? replyRequest.run({ ...privateCard, sensitive: true }, create) : create())
+    if (privateCard) {
+      const data = res?.data
+      const id = data?.message_id
+      if (res?.code !== 0 || !data || typeof id !== 'string' || !id || id.trim() !== id ||
+          ('msg_type' in data && data.msg_type !== 'interactive') || ('deleted' in data && data.deleted !== false)) {
+        throw Error('私密卡片发送回执未确认')
+      }
+    }
     assertLarkApiResponseOk(res, 'im.message.create')
     const data = (res as { data?: { message_id?: string; root_id?: string; thread_id?: string } })?.data
     this.recordSentMessageId(data?.message_id)
-    if (options.msgType === 'interactive') {
+    if (!privateCard && options.msgType === 'interactive') {
       this.recordOutboundCardContent(
         data?.message_id,
         options.content,
@@ -1382,10 +1399,12 @@ export class LarkBotTransport {
       const rawContent = JSON.stringify(card)
       await confirmCardPatch(this.outboundMessageStore, messageId, options,
         () => this.client.im.message.patch({ path: { message_id: messageId }, data: { content: rawContent } }),
-        () => this.recordOutboundCardContent(messageId, rawContent, receipt?.chatId),
+        () => {
+          if (!options.privateCard) this.recordOutboundCardContent(messageId, rawContent, receipt?.chatId)
+        },
       )
     } catch (err) {
-      if (options.throwOnError) throw err
+      if (options.throwOnError || options.privateCard) throw err
       this.log(
         'warn',
         `patchMessageCard(${messageId}) failed: ${err instanceof Error ? err.message : String(err)}`,

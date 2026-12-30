@@ -48,6 +48,21 @@ afterEach(() => {
 })
 
 describe('subscription quota read retries', () => {
+  it('identifies completed cache hits and separates product names from local aliases', async () => {
+    const builtin = target('codex', async () => sample(81))
+    const custom = target('custom', async () => sample(42))
+    service = new RuntimeSubscriptionQuotaService({ getTargets: () => [
+      { runtime: { ...builtin.runtime, displayName: 'Local alias' } },
+      custom,
+    ] })
+    const first = await service.list()
+    expect(first.cached).toBeUndefined()
+    expect(first.items[0]).toMatchObject({ runtimeName: 'Local alias', publicRuntimeName: 'Codex' })
+    expect(first.items[1]?.publicRuntimeName).toBeUndefined()
+    expect(await service.list({ progress: 'start' })).toEqual({ ...first, cached: true })
+    expect((await service.list(start)).cached).toBeUndefined()
+  })
+
   it('replays the lost response without changing its cursor or disturbing another tab', async () => {
     const { middle, slow, fast } = staggered()
     const [tab, sibling] = await Promise.all([service.list(start), service.list(start)])

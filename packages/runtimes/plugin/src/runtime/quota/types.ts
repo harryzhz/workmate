@@ -34,6 +34,8 @@ export interface RuntimeSubscriptionQuotaItem {
   readonly key: string
   readonly runtimeId: string
   readonly runtimeName: string
+  /** Built-in product name, independent of local naming overrides. */
+  readonly publicRuntimeName?: string
   readonly profileId?: string
   readonly profileName?: string
   /** 订阅套餐名（如 Pro / Max / Plus / Free / Team），绝不放邮箱 */
@@ -50,6 +52,8 @@ export interface RuntimeSubscriptionQuotaItem {
 }
 
 export interface RuntimeSubscriptionQuotasPayload {
+  /** The directory returned a completed snapshot within its TTL. */
+  readonly cached?: boolean
   /** Present only while a progressive refresh is still running. */
   readonly nextCursor?: string
   readonly invalidated?: boolean

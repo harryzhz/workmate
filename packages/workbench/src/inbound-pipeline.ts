@@ -8,12 +8,14 @@ import {
   isCollabPeerSender,
   isGroupEnabled,
   isPurePoliteClosingText,
+  isUsageCommandMessage,
   normalizeReplyText,
   resolveEffectiveRouterConfig,
   resolvePeerCollabThreadAnchor,
   type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotTransport,
+  type LarkContactRequest,
   type LarkGroupConfig,
   type RecalledLarkMessageEvent,
 } from '@workmate/channel-lark'
@@ -544,7 +546,7 @@ export class InboundPipeline {
           : '达到多智能体协作轮次上限，已停止接力',
       })
     }
-    if (shouldRecordIgnoredGroupContext(msg, reason)) {
+    if (shouldRecordIgnoredGroupContext(msg, reason) && !isUsageCommandMessage(msg)) {
       this.routing.recordIgnoredGroupContext(bot, transport, msg, groupConfig)
     }
     if (shouldAuditIgnoredDecision(msg, reason)) {
@@ -577,8 +579,9 @@ export class InboundPipeline {
     groupConfig: LarkGroupConfig | undefined,
     traceId: string,
   ): Promise<void> {
-    const reply = (text: string) =>
+    const reply = (text: string, request?: LarkContactRequest) =>
       transport.sendReply({
+        ...(request ? { signal: request.signal, httpDeadlineMs: request.deadlineMs } : {}),
         chatId: msg.chatId,
         replyToMessageId: msg.messageId,
         replyMode: decision.replyMode,
@@ -592,7 +595,7 @@ export class InboundPipeline {
         routeKey: decision.routeKey,
         traceId,
         kind: 'command',
-        summary: `/${decision.command.name} ${decision.command.args}`.trim(),
+        summary: decision.command.name === 'usage' ? '/usage' : `/${decision.command.name} ${decision.command.args}`.trim(),
       })
     }
 
@@ -650,6 +653,7 @@ export class InboundPipeline {
         ...(msg.senderUnionId ? { senderUnionId: msg.senderUnionId } : {}),
         senderType: msg.senderType,
         command: decision.command,
+        usageTransport: transport,
         routeKey: decision.routeKey,
         workingDir: decision.workingDir,
         workspaceName: decision.workspaceName,
@@ -699,8 +703,9 @@ export class InboundPipeline {
               },
             }
           : {}),
-        reply: async (text) => {
-          await reply(text)
+        reply: async (text, request) => {
+          const receipt = await reply(text, request)
+          if (request && !receipt?.messageId?.trim()) throw Error('命令提示发送回执未确认')
         },
         replyCard: async (card) => {
           await transport.sendReply({

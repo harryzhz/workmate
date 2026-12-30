@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ExternalRuntimeProfile } from '../../types.js'
+import { BUILTIN_RUNTIMES } from '../config.js'
 import type { ExternalRuntimeDefinition } from '../definition.js'
 import { CompletedQuotaReads, QuotaProbeRun } from './probe-run.js'
 import type {
@@ -126,7 +127,9 @@ export class RuntimeSubscriptionQuotaService {
     }
 
     const cached = this.cached
-    if (!options.refresh && cached && this.now() < cached.generatedAtMs + this.ttlMs) return cached
+    if (!options.refresh && cached && this.now() < cached.generatedAtMs + this.ttlMs) {
+      return progress === 'start' ? { ...cached, cached: true } : cached
+    }
     const run = this.activeRun ?? this.startRun(slots)
     return run.read(options)
   }
@@ -280,10 +283,12 @@ export class RuntimeSubscriptionQuotaService {
       : outcome.status === 'error'
         ? this.lastBySlot.get(slot.key)?.accountKey ?? fallback
         : fallback
+    const publicRuntimeName = BUILTIN_RUNTIMES.find(spec => spec.id === runtime.id)?.displayName
     const identity = {
       key: slot.key,
       runtimeId: runtime.id,
       runtimeName: runtime.displayName,
+      ...(publicRuntimeName ? { publicRuntimeName } : {}),
       ...(profile ? { profileId: profile.id, profileName: profile.name } : {}),
     }
     if (outcome.status === 'ok') {

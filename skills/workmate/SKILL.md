@@ -68,7 +68,7 @@ workmate peer stop --ask-id "<askId>"
 
 ### 4. 历史消息与单条消息读取（`history` / `message`）
 
-本机所有 Bot 发出的 Schema 2.0 卡片均自动持久化回填真实 Markdown（无升级占位盲区）。高频读取推荐加 `--compact` 省 Token：
+本机 Bot 发出的普通 Schema 2.0 卡片会持久化 Markdown 供历史回填。飞书 `/usage` 和 `/usage refresh` 的订阅额度卡仅私聊发送给发起命令的人类管理员，不写入回填记录。高频读取可加 `--compact` 减少输出。
 
 ```bash
 workmate history --limit 30 [--compact]               # 当前话题最近 30 条

@@ -3305,7 +3305,7 @@ describe('Admin CLI defaults, /admin-cli command parsing, and P2P admin exemptio
     }
 
     // Regular text & other slash commands remain ignored when p2pEnabled is false
-    for (const blockedText of ['hello', '/help', '/status']) {
+    for (const blockedText of ['hello', '/help', '/status', '/usage', '/usage refresh']) {
       const blocked = decideLarkRouting(
         p2pDisabledBot,
         createMessage({

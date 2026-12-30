@@ -14,6 +14,7 @@ import {
   type ScheduleTargetContextItem,
 } from './context-reminder.js'
 import {
+  isUsageCommandMessage,
   parseSlashCommand,
   replaceMentionKeysWithNames,
   stripBotMentions,
@@ -1311,7 +1312,7 @@ function routePassiveListener(
   }
 }
 
-export function decideLarkRouting(
+function routeInbound(
   bot: LarkBotConfig,
   msg: InboundLarkMessage,
   runtime: RoutingRuntimeContext,
@@ -1421,4 +1422,25 @@ export function decideLarkRouting(
   if (listenerResult.decision) return listenerResult.decision
 
   return { action: 'ignore', reason: listenerResult.ignoreReason ?? 'no_matching_rule' }
+}
+
+export function decideLarkRouting(
+  bot: LarkBotConfig,
+  msg: InboundLarkMessage,
+  runtime: RoutingRuntimeContext,
+): RoutingDecision {
+  const decision = routeInbound(bot, msg, runtime)
+  // A compatibility default for an incomplete event must never authorize a private read.
+  if (decision.action === 'command' && decision.command.name === 'usage' && (
+    msg.unverifiedEventContext || msg.localBusSynthetic || msg.senderType !== 'user' ||
+    !msg.senderOpenId?.trim() || msg.senderOpenId !== msg.senderOpenId.trim() ||
+    (msg.chatType !== 'group' && msg.chatType !== 'p2p')
+  )) {
+    return { action: 'ignore', reason: 'usage_unverified_context' }
+  }
+  // Unaddressed and peer-origin quota commands must not become agent prompts.
+  if (decision.action === 'agent' && isUsageCommandMessage(msg)) {
+    return { action: 'ignore', reason: 'no_matching_rule' }
+  }
+  return decision
 }

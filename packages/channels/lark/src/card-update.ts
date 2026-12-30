@@ -4,6 +4,8 @@ import { pageRecallScope, type PreviewCardReceipt } from './page-card.js'
 import { matchesCardRecall, type CardRecallScope, type OutboundMessageContentStore } from './outbound-card-content.js'
 
 export interface CardPatchOptions {
+  /** Do not persist sensitive content for chat history backfill. */
+  readonly privateCard?: boolean
   readonly throwOnError?: boolean
   readonly signal?: AbortSignal
   readonly httpDeadlineMs?: number
@@ -24,17 +26,20 @@ export function recallCard(store: OutboundMessageContentStore, id: string, bot: 
   else store.recall(id, bot, chat)
 }
 
-function checkReceipt(result: unknown, id: string, page?: PreviewCardReceipt): void {
+function checkReceipt(result: unknown, id: string, options: CardPatchOptions): void {
+  const page = options.pageReceipt
   if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'code') ||
       !('code' in result) || !Number.isSafeInteger(result.code)) {
     throw new Error('patchMessageCard: 未收到有效业务回执')
   }
   if (result.code === 0) {
     const data = 'data' in result ? result.data : undefined
-    if (!page || data === undefined) return
+    if ((!page && !options.privateCard) || data === undefined) return
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('卡片更新回执格式无效')
-    const expected = { message_id: id, chat_id: page.chatId, root_id: page.rootId,
-      thread_id: page.threadId, parent_id: page.parentId, msg_type: 'interactive', deleted: false }
+    const expected = {
+      message_id: id, msg_type: 'interactive', deleted: false,
+      ...(page ? { chat_id: page.chatId, root_id: page.rootId, thread_id: page.threadId, parent_id: page.parentId } : {}),
+    }
     for (const [key, value] of Object.entries(expected)) {
       if (key in data && Reflect.get(data, key) !== value) throw Error('卡片更新回执与原消息不一致')
     }
@@ -73,10 +78,11 @@ export async function confirmCardPatch(
     signal.addEventListener('abort', onAbort, { once: true })
   })
   try {
-    const result = await Promise.race([replyRequest.run({ signal, deadlineMs }, send), aborted])
+    const request = { signal, deadlineMs, ...(options.privateCard ? { sensitive: true as const } : {}) }
+    const result = await Promise.race([replyRequest.run(request, send), aborted])
     signal.throwIfAborted()
     if (Date.now() >= deadlineMs) throw Error('卡片更新请求已超时')
-    checkReceipt(result, id, options.pageReceipt)
+    checkReceipt(result, id, options)
     if (store.isRecalled(id, scope)) throw Error('卡片更新回执已失效')
     commit()
   } finally {

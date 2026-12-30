@@ -1165,6 +1165,8 @@ export interface LarkMention {
 }
 
 export interface InboundLarkMessage {
+  /** The event did not declare its sender or chat type. Display defaults cannot authorize private reads. */
+  readonly unverifiedEventContext?: true
   /** Internal continuation of a question that was never associated with the current topic. */
   readonly skipTopicTracking?: boolean
   /** Internal only. Verified self-answer for member tools, never a new sender or peer origin. */
@@ -1299,6 +1301,7 @@ export interface ParsedSlashCommand {
     | 'agent'
     | 'auth'
     | 'console'
+    | 'usage'
     | 'admin-cli'
     | 'cot'
     | 'title'

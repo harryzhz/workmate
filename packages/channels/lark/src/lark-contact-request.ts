@@ -10,7 +10,7 @@ export type LarkContactRequest = RequestBudget
 // Generated SDK methods discard extra request options. Scope the HTTP adapter
 // (including a token POST on cache miss) without changing global Axios defaults.
 export const contactRequest = new AsyncLocalStorage<LarkContactRequest>()
-export const replyRequest = new AsyncLocalStorage<RequestBudget>()
+export const replyRequest = new AsyncLocalStorage<RequestBudget & { readonly sensitive?: true }>()
 
 function requestOptions() {
   const contact = contactRequest.getStore()
