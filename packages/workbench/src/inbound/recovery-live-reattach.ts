@@ -1219,6 +1219,7 @@ async function dispatchRecoveredStagedHandoff(input: {
       bot,
       transport,
       msg: turn.inboundMsg,
+      sourceIds: [...peerTurns, turn].map(member => member.messageId),
       decision: { replyMode: turn.replyMode },
       pending: stagedHandoff,
       traceId: turn.traceId || createTraceId(),

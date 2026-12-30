@@ -11,6 +11,7 @@ import {
   type CollabTeamGroupBinding,
   type DiscoveredLarkChat,
   type EffectiveGroupInspection,
+  type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotStatus,
   type LarkGroupConfig,
@@ -21,7 +22,7 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
-import { trackHandoff, type HandoffIdentity } from './storage/topic-handoffs.js'
+import { terminateHandoff, trackHandoff, type HandoffIdentity } from './storage/topic-handoffs.js'
 import { readTopicWork, type TopicKey } from './storage/topic-evidence.js'
 import { revokeUnavailableOrigins, type AppsMessageOrigin } from './apps/message-origin.js'
 import { recallWrites } from './storage/recall-writes.js'
@@ -1328,6 +1329,11 @@ export class LarkBridgeStore {
 
   listEventsByTrace(traceId: string): LarkAuditEvent[] {
     return this.telemetryRepo.listEventsByTrace(traceId)
+  }
+
+  endPeerHandoff(topic: TopicKey, msg: InboundLarkMessage, sender: string): void {
+    const matched = this.db.transaction(() => terminateHandoff(this.db, topic, msg, sender))
+    if (matched) this.notifyTopicWork(topic)
   }
 
   recordPeerCollabEvent(input: RecordPeerCollabEventInput & HandoffIdentity) {

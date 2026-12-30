@@ -103,6 +103,7 @@ export interface PeerHandoffDispatcherDeps {
 }
 
 interface FeishuHandoffInput {
+  readonly sourceIds?: readonly string[]
   readonly sourceAtMs?: number
   readonly bot: LarkBotConfig
   readonly transport: LarkBotTransport
@@ -365,6 +366,7 @@ export async function stageOrDispatchHandoff(
   const finish = input.immediate && scope.canonicalSessionId
     ? deps.getInbound().beginImmediateHandoff(scope.canonicalSessionId) : undefined
   const sentIds = await dispatchFeishuHandoff(deps, {
+    sourceIds: finish?.sourceIds,
     bot: selfBot,
     transport,
     chatId: scope.chatId,
@@ -578,7 +580,7 @@ export async function dispatchStagedHandoff(
     ...(anchor.replyToMessageId ? { replyToMessageId: anchor.replyToMessageId } : {}),
     replyInThread: anchor.replyInThread,
     threadAnchor: anchor.threadAnchor,
-    sourceAtMs: msg.createTimeMs,
+    sourceAtMs: msg.createTimeMs, sourceIds: input.sourceIds ?? [msg.messageId],
     sessionId,
     traceId,
     routeKey: deliveredRouteKey,
@@ -654,7 +656,7 @@ function recordFeishuHandoffEvent(
     kind: 'handoff',
     mode: 'feishu',
     rootId: input.replyToMessageId, targetAppId: input.pending.targetAppId,
-    sourceAtMs: input.sourceAtMs ?? input.pending.stagedAtMs,
+    sourceAtMs: input.sourceAtMs ?? input.pending.stagedAtMs, sourceIds: input.sourceIds,
     fromBotId: input.bot.id,
     ...(input.transport.state?.botOpenId ? { fromOpenId: input.transport.state.botOpenId } : {}),
     ...(input.sessionId ? { fromSessionId: input.sessionId } : {}),

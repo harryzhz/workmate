@@ -400,6 +400,9 @@ export class InboundPipeline {
       )
 
       if (decision.action === 'ignore') {
+        if (decision.reason === 'peer_collab_hop_limit') {
+          this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision.reason)
+        }
         this.handleIgnoredInboundDecision(bot, transport, msg, decision.reason, groupConfig, traceId)
         return
       }
@@ -412,6 +415,7 @@ export class InboundPipeline {
       }
 
       if (decision.trigger === 'peer-collab' && collabSnapshot?.historyIncomplete) {
+        this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision)
         this.handleIgnoredInboundDecision(
           bot,
           transport,
@@ -833,6 +837,7 @@ export class InboundPipeline {
         msg.imageKeys.length === 0 &&
         isPurePoliteClosingText(decision.userText)
       if (canFastSkipPolite) {
+        this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision)
         const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
         this.host.store.recordMetric({
           botId: bot.id,

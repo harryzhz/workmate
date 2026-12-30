@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import {
-  decideLarkRouting, type InboundLarkMessage, type LarkBotTransport, type SendLarkProactiveOptions,
+  decideLarkRouting, parseTriageVerdict, type InboundLarkMessage, type LarkBotTransport, type SendLarkProactiveOptions,
 } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
@@ -706,8 +706,11 @@ describe('remote handoff delivery order', () => {
   const trigger = 'om_handoff'
   const members = ['writer', 'reviewer', 'editor']
 
-  function setup() {
-    const dataDir = makeTempDir()
+  const exits = ['polite', 'triage', 'history', 'hop limit'] as const
+  type Exit = typeof exits[number]
+
+  function setup(exit?: Exit, dataDir = makeTempDir()) {
+    const summary = exit === 'polite' ? '收到，谢谢' : '请复核'
     const { ctx, liveTurns } = createBridgeTestHost()
     const store = new LarkBridgeStore(dataDir)
     const manager = new LarkBridgeManager(ctx, {
@@ -719,12 +722,14 @@ describe('remote handoff delivery order', () => {
       const config = store.upsertBot({
         id, name: id, larkAppId: 'cli_' + id, larkAppSecret: 'sec_test', defaultWorkingDir: dataDir,
         groupAccessMode: 'all_joined', groupSessionMode: 'thread', groupReplyMode: 'new-topic',
+        ...(id === 'reviewer' && exit === 'triage' && { router: { enabled: true, scope: 'all_group' } }),
         useInteractiveCard: false, topicStatusReaction: false, topicChatTabEnabled: true,
       })
       store.upsertGroup({
         botId: id, chatId: thread.chatId, enabled: true,
         collab: {
           enabled: true, coordinatorOpenId: 'ou_writer',
+          ...(id === 'reviewer' && exit === 'hop limit' && { maxHops: 1 }),
           peers: members.filter(peer => peer !== id).map(peer => ({
             name: peer, openId: 'ou_' + peer, localBotId: peer, larkAppId: 'cli_' + peer, allowHandoff: true,
           })),
@@ -733,7 +738,10 @@ describe('remote handoff delivery order', () => {
       const { transport } = makeMockTransport('ou_' + id)
       Object.assign(transport, {
         stop: vi.fn(),
-        async *listPeerCollabHistoryPages() { yield { complete: true, messages: history } },
+        async *listPeerCollabHistoryPages() {
+          if (exit === 'history') yield { complete: false, messages: [] }
+          else yield { complete: true, messages: history }
+        },
       })
       manager.connections.transports.set(id, { config, transport })
     }
@@ -757,8 +765,11 @@ describe('remote handoff delivery order', () => {
       const text: string = JSON.parse(input.content).text
       expect(text).toContain('ou_reviewer')
       const mention = text.replace(/<at [^>]+>[^<]*<\/at>/, '@_user_1')
-      expect(mention).toBe('@_user_1 请复核')
+      expect(mention).toBe('@_user_1 ' + summary)
       const msg = message('reviewer', trigger, 1, mention)
+      if (exit === 'hop limit') {
+        history.push({ ...msg, messageId: 'om_prior', senderOpenId: 'ou_editor', createTimeMs: epoch })
+      }
       history.push(msg)
       outbound.resolve(msg)
       await receipt.promise
@@ -779,7 +790,7 @@ describe('remote handoff delivery order', () => {
         },
       }
     }
-    return { dataDir, manager, store, message, start, receive, outbound, receipt, transport }
+    return { dataDir, manager, store, message, start, receive, outbound, receipt, transport, summary, liveTurns }
   }
 
   function failDelegation(store: LarkBridgeStore) {
@@ -795,13 +806,35 @@ describe('remote handoff delivery order', () => {
     return failure
   }
 
-  function checkResult(store: LarkBridgeStore, turnCount: number, failure: string | null) {
-    const status = failure ? 'failed' : 'done'
-    expect(store.topicRepo.getTopic(key.chatId, key.topicAnchor)).toMatchObject({ status, turnCount })
+  function checkResult(store: LarkBridgeStore, turnCount: number, failure: string | null, exit?: Exit) {
+    const topic = store.topicRepo.getTopic(key.chatId, key.topicAnchor)!
+    if (exit && !failure) expect(['failed', 'unverified']).toContain(topic.status)
+    else expect(topic.status).toBe(failure ? 'failed' : 'done')
+    expect(topic.turnCount).toBe(turnCount)
     expect(store.topicRepo.taskEvidence(key)?.followUpError).toBe(failure)
     expect(store.getStorageStats().tableCounts).toMatchObject({ topic_admissions: 0, topic_delivered_sources: turnCount })
     expect(readTopicWork(store.db, key)).toEqual([])
-    return { status, turnCount }
+    return { status: topic.status, turnCount }
+  }
+
+  function checkPages(manager: LarkBridgeManager, expected: ReturnType<typeof checkResult>) {
+    const owner = taskPage(manager, { view: 'list', limit: 20, offset: 0, offsets: { active: 0, waiting: 0, done: 0 } })
+    const group = manager.topicBoardViewer.buildPublicPayload(key.chatId, 'https://example.org')
+    expect(owner.tasks).toMatchObject([expected])
+    expect(group.items).toMatchObject([expected])
+    expect(group.counts).toEqual(owner.counts)
+  }
+
+  async function dispatch(f: ReturnType<typeof setup>, sessionId: string) {
+    const sending = f.manager.peerCollab.stageOrDispatchHandoff({
+      sessionId, to: 'reviewer', summary: f.summary, immediate: true, enforceCliScope: true,
+    })
+    const handoff = await Promise.race([f.outbound.promise, sending.then(() => { throw Error('Missing mention') })])
+    async function acknowledge() {
+      f.receipt.resolve()
+      expect(await sending).toMatchObject({ dispatched: true, mode: 'feishu', messageIds: [trigger] })
+    }
+    return { handoff, acknowledge }
   }
 
   it.each(['listener', 'sender', 'application', 'recipient', 'context', 'other message', 'replay', 'reservation'] as const)(
@@ -840,20 +873,14 @@ describe('remote handoff delivery order', () => {
 
   describe.each(['before admission', 'before reply', 'after reply'])('sender receipt %s', order => {
     it.each(['existing failure', 'newer reply then failure', 'failure after admission', 'no failure'])('%s', async scenario => {
-      const { dataDir, manager, store, message, start, receive, outbound, receipt, transport } = setup()
+      const f = setup()
+      const { dataDir, manager, store, message, start, receive, receipt, transport } = f
       let failure: string | null = null
       const turnCount = scenario === 'newer reply then failure' ? 3 : 2
       try {
         const writer = await start(message('writer', 'om_request', 0))
         if (scenario === 'existing failure') failure = failDelegation(store)
-        const sending = manager.peerCollab.stageOrDispatchHandoff({
-          sessionId: writer.sessionId, to: 'reviewer', summary: '请复核', immediate: true, enforceCliScope: true,
-        })
-        const handoff = await Promise.race([outbound.promise, sending.then(() => { throw Error('Missing mention') })])
-        async function acknowledge() {
-          receipt.resolve()
-          expect(await sending).toMatchObject({ dispatched: true, mode: 'feishu', messageIds: [trigger] })
-        }
+        const { handoff, acknowledge } = await dispatch(f, writer.sessionId)
         if (scenario === 'newer reply then failure') {
           const other = message('editor', 'om_newer', 2)
           const editor = await start(other)
@@ -882,11 +909,7 @@ describe('remote handoff delivery order', () => {
         expect(store.listPendingTurns()).toEqual([])
         expect.soft(admission).toEqual({ retry_of: null })
         const expected = checkResult(store, turnCount, failure)
-        const owner = taskPage(manager, { view: 'list', limit: 20, offset: 0, offsets: { active: 0, waiting: 0, done: 0 } })
-        const group = manager.topicBoardViewer.buildPublicPayload(key.chatId, 'https://example.org')
-        expect(owner.tasks).toMatchObject([expected])
-        expect(group.items).toMatchObject([expected])
-        expect(group.counts).toEqual(owner.counts)
+        checkPages(manager, expected)
       } finally {
         receipt.resolve()
         await manager.stop()
@@ -898,5 +921,169 @@ describe('remote handoff delivery order', () => {
         checkResult(reopened, turnCount, failure)
       } finally { reopened.close() }
     })
+  })
+
+  function checkPreExecutionExit(store: LarkBridgeStore, exit: Exit) {
+    const audit = store.listEvents(100).filter(event => event.botId === 'reviewer').map(event => event.kind)
+    expect(audit).not.toContain('error')
+    if (exit === 'history' || exit === 'hop limit') {
+      const blocks = store.listPeerCollabEvents({ chatId: key.chatId, kind: 'blocked' })
+      expect(blocks).toMatchObject([{ fromBotId: 'writer', toBotId: 'reviewer', status: 'cancelled' }])
+      expect(blocks[0]!.hopCount).toBe(exit === 'hop limit' ? 1 : undefined)
+    } else {
+      expect(audit.filter(kind => kind === 'silent_skip')).toHaveLength(1)
+      expect(store.listSeenMessages().some(entry => entry.key === 'cli_reviewer:' + trigger)).toBe(true)
+      if (exit === 'polite') {
+        expect(store.listPeerCollabEvents({ chatId: key.chatId, kind: 'handoff' })).toContainEqual(
+          expect.objectContaining({ fromBotId: 'writer', toBotId: 'reviewer', status: 'silenced' }),
+        )
+      }
+    }
+  }
+
+  describe.each(['receipt first', 'receiver first', 'writer finished'])('before execution, %s', order => {
+    describe.each(exits)('%s', exit => {
+      it.each([false, true])('settles only the confirmed target (independent failure=%s)', async failed => {
+        const f = setup(exit)
+        const { manager, store, transport, receive } = f
+        const triage = vi.spyOn(manager.triage, 'evaluate').mockImplementation(async ({ decision, hasActiveWorker }) => {
+          expect(decision.trigger).toBe('peer-collab')
+          const verdict = parseTriageVerdict({
+            trigger: decision.trigger, hasActiveWorker, text: JSON.stringify({ action: 'silent', reason: '无需答复' }),
+          })
+          expect(verdict.action).toBe('silent')
+          return { verdict, durationMs: 1 }
+        })
+        let failure: string | null = null
+        let expected: ReturnType<typeof checkResult>
+        try {
+          const writer = await f.start(f.message('writer', 'om_request', 0))
+          if (failed) failure = failDelegation(store)
+          const { handoff, acknowledge } = await dispatch(f, writer.sessionId)
+          if (order !== 'receiver first') await acknowledge()
+          if (order === 'writer finished') {
+            await writer.reply()
+            expect(manager.inbound.getActiveCount()).toBe(0)
+            expect(store.listPendingTurns()).toEqual([])
+            expect(readTopicWork(store.db, key)).toMatchObject([{ handoff: true }])
+          }
+          await receive(handoff)
+          if (order === 'receiver first') await acknowledge()
+          if (order !== 'writer finished') await writer.reply()
+          expect(triage).toHaveBeenCalledTimes(exit === 'triage' ? 1 : 0)
+          checkPreExecutionExit(store, exit)
+          expected = checkResult(store, 1, failure, exit)
+          checkPages(manager, expected)
+          await receive(handoff)
+          expect(transport('reviewer').sendReply).not.toHaveBeenCalled()
+          expect(transport('writer').sendReply).toHaveBeenCalledOnce()
+          expect(f.liveTurns).toHaveLength(1)
+          expect(manager.inbound.getActiveCount()).toBe(0)
+          expect(store.listPendingTurns()).toEqual([])
+          expect(checkResult(store, 1, failure, exit)).toEqual(expected)
+        } finally {
+          f.receipt.resolve()
+          await manager.stop()
+          store.close()
+        }
+        const reopened = new LarkBridgeStore(f.dataDir)
+        try {
+          reconcileTopicHistory(reopened.db)
+          expect(checkResult(reopened, 1, failure, exit)).toEqual(expected)
+        } finally { reopened.close() }
+      })
+    })
+  })
+
+  describe.each(['before', 'after'])('sender acknowledges %s a polite exit', order => {
+    it.each([
+      'other sender', 'other root', 'old app', 'other trigger', 'other target', 'same target', 'newer reply',
+    ])('only settles the exact handoff and preserves other work (%s)', async kind => {
+      const f = setup('polite')
+      try {
+        const writer = await f.start(f.message('writer', 'om_request', 0))
+        const { handoff, acknowledge } = await dispatch(f, writer.sessionId)
+        if (order === 'before') await acknowledge()
+        let pending = trigger
+        let newerSession: string | undefined
+        if (kind === 'old app') {
+          f.store.upsertBot({ ...f.store.getBot('reviewer')!, larkAppId: 'cli_replaced' })
+        } else if (kind === 'newer reply') {
+          const newer = await f.start(f.message('editor', 'om_newer', 2))
+          newerSession = newer.sessionId
+          await newer.reply()
+        } else if (kind === 'other target' || kind === 'same target') {
+          const to = kind === 'other target' ? 'editor' : 'reviewer'
+          pending = 'om_second'
+          vi.mocked(f.transport('writer').sendProactiveMessage).mockImplementationOnce(async input => {
+            expect(input.content).toContain('ou_' + to)
+            return { ...thread, messageId: pending, larkAppId: 'cli_writer' }
+          })
+          await f.manager.peerCollab.stageOrDispatchHandoff({
+            sessionId: writer.sessionId, to, summary: '请补充', immediate: true, enforceCliScope: true,
+          })
+        }
+        await f.receive({
+          ...handoff,
+          ...(kind === 'other sender' && { senderOpenId: 'ou_editor' }),
+          ...(kind === 'other root' && { rootId: 'om_other' }),
+          ...(kind === 'other trigger' && { messageId: 'om_other' }),
+        })
+        if (order === 'after') await acknowledge()
+        await writer.reply()
+        expect(f.transport('reviewer').sendReply).not.toHaveBeenCalled()
+        if (kind === 'other sender') {
+          expect(f.store.listPeerCollabEvents({ chatId: key.chatId, kind: 'handoff' })).toContainEqual(
+            expect.objectContaining({ fromBotId: 'editor', toBotId: 'reviewer', status: 'silenced' }),
+          )
+        }
+        const topic = f.store.topicRepo.getTopic(key.chatId, key.topicAnchor)
+        if (kind === 'newer reply') {
+          checkPages(f.manager, checkResult(f.store, 2, null))
+          expect(f.store.topicRepo.taskEvidence(key)?.sourceId).toBe('om_newer')
+          expect(topic?.latestSessionId).toBe(newerSession)
+        } else {
+          const open = f.store.db.prepare('SELECT trigger_id FROM topic_handoffs WHERE received = 0').all()
+          expect(open).toEqual([{ trigger_id: pending }])
+          expect(topic?.statusReason).toBe('handoff')
+          checkPages(f.manager, { status: 'active', turnCount: 1 })
+        }
+      } finally {
+        f.receipt.resolve()
+        await f.manager.stop()
+        f.store.close()
+      }
+    })
+  })
+
+  it.each(['history', 'hop limit'] as const)('accepts a valid redelivery after restart when the %s block clears', async exit => {
+    const f = setup(exit)
+    let handoff: InboundLarkMessage
+    try {
+      const writer = await f.start(f.message('writer', 'om_request', 0))
+      const dispatched = await dispatch(f, writer.sessionId)
+      handoff = dispatched.handoff
+      await dispatched.acknowledge()
+      await writer.reply()
+      await f.receive(handoff)
+      expect(f.transport('reviewer').sendReply).not.toHaveBeenCalled()
+      expect(f.store.listPeerCollabEvents({ chatId: key.chatId, kind: 'blocked' })).toHaveLength(1)
+      expect(f.store.listSeenMessages().some(entry => entry.key === handoff.larkAppId + ':' + trigger)).toBe(false)
+    } finally {
+      f.receipt.resolve()
+      await f.manager.stop()
+      f.store.close()
+    }
+    const resumed = setup(undefined, f.dataDir)
+    try {
+      const reviewer = await resumed.start(handoff)
+      await reviewer.reply()
+      await resumed.receive(handoff)
+      expect(resumed.transport('reviewer').sendReply).toHaveBeenCalledOnce()
+      checkPages(resumed.manager, checkResult(resumed.store, 2, null))
+    } finally {
+      await resumed.manager.stop()
+      resumed.store.close()
+    }
   })
 })

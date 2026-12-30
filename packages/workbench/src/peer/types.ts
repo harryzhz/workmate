@@ -42,6 +42,8 @@ export interface PeerCollabInboundSnapshot {
 }
 
 export interface PeerHandoffDispatchInput {
+  /** Topic accounting only. Never changes the channel reply target. */
+  readonly sourceIds?: readonly string[]
   readonly bot: LarkBotConfig
   readonly transport: LarkBotTransport
   readonly msg: InboundLarkMessage

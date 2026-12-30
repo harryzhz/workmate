@@ -43,7 +43,9 @@ import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import { handoffFailure } from '../peer/helpers.js'
-import { settleLiveReply, settleTopicBatch, settleTopicTurn, waitForImmediateHandoffs } from './topic-settlement.js'
+import {
+  settleLiveReply, settleTopicBatch, settleTopicTurn, topicSourceIds, waitForImmediateHandoffs,
+} from './topic-settlement.js'
 import { confirmedReplyId } from './confirmed-reply.js'
 import { FinalReplyError, recordClaimedReplyFailure } from './reply-failure.js'
 import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
@@ -1178,6 +1180,8 @@ export class TurnReplyDelivery {
         bot,
         transport,
         msg: deliveryItem.msg,
+        sourceIds: this.registry.liveTopicMembers(deliveryItem.activeTurn.topicExecution, batchItems)
+          .flatMap(item => topicSourceIds(item.activeTurn)),
         decision: effectiveDecision,
         pending: stagedHandoff,
         traceId: latestItem.traceId,

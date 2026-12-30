@@ -1,6 +1,7 @@
 import {
   buildRouteKey,
   decideLarkRouting,
+  findAllowedCollabHandoffPeer,
   hasConfiguredTierRouting,
   isLarkMessageRecalledError,
   isLarkApiRejection,
@@ -836,12 +837,33 @@ export class TurnRoutingCoordinator {
     return triageSender
   }
 
+  // Called only from the four definitive native peer exits. Neither cancellation
+  // nor a generic ignore is evidence of what happened to a particular dispatch.
+  endPeerHandoff(
+    bot: LarkBotConfig, transport: LarkBotTransport, msg: InboundLarkMessage,
+    group: LarkGroupConfig | undefined, route: AgentDecision | 'peer_collab_hop_limit',
+  ): void {
+    if (!this.host.topics || msg.localBusSynthetic || msg.unverifiedEventContext || !msg.messageId) return
+    if (route !== 'peer_collab_hop_limit' && !routedPeerTrigger(bot, msg, route)) return
+    if (msg.senderType !== 'bot' || msg.chatType !== 'group' || bot.id !== msg.botId || bot.larkAppId !== msg.larkAppId) return
+    if (!msg.botOpenId || transport.state?.botOpenId !== msg.botOpenId ||
+        !msg.mentions.some(m => m.openId === msg.botOpenId)) return
+    if (group?.chatId !== msg.chatId || group.botId !== bot.id) return
+    const peer = findAllowedCollabHandoffPeer(group.collab, msg.senderOpenId)
+    if (!peer) return
+    const sender = peer.localBotId ? this.host.store.getBot(peer.localBotId)
+      : peer.larkAppId && this.host.store.listBots().find(b => b.larkAppId === peer.larkAppId)
+    if (!sender || (peer.larkAppId && peer.larkAppId !== sender.larkAppId)) return
+    this.host.topics.endPeerHandoff(msg, sender.id)
+  }
+
   private recordTriageSilentSkip(
     input: EvaluateAndHandleTriageInput,
     result: TriageEvaluationOutput,
     triageSender: TelemetrySender,
   ): void {
     const { bot, msg, decision, resolvedChatName, traceId } = input
+    this.endPeerHandoff(bot, input.transport, msg, input.groupConfig, decision)
     const silentLatencyMs = Math.max(0, result.durationMs)
     this.host.store.recordMetric({
       botId: bot.id,

@@ -250,6 +250,34 @@ describe('topic lifecycle evidence', () => {
     expect(readTopicWork(store.db)).toEqual([])
   })
 
+  it.each(['before', 'after'])('matches an app-only stop %s the acknowledgement to the sending batch', async order => {
+    const { db, topic } = fixture()
+    const key = topic('root', 'team', 'session')
+    const { TopicRepo } = await import('../src/storage/topic-repo.js')
+    const { trackHandoff, terminateHandoff, hasTerminalHandoff, pendingHandoffTriggers } =
+      await import('../src/storage/topic-handoffs.js')
+    const repo = new TopicRepo(db)
+    const receiver = { senderType: 'bot' as const, botId: 'reviewer', larkAppId: 'cli_review', messageId: 'transfer' }
+    const acknowledge = () => trackHandoff(db, repo, {
+      id: 'dispatch', kind: 'handoff', mode: 'feishu', chatId: key.chatId, threadId: 'omt_root',
+      fromBotId: 'writer', fromSessionId: 'sender-session', triggerMessageId: receiver.messageId,
+      status: 'ok', summary: 'review', createdAtMs: 100,
+    }, { targetAppId: receiver.larkAppId, sourceIds: ['first', 'latest'] })
+    if (order === 'after') acknowledge()
+    expect(terminateHandoff(db, key, receiver, 'other')).toBe(false)
+    expect(terminateHandoff(db, key, { ...receiver, larkAppId: 'cli_other' }, 'writer')).toBe(false)
+    if (order === 'after') expect(pendingHandoffTriggers(db, key, receiver)).toEqual(new Set(['transfer']))
+    expect(terminateHandoff(db, key, receiver, 'writer')).toBe(order === 'after')
+    if (order === 'before') acknowledge()
+    acknowledge()
+    expect(pendingHandoffTriggers(db, key, receiver).size).toBe(0)
+    for (const source of ['first', 'latest']) {
+      expect(hasTerminalHandoff(db, key, source, 'sender-session')).toBe(true)
+      expect(hasTerminalHandoff(db, key, source, 'another-session')).toBe(false)
+    }
+    expect(hasTerminalHandoff(db, key, 'next-turn', 'sender-session')).toBe(false)
+  })
+
   it('bounds early receipts independently and cannot complete on overflow or audit pruning', async () => {
     const { db, topic, status } = fixture()
     const key = topic('root', 'team', 'session')

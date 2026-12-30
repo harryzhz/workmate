@@ -51,7 +51,7 @@ export function beginImmediateHandoff(registry: TurnStateRegistry, sessionId: st
     turn.immediateHandoffs.pending++
     registry.persistActiveTurn(turn)
   }
-  return (result: HandoffOutcome) => {
+  const finish = (result: HandoffOutcome) => {
     for (const turn of turns) {
       const state = turn.immediateHandoffs!
       if (state.result !== 'handoff') state.result = result
@@ -59,6 +59,12 @@ export function beginImmediateHandoff(registry: TurnStateRegistry, sessionId: st
       registry.persistActiveTurn(turn)
     }
   }
+  return Object.assign(finish, { sourceIds: turns.flatMap(topicSourceIds) })
+}
+
+export function topicSourceIds(turn: ActiveTurnRecord): string[] {
+  const batch = turn.topicExecution?.currentSources?.()
+  return batch ? batch.map(source => source.messageId) : [turn.messageId]
 }
 
 function combineHandoffs(dispatches: readonly (HandoffOutcome | undefined)[]): HandoffOutcome | undefined {

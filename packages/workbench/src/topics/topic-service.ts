@@ -24,7 +24,7 @@ import type { TopicInteraction } from '../approval-policy.js'
 import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
 import { classifyTopic, type TaskOutcome } from './topic-lifecycle.js'
 import { readTopicWork, type TopicKey } from '../storage/topic-evidence.js'
-import { pendingHandoffTriggers, receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
+import { hasTerminalHandoff, pendingHandoffTriggers, receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
 import { TopicExecutions, type ExecutionResult, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import {
   admitTurn, captureAdmissions, deliveredMessageIds, findAdmission, isLater, latestMember,
@@ -507,6 +507,21 @@ export class TopicService {
     return captureAdmissions(this.host.store.db, turns)
   }
 
+  /** A definite pre-execution exit neither creates a task nor claims a reply. */
+  endPeerHandoff(msg: InboundLarkMessage, sender: string): void {
+    if (this.disposed || this.host.isDisposed?.() || !sender || sender === msg.botId) return
+    const { db, topicRepo } = this.host.store
+    if (this.host.store.getBot(msg.botId)?.larkAppId !== msg.larkAppId) return
+    const anchor = resolveCanonicalTopicAnchor(msg)
+    const topic = anchor && topicRepo.resolveTopic(msg.chatId, anchor)
+    if (!topic || topic.closedAtMs != null || isStaleTopicMessage(topic, msg)) return
+    if (msg.threadId && topic.threadId && msg.threadId !== topic.threadId) return
+    if (msg.rootId && topic.rootMessageId && msg.rootId !== topic.rootMessageId) return
+    if (this.executions.receiving(topic, msg).has(msg.messageId) ||
+        deliveredMessageIds(db, topic, msg).has(msg.messageId)) return
+    this.host.store.endPeerHandoff(topic, msg, sender)
+  }
+
   /** Only admitted turns reach this point. Route discovery alone creates no task. */
   beginExecution(input: {
     readonly msg: InboundLarkMessage
@@ -644,6 +659,9 @@ export class TopicService {
     if (result?.position && isLater(previous?.position, result.position)) {
       result = undefined
       outcome = undefined
+    }
+    if (outcome === 'handoff' && result && hasTerminalHandoff(db, topic, result.source.messageId, result.sessionId)) {
+      outcome = 'silent'
     }
     // A successful answer may retire only a failure that existed when that retry began.
     const retrySucceeded = outcome === 'delivered' && result?.retryOf === previous?.followUpError
