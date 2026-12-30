@@ -199,7 +199,8 @@ export async function cancelTurnsByUserRequest(
   const cotCloseTasks: Array<Promise<void>> = []
   if (knownSessionId) targetSessionIds.add(knownSessionId)
 
-  let cancelledTurns = 0
+  let cancelledTurns = host.appsAnswers?.jobs?.cancel(candidate =>
+    matchesExactTarget(candidate, request, routeKeys, knownSessionId)) ?? 0
   let closedCotBubbles = 0
 
   for (const turn of matchedTurns) {

@@ -1,5 +1,5 @@
-import { finishPage } from '../live/preview-turn.js'
-import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
+import { finishApps } from '../apps/preview-turn.js'
+import { isExplicitApps, isPinnedApps, sameAppsRecipient } from '../apps/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
@@ -84,7 +84,7 @@ interface RunLiveTurnReattachInput {
 }
 
 interface DeliverRecoveredCompletedTurnInput {
-  readonly pageDetected?: boolean
+  readonly appsDetected?: boolean
   readonly targets?: RecoveredReplyTargets
   readonly bot: LarkBotConfig | undefined
   readonly transport: LarkBotTransport
@@ -208,8 +208,8 @@ function buildReattachBatchItems(
       inboundMsg: mMsg,
       mergedInput: member.inboundMsg?.mergedInput,
       replayMentionIds: replayMentionIds(member),
-      pageDelivery: member.inboundMsg?.pageDelivery,
-      silenceForbidden: isExplicitPage(member.inboundMsg?.pageDelivery?.mode),
+      appsDelivery: member.inboundMsg?.appsDelivery,
+      silenceForbidden: isExplicitApps(member.inboundMsg?.appsDelivery?.mode),
       ...(member.senderName ? { senderName: member.senderName } : {}),
       cancelController: mCancelController,
       ...(member.handoffTurns ? { handoffTurns: member.handoffTurns } : {}),
@@ -296,7 +296,7 @@ function prepareReattachContext(
       bi.msg.messageId,
       bi.cancelController,
       {
-        pageTurn: bi.activeTurn,
+        appsTurn: bi.activeTurn,
         humanThreadMention: boundDecision.sessionMode === 'thread' && isHumanThreadMention(bi.msg, bi.activeTurn.trigger),
         replayMentionIds: bi.activeTurn.replayMentionIds,
         sessionId,
@@ -365,7 +365,7 @@ async function adoptOrCloseBatchCot(
   const { boundDecision, batchItems, latestItem, envelope, isBatchCancelled } = prepared
   // Adopt the existing open CoT bubble across a lossless hot-reload swap so Feishu
   // keeps streaming inside the same bubble instead of marking it `Task failed`.
-  const cotEligible = !latestItem.activeTurn.pageDelivery?.early && isEligibleForNativeCot(boundDecision)
+  const cotEligible = !latestItem.activeTurn.appsDelivery?.early && isEligibleForNativeCot(boundDecision)
   const adoptedCot = cotEligible ? selectAdoptedBatchCot(registry, batchItems, latestItem) : undefined
 
   const orphanCotMembers = batchItems
@@ -458,12 +458,12 @@ async function reattachAndCollectLiveTurn(
   return { result, execStartedMs }
 }
 
-// A pinned page always has one recipient. Never replay the pre-reattach
+// A pinned apps always has one recipient. Never replay the pre-reattach
 // snapshot after cancellation while waiting for a slot or closing progress.
-function settleRecalledPage(registry: TurnStateRegistry, prepared: PreparedReattachContext) {
+function settleRecalledApps(registry: TurnStateRegistry, prepared: PreparedReattachContext) {
   const turn = prepared.latestItem.activeTurn
-  if (!isPinnedPage(turn.pageDelivery) || !registry.isPageTurnRecalled(turn)) return false
-  registry.settleRecalledTurn(turn, '原消息已撤回，已取消交互页恢复')
+  if (!isPinnedApps(turn.appsDelivery) || !registry.isAppsTurnRecalled(turn)) return false
+  registry.settleRecalledTurn(turn, '原消息已撤回，已取消Apps恢复')
   return true
 }
 
@@ -490,7 +490,7 @@ async function handleReattachNotFound(
     notice: canReplay ? '未匹配到运行中会话，已切回恢复流程' : '本轮执行因服务重载中断',
   })
 
-  if (settleRecalledPage(registry, prepared)) return
+  if (settleRecalledApps(registry, prepared)) return
   callbacks.onMarkFellBackToReplay()
   for (const bi of batchItems) {
     transitionTurnLifecycle(bi.activeTurn, 'suspended_reload', { settle: true })
@@ -672,12 +672,12 @@ export async function runLiveTurnReattach(
   try {
     releaseTurnSlot = await host.sessions.acquireTurnSlot(
       sessionId,
-      isPinnedPage(lead.inboundMsg?.pageDelivery)
+      isPinnedApps(lead.inboundMsg?.appsDelivery)
         ? AbortSignal.any([host.shutdownSignal, prepared.linkedCancel.signal])
         : host.shutdownSignal,
       () => host.isDisposed(),
     )
-    if (settleRecalledPage(registry, prepared)) return
+    if (settleRecalledApps(registry, prepared)) return
     if (!releaseTurnSlot) {
       prepared.batchItems.forEach((bi) => {
         registry.suspendSingleTurnForRestart(bi.activeTurn, Date.now(), { preserveLiveAgents: true })
@@ -786,8 +786,8 @@ function resolveRecoveredTurnPlan(input: {
   const priorMidTurnCount =
     (turn.intermediateSentCount ?? 0) +
     peerTurns.reduce((sum, peer) => sum + (peer.intermediateSentCount ?? 0), 0)
-  const pageMode = turn.inboundMsg?.pageDelivery?.mode
-  const allowSilentTurn = !isExplicitPage(pageMode) && canSilenceTurnBatch([turn, ...peerTurns])
+  const appsMode = turn.inboundMsg?.appsDelivery?.mode
+  const allowSilentTurn = !isExplicitApps(appsMode) && canSilenceTurnBatch([turn, ...peerTurns])
   const effectiveSilencedByTool = silencedByTool && allowSilentTurn
   const effectiveCleanMissedReplies = effectiveSilencedByTool ? [] : cleanMissedReplies
   const interceptedSilentSentinel =
@@ -899,7 +899,7 @@ export function createRecoveredReplyTargets(
   lead: LarkPendingTurn,
   entries: readonly { member: LarkPendingTurn; signal?: AbortSignal }[],
   isDisposed: () => boolean,
-  pageDetected = false,
+  appsDetected = false,
 ): RecoveredReplyTargets {
   // Keep the same backoff and retry budget while any eligible destination remains.
   const batch = new AbortController()
@@ -908,19 +908,19 @@ export function createRecoveredReplyTargets(
     remaining.delete(turn.messageId)
     if (!remaining.size) batch.abort()
   }
-  const pinned = entries.filter(({ member }) => isPinnedPage(member.inboundMsg?.pageDelivery))
-  const textOnly = entries.some(({ member }) => member.inboundMsg?.pageDelivery?.mode === 'batch-text')
-  const page = lead.inboundMsg?.pageDelivery || pageDetected || textOnly ? lead : pinned[0]?.member
+  const pinned = entries.filter(({ member }) => isPinnedApps(member.inboundMsg?.appsDelivery))
+  const textOnly = entries.some(({ member }) => member.inboundMsg?.appsDelivery?.mode === 'batch-text')
+  const apps = lead.inboundMsg?.appsDelivery || appsDetected || textOnly ? lead : pinned[0]?.member
   const conflict = pinned.length > 1 || (textOnly && pinned.length > 0)
   for (const { member, signal } of entries) {
-    if (conflict || (page && member.id !== page.id)) continue
+    if (conflict || (apps && member.id !== apps.id)) continue
     if (signal?.aborted || !sameRecoveredReplyScope(lead, member)) continue
     remaining.set(member.messageId, member)
     signal?.addEventListener('abort', () => exclude(member), { once: true, signal: batch.signal })
   }
   return {
     // A sibling may be the only row persisted before shutdown. Keep its restriction after filtering.
-    protectedReply: !!page,
+    protectedReply: !!apps,
     signal: batch.signal,
     survivors: () => isDisposed() ? [] : [...remaining.values()],
     reject: exclude,
@@ -994,16 +994,16 @@ async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, i
 
 // A completed turn can be recovered from public text alone. Never mint a new
 // capability from that text or redirect the answer to a surviving batch peer.
-async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInput,
+async function recoverAppsReply(turn: LarkPendingTurn, input: RecoveredReplyInput,
   hydrator: InboundPayloadHydrator): Promise<RecoveredTurnDeliveryResult | undefined> {
   const { host, plan, targets, topicTitle, transport, bot } = input
   const msg = turn.inboundMsg
-  if (!msg || !bot || !plan.cardBot || !turn.sessionId || !samePageRecipient(turn, bot, msg, turn.replyMode)) return
-  const original = msg.pageDelivery
+  if (!msg || !bot || !plan.cardBot || !turn.sessionId || !sameAppsRecipient(turn, bot, msg, turn.replyMode)) return
+  const original = msg.appsDelivery
   const text = [...plan.effectiveCleanMissedReplies, plan.normalized].filter(Boolean).join('\n\n') ||
-    '没有收到完整回答，请用 /page 重试。'
+    '没有收到完整回答，请用 /apps 重试。'
   const cancelled = () => targets.survivors().at(-1)?.id !== turn.id ||
-    !samePageRecipient(turn, host.store.getBot(turn.botId), msg, turn.replyMode) ||
+    !sameAppsRecipient(turn, host.store.getBot(turn.botId), msg, turn.replyMode) ||
     !!host.store.outboundCardRepo?.isRecalled(turn.messageId, {
       chatId: turn.chatId, botId: msg.chatType === 'p2p' ? turn.botId : undefined,
     })
@@ -1011,8 +1011,8 @@ async function recoverPageReply(turn: LarkPendingTurn, input: RecoveredReplyInpu
   const modelLabel = plan.cardBot.replyFooterEnabled && plan.cardBot.replyFooterModel && original
     ? await formatReplyModelLabel(host, original) : undefined
   try {
-    const result = await finishPage({
-      msg, turnId: turn.id, session: turn.sessionId, transport, service: host.liveAnswers, replyMode: turn.replyMode,
+    const result = await finishApps({
+      msg, turnId: turn.id, session: turn.sessionId, transport, service: host.appsAnswers, replyMode: turn.replyMode,
       useCard: plan.useCard, footer: { bot: plan.cardBot, topicTitle, modelLabel }, text,
       empty: original?.mode === 'empty', recoveredText: true, cancelled,
       signal: AbortSignal.any([targets.signal, host.shutdownSignal]),
@@ -1287,7 +1287,7 @@ export async function deliverRecoveredCompletedTurn(
 ): Promise<void> {
   const targets = input.targets ?? createRecoveredReplyTargets(
     input.turn, [...(input.peerTurns ?? []), input.turn].map(member => ({ member })), () => host.isDisposed(),
-    input.pageDetected,
+    input.appsDetected,
   )
   const { survivors } = targets
   const members = survivors()
@@ -1368,8 +1368,8 @@ async function settleRecoveredTurn(
       : undefined
 
   const reply = { host, bot, transport, plan, targets, topicTitle }
-  const delivered = targets.protectedReply || input.pageDetected
-    ? await recoverPageReply(turn, reply, hydrator)
+  const delivered = targets.protectedReply || input.appsDetected
+    ? await recoverAppsReply(turn, reply, hydrator)
     : await deliverRecoveredTurnReplies(reply)
   if (!delivered) return 'stopped'
   // A late success from the platform must not revive a stopped or recalled turn.

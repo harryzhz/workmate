@@ -1,4 +1,4 @@
-import { publicReply, trimReplyEdges } from '@workmate/live'
+import { publicReply, trimReplyEdges } from '@workmate/apps'
 
 export const SILENT_REPLY_SENTINEL = '<no_reply/>'
 

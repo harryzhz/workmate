@@ -897,21 +897,21 @@ export class LarkBridgeStore {
     return false
   }
 
-  retirePageTurn(id: string): void {
+  retireAppsTurn(id: string): void {
     // Never queue a pre-registration event or an already claimed delivery.
     if (this.recallWrites.previews.withdrawn(id)) return this.recallWrites.previews.flush()
     if (this.runtimeRepo.hasPendingTurn(id)) this.recallWrites.pending_turns.apply([id])
   }
 
-  recallPendingPages(confirmed: readonly string[], undecided: readonly string[]): void {
+  recallPendingApps(confirmed: readonly string[], undecided: readonly string[]): void {
     if (confirmed.length) this.recallWrites.pending_turns.apply(confirmed)
     if (undecided.length) this.recallWrites.source.apply(undecided)
   }
 
-  pendingPageSourceRecalled(id: string): boolean {
+  pendingAppsSourceRecalled(id: string): boolean {
     if (this.recallWrites.previews.withdrawn(id) || this.recallWrites.pending_turns.has(id) ||
         this.recallWrites.source.has(id)) return true
-    return this.runtimeRepo.pendingPageSourceRecalled(id)
+    return this.runtimeRepo.pendingAppsSourceRecalled(id)
   }
 
   deletePendingTurn(id: string): boolean {

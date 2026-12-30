@@ -37,10 +37,10 @@ const workspaceAliasPlugin = {
       ['@workmate/brand/client', brandClientEntry],
       ['@workmate/channel-lark', channelLarkEntry],
       ['@workmate/errors', resolve(repoRoot, 'packages/errors/src/index.ts')],
-      ['@workmate/live/stream-page', resolve(repoRoot, 'packages/live/src/stream-page.ts')],
-      ['@workmate/live/page-privacy', resolve(repoRoot, 'packages/live/src/page-privacy.ts')],
-      ['@workmate/live/sandbox', resolve(repoRoot, 'packages/live/src/sandbox.ts')],
-      ['@workmate/live', resolve(repoRoot, 'packages/live/src/index.ts')],
+      ['@workmate/apps/stream-apps', resolve(repoRoot, 'packages/apps/src/stream-apps.ts')],
+      ['@workmate/apps/apps-privacy', resolve(repoRoot, 'packages/apps/src/apps-privacy.ts')],
+      ['@workmate/apps/sandbox', resolve(repoRoot, 'packages/apps/src/sandbox.ts')],
+      ['@workmate/apps', resolve(repoRoot, 'packages/apps/src/index.ts')],
       ['@workmate/workbench/db-cli', dbCliEntry],
       ['@workmate/runtime-shared-stdio', sharedStdioEntry],
       ['@workmate/runtime-codex', codexEntry],
@@ -64,8 +64,8 @@ export async function buildWorkmateRootBundle() {
   mkdirSync(distDir, { recursive: true })
 
   await build({
-    entryPoints: [resolve(repoRoot, 'packages/ui/src/live/page.tsx')],
-    outfile: resolve(distDir, 'live-page.js'),
+    entryPoints: [resolve(repoRoot, 'packages/ui/src/apps/apps.tsx')],
+    outfile: resolve(distDir, 'apps.js'),
     bundle: true, format: 'iife', platform: 'browser', target: ['es2022'],
     minify: true, jsx: 'automatic', plugins: [workspaceAliasPlugin],
   })

@@ -1,9 +1,9 @@
-import { redactSecretsAndPiiPreservingWhitespace } from '@workmate/live/page-privacy'
+import { redactSecretsAndPiiPreservingWhitespace } from '@workmate/apps/apps-privacy'
 import { formatMarkdownForLarkCard } from './markdown.js'
 import type { LarkReminderItem } from './proactive.js'
 import { formatCardReplyFooterMarkdown, resolveReplyFooterParts } from './reply-footer.js'
 import { trimInvisibleText } from './reply-text.js'
-import { pageButton, type PageEntry } from './page-entry.js'
+import { appsButton, type AppsEntry } from './apps-entry.js'
 import type { ReplyFooterOptions } from './reply-footer.js'
 
 export type LarkCardWidthMode = 'default' | 'compact' | 'fill'
@@ -18,11 +18,11 @@ function buildCardConfig(widthMode: LarkCardWidthMode): Record<string, unknown> 
   }
 }
 
-export function buildPagePreviewCard(entry: PageEntry) {
+export function buildAppsPreviewCard(entry: AppsEntry) {
   return {
     schema: '2.0',
     config: { ...buildCardConfig('fill'), enable_forward: false },
-    body: { elements: [pageButton(entry, 'preview')] },
+    body: { elements: [appsButton(entry, 'preview')] },
   }
 }
 
@@ -35,7 +35,7 @@ export interface ReplyCardImage {
 export interface ReplyCardOptions extends ReplyFooterOptions {
   readonly title?: string
   readonly markdown: string
-  readonly page?: PageEntry
+  readonly apps?: AppsEntry
   readonly template?: 'blue' | 'green' | 'orange' | 'red' | 'grey'
   readonly images?: readonly ReplyCardImage[]
 }
@@ -102,8 +102,8 @@ export function buildReplyCard(options: ReplyCardOptions): Record<string, unknow
     options.images,
   )
 
-  if (options.page) elements.push(pageButton(options.page))
-  const footerParts = resolveReplyFooterParts(options.page ? { ...options, sessionUrl: undefined } : options)
+  if (options.apps) elements.push(appsButton(options.apps))
+  const footerParts = resolveReplyFooterParts(options.apps ? { ...options, sessionUrl: undefined } : options)
   if (footerParts) {
     elements.push({ tag: 'hr' })
     elements.push({

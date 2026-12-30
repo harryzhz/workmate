@@ -141,26 +141,27 @@ async function startMockServer(
 }
 
 describe('CLI UX, declarative flag spec, offline help, and compact outputs', () => {
-  it('preflights a complete reply offline and returns only safe diagnostics', async () => {
+  it('preflights Apps source offline and returns only safe diagnostics', async () => {
     const env = { WORKMATE_DATA_DIR: makeTempDir() }
-    const run = (input: string) => runCliWithStdin(['page', 'check'], env, input)
-    const page = (source: string) => ['公开摘要', '```workmate-page', source, '```'].join('\n')
+    const run = (input: string) => runCliWithStdin(['apps', 'check'], env, input)
     const source = '<button>选择</button><script>document.querySelector("button").onclick=e=>e.target.textContent="变化"</script>'
     for (const [input, reason] of [
-      ['公开摘要', 'missing'], [page(source).slice(0, -3), 'incomplete'],
-      [page(source) + '\n' + page(source), 'multiple'], [page('<main></main>'), 'empty'],
-      [page('<button>选择</button>'), 'inactive'], [page('<p>launchToken</p>' + source), 'privacy'],
-      [page('<button>选择</button><script>const x=</script>'), 'syntax'],
-      [page('<iframe></iframe>' + source), 'unsafe'], ['字'.repeat(45000), 'oversize'],
+      ['公开摘要', 'syntax'], [['公开摘要', '```workmate-page', source, '```'].join('\n'), 'syntax'],
+      ['<main></main>', 'empty'], ['<button>选择</button>', 'inactive'],
+      ['<p>launchToken</p>' + source, 'privacy'], ['<button>选择</button><script>const x=</script>', 'syntax'],
+      ['<iframe></iframe>' + source, 'unsafe'], ['字'.repeat(18000), 'oversize'],
     ] as const) {
       const result = await run(input)
       expect(result.exitCode).toBe(1)
       expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, reason, hint: expect.any(String) })
       expect(result.stdout + result.stderr).not.toMatch(/公开摘要|launchToken|<script>|<button>|变化/)
     }
-    const accepted = await run(page('<style>/* note */button{padding:1em}</style>' + source))
+    const accepted = await run('<style>/* note */button{padding:1em}</style>' + source)
     expect(accepted.exitCode).toBe(0)
     expect(JSON.parse(accepted.stdout)).toEqual({ ok: true, repairs: ['style-comment'] })
+    const retired = await runCliWithStdin(['page', 'check'], env, source)
+    expect(retired.exitCode).not.toBe(0)
+    expect(retired.stdout + retired.stderr).not.toContain('变化')
     expect(readdirSync(env.WORKMATE_DATA_DIR)).toEqual([])
   }, 30000)
 

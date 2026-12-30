@@ -67,7 +67,7 @@ export {
   buildReminderNoticeCard,
   buildReminderStatusCard,
   buildReplyCard,
-  buildPagePreviewCard,
+  buildAppsPreviewCard,
   redactSecretsAndPii,
   redactSecretsAndPiiPreservingWhitespace,
   sanitizeApprovalReasonForCard,
@@ -637,7 +637,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
-  resolveEffectiveLiveEnabled,
+  resolveEffectiveAppsEnabled,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,
@@ -700,6 +700,6 @@ export {
 } from './types.js'
 export { escapeXmlAttr, unescapeXmlAttr } from './xml-attr.js'
 
-export { previewCardHash, type PreviewCardReceipt, type PageCardCheck } from './page-card.js'
-export { pageLinks, type PageEntry } from './page-entry.js'
-export { liveReplyParts, liveReplyText, pageFooter } from './live-post.js'
+export { previewCardHash, type PreviewCardReceipt, type AppsCardCheck } from './apps-card.js'
+export { appsLinks, type AppsEntry } from './apps-entry.js'
+export { appsReplyParts, appsReplyText, appsFooter } from './apps-post.js'

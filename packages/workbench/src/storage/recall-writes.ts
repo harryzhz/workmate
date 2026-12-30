@@ -3,11 +3,11 @@ import { RecallWriteRetry } from './recall-write-retry.js'
 import { PreviewReceiptWrites } from './preview-receipts.js'
 
 const queries = {
-  live_answers: 'DELETE FROM live_answers WHERE id IN (SELECT value FROM json_each(?))',
+  apps_answers: 'DELETE FROM apps_answers WHERE id IN (SELECT value FROM json_each(?))',
   pending_turns: 'DELETE FROM pending_turns WHERE id IN (SELECT value FROM json_each(?))',
   // Natural questions may still receive an ordinary reply. Persist the
   // restriction without deleting the question until its answer is known.
-  source: `UPDATE pending_turns SET inbound_msg_json = json_set(inbound_msg_json, '$.pageSourceRecalled', json('true'))
+  source: `UPDATE pending_turns SET inbound_msg_json = json_set(inbound_msg_json, '$.appsSourceRecalled', json('true'))
     WHERE id IN (SELECT value FROM json_each(?)) AND json_valid(inbound_msg_json)`,
 }
 type Operation = keyof typeof queries
@@ -19,7 +19,7 @@ export function recallWrites(db: BridgeDatabase) {
   let writes = queues.get(db)
   if (!writes) {
     writes = {
-      live_answers: new RecallWriteQueue(db, 'live_answers'),
+      apps_answers: new RecallWriteQueue(db, 'apps_answers'),
       pending_turns: new RecallWriteQueue(db, 'pending_turns'),
       source: new RecallWriteQueue(db, 'source'),
       previews: new PreviewReceiptWrites(db),
@@ -38,7 +38,7 @@ class RecallWriteQueue {
       if (!this.ids.size || !db.isOpen) return
       db.prepare(queries[operation]).run(JSON.stringify([...this.ids]))
       this.ids.clear()
-    }, '交互页撤回清理暂未写入，已保留撤回决定并安排重试')
+    }, 'Apps撤回清理暂未写入，已保留撤回决定并安排重试')
   }
 
   close() { this.retry.close() }

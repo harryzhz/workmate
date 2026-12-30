@@ -74,7 +74,7 @@ describe('WorkMate install scripts & release plan', () => {
       expect(git('diff', '--cached', '--name-only')).toBe('')
       plan('--stage-manifests', '--tag', 'v0.1.1')
       expect(git('diff', '--cached', '--name-only').split('\n')).toEqual([...VERSIONED_PACKAGE_PATHS].sort())
-      expect(JSON.parse(git('show', ':packages/live/package.json')).version).toBe('0.1.1')
+      expect(JSON.parse(git('show', ':packages/apps/package.json')).version).toBe('0.1.1')
       expect(readFileSync(RELEASE_WORKFLOW, 'utf8')).toContain('node scripts/release-plan.mjs --stage-manifests --tag "$RELEASE_TAG"')
     } finally {
       rmSync(dir, { recursive: true, force: true })

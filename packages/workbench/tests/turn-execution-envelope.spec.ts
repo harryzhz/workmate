@@ -81,6 +81,23 @@ function makeBatchItem(overrides: {
 }
 
 describe('turn-execution-envelope & lifecycle invariants', () => {
+  it.each(['explicit', 'empty'] as const)('keeps the %s Apps prose turn tool-free through steer and reattach', mode => {
+    const item = makeBatchItem({ id: 'apps' })
+    const restricted = { ...item, activeTurn: { ...item.activeTurn, appsDelivery: { mode } } }
+    const other = makeBatchItem({ id: 'other' })
+    const context = (batchItems: BatchTurnItemLike[]) => assembleBatchExecutionEnvelope({
+      bot: TEST_BOT, batchItems, latestItem: batchItems.at(-1)!, effectiveDecision: item.decision,
+    }).executingTurnCtx
+    const turn = context([restricted])
+    expect(turn.appsTextOnly).toBe(true)
+    const { tainted, restoreOn } = taintExecutingTurnContextForSteer(turn, makeMsg())
+    expect(tainted.appsTextOnly).toBe(true)
+    expect(restoreOn(tainted).appsTextOnly).toBe(true)
+    expect(context([restricted, other]).appsTextOnly).toBe(true)
+    expect(context([other]).appsTextOnly).toBeUndefined()
+    expect(context([{ ...item, activeTurn: { ...item.activeTurn, appsDelivery: { mode: 'batch-text' } } }]).appsTextOnly).toBeUndefined()
+  })
+
   it('merges coalesced batch decisions preserving non-silent mention trigger and unioned CoT', () => {
     const first = makeBatchItem({
       id: 't1',

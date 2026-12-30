@@ -77,7 +77,7 @@ const TOP_HELP = `workmate — WorkMate 数字伙伴控制台统一 CLI
   workmate schedule <list|create|update|delete|bind|unbind|run|history|clear-ended>
   workmate worktree <create|list>
   workmate workday [YYYY-MM-DD] [--next]
-  workmate page check < reply.md
+  workmate apps check < app.html
   workmate db <status|migrate|verify|backup|export|rollback|compact>
   workmate lifecycle <status|drain|resume-intake>
   workmate plugin <status|check|update|force-drain>

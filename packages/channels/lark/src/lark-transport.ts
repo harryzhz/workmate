@@ -1,5 +1,5 @@
-import { matchesPageBot, pageCardReceipt, type PageCardCheck } from './page-card.js'
-import { pageReceiptScope } from './page-entry.js'
+import { matchesAppsBot, appsCardReceipt, type AppsCardCheck } from './apps-card.js'
+import { appsReceiptScope } from './apps-entry.js'
 import { Readable } from 'node:stream'
 import * as lark from '@larksuiteoapi/node-sdk'
 import { publicMessageBody, stripCapabilityLinks } from './capability-links.js'
@@ -187,8 +187,8 @@ function serializeReplyContent(payload: LarkReplyContent | undefined) {
 }
 
 export interface SendLarkReplyOptions extends LarkReplyContent {
-  /** Require the sending application and the platform's chat receipt for a shared page. */
-  readonly pageAppId?: string
+  /** Require the sending application and the platform's chat receipt for a shared Apps response. */
+  readonly appsAppId?: string
   /** Each SDK call starts a new attempt. Only an explicit rejection makes it safe to resend. */
   readonly onAttemptState?: (state: 'attempted' | 'rejected') => void
   /** Cancels pending attempts, including the rate-limit wait. */
@@ -1258,8 +1258,8 @@ export class LarkBotTransport {
   }
 
   async sendReply(options: SendLarkReplyOptions): Promise<SendLarkReplyResult> {
-    if (options.pageAppId !== undefined && (!options.pageAppId || options.pageAppId !== this.bot.larkAppId)) {
-      throw Error('交互页发送应用不匹配')
+    if (options.appsAppId !== undefined && (!options.appsAppId || options.appsAppId !== this.bot.larkAppId)) {
+      throw Error('Apps 发送应用不匹配')
     }
     const initial = serializeReplyContent(options)
     if (!initial) {
@@ -1293,7 +1293,7 @@ export class LarkBotTransport {
               data: { receive_id: options.chatId, msg_type: msgType, content },
             })
         assertLarkApiResponseOk(res, 'sendReply')
-        if (options.pageAppId && res?.code !== 0) throw Error('交互页发送回执未确认')
+        if (options.appsAppId && res?.code !== 0) throw Error('Apps 发送回执未确认')
       } catch (err) {
         if (options.onAttemptState && ((typeof res?.code === 'number' && res.code !== 0) || isLarkApiRejection(err))) {
           options.onAttemptState('rejected')
@@ -1303,7 +1303,7 @@ export class LarkBotTransport {
       const data = (
         res as { data?: { message_id?: string; root_id?: string; thread_id?: string } }
       )?.data
-      const scope = options.pageAppId ? pageReceiptScope(res?.data, this.bot.larkAppId, options.chatId,
+      const scope = options.appsAppId ? appsReceiptScope(res?.data, this.bot.larkAppId, options.chatId,
         options.replyMode === 'chat' ? undefined : replyToMessageId) : undefined
       this.recordSentMessageId(data?.message_id)
       if (msgType === 'interactive') {
@@ -1359,8 +1359,8 @@ export class LarkBotTransport {
     catch { this.log('error', '撤回卡片的缓存标记写入失败') }
   }
 
-  async pageCardReceipt(query: PageCardCheck) {
-    const result = await pageCardReceipt(this.client, this.bot, this.botOpenId, query, this.outboundMessageStore)
+  async appsCardReceipt(query: AppsCardCheck) {
+    const result = await appsCardReceipt(this.client, this.bot, this.botOpenId, query, this.outboundMessageStore)
     if (result && query.action === 'retire') {
       this.invalidateCard(result.messageId!, result.chatId!, 'confirmed-delete')
     } else if (result && 'card' in query) {
@@ -1375,8 +1375,8 @@ export class LarkBotTransport {
     options: CardPatchOptions = {},
   ): Promise<void> {
     try {
-      const receipt = options.pageReceipt
-      if (receipt && (receipt.messageId !== messageId || !matchesPageBot(receipt, this.bot))) {
+      const receipt = options.appsReceipt
+      if (receipt && (receipt.messageId !== messageId || !matchesAppsBot(receipt, this.bot))) {
         throw Error('预览卡原受众不匹配')
       }
       const rawContent = JSON.stringify(card)

@@ -1,3 +1,4 @@
+import { APPS_ANSWERS_MIGRATION } from './045-apps-answers.js'
 import {
   ENTITY_TABLE_NAMES as INITIAL_ENTITY_TABLE_NAMES,
   INITIAL_MIGRATION,
@@ -85,6 +86,7 @@ export {
   LIVE_ANSWERS_MIGRATION,
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
   THREAD_PARTICIPATION_MIGRATION,
+  APPS_ANSWERS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -128,6 +130,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   LIVE_ANSWERS_MIGRATION,
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
   THREAD_PARTICIPATION_MIGRATION,
+  APPS_ANSWERS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -153,7 +156,7 @@ export const ENTITY_TABLE_NAMES = [
   'chat_topic_boards',
   'chat_topic_board_pins',
   'outbound_card_contents',
-  'live_answers',
+  'apps_answers',
 ] as const
 
 export type EntityTableName = (typeof ENTITY_TABLE_NAMES)[number]

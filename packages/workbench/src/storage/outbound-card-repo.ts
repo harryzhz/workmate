@@ -8,7 +8,7 @@ import {
   type OutboundMessageContentStore,
   type PreviewCardReceipt,
 } from '@workmate/channel-lark'
-import { trimReplyEdges } from '@workmate/live'
+import { trimReplyEdges } from '@workmate/apps'
 import { sha256, type BridgeDatabase } from './database.js'
 import { flushRecallEntries, RecallWriteRetry, writeWithoutWaiting } from './recall-write-retry.js'
 import { ensureOutboundCardHash } from './migrations/043-outbound-card-sanitization.js'

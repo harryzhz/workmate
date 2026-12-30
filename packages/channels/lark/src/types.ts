@@ -500,8 +500,8 @@ function migrateLegacyExperimentalInput(input: unknown): unknown {
 export const BotExperimentalConfigSchema = z.preprocess(
   migrateLegacyExperimentalInput,
   z.object({
-    live: z.boolean().default(false),
-    livePreview: z.boolean().default(false),
+    apps: z.boolean().default(false),
+    appsPreview: z.boolean().default(false),
     dreaming: BotDreamingConfigSchema.default(DEFAULT_BOT_DREAMING_CONFIG),
     proactive: BotProactiveConfigSchema.default(DEFAULT_BOT_PROACTIVE_CONFIG),
   }),
@@ -720,8 +720,8 @@ export function buildDefaultNewBotSettings(
       tierRouting: buildDefaultNewBotTierRouting(options),
     },
     experimental: {
-      live: false,
-      livePreview: false,
+      apps: false,
+      appsPreview: false,
       dreaming: {
         ...DEFAULT_BOT_DREAMING_CONFIG,
         enabled: true,
@@ -809,8 +809,8 @@ export const LarkBotConfigSchema = z.preprocess(
     substituteMode: SubstituteModeSchema.default(DEFAULT_SUBSTITUTE_MODE),
     router: BotRouterConfigSchema.default(DEFAULT_BOT_ROUTER_CONFIG),
     experimental: BotExperimentalConfigSchema.default({
-      live: false,
-      livePreview: false,
+      apps: false,
+      appsPreview: false,
       dreaming: DEFAULT_BOT_DREAMING_CONFIG,
       proactive: DEFAULT_BOT_PROACTIVE_CONFIG,
     }),
@@ -916,8 +916,8 @@ export const LarkGroupConfigSchema = z.preprocess(
     topicStatusReaction: z.enum(['inherit', 'on', 'off']).default('inherit'),
     topicBoardEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
     topicChatTabEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
-    liveEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
-    livePreviewEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    appsEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
+    appsPreviewEnabled: z.enum(['inherit', 'on', 'off']).default('inherit'),
     signatureMode: z.enum(['inherit', 'custom', 'off']).default('inherit'),
     signature: z.string().default(''),
 
@@ -1294,6 +1294,7 @@ export interface ParsedSlashCommand {
     | 'stop'
     | 'steer'
     | 'swarm'
+    | 'apps'
     | 'status'
     | 'model'
     | 'agent'
@@ -1415,7 +1416,7 @@ export {
   resolveEffectiveGuestReadOnly,
   resolveEffectiveReactionEmoji,
   resolveEffectiveRouterConfig,
-  resolveEffectiveLiveEnabled,
+  resolveEffectiveAppsEnabled,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
   resolveEffectiveTopicStatusReaction,

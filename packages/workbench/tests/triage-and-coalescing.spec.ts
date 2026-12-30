@@ -370,14 +370,12 @@ function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkM
 
 describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () => {
   it.each([false, true])('delivers an admitted page before quick-reply triage (card=%s)', async useCard => {
-    const answer = ['试试旋转。', '```workmate-page',
-      '<button>旋转</button><script>let n = 0; document.querySelector("button").addEventListener("click", e => { n += 90; e.target.textContent = n })</script>',
-      '```'].join('\n')
     const h = createHarness({
       triageStream: () => makeToolCallStream({ action: 'quick_reply', reason: '快回', reply_text: '普通内容' }),
-      workerReply: () => answer,
+      workerReply: () => '试试旋转。',
       publicBaseUrl: 'https://example.org',
     })
+    const generate = vi.spyOn(h.manager.runtimes, 'generateApps').mockResolvedValue('<button>旋转</button><script>document.querySelector("button").onclick = e => { e.target.textContent = "完成" }</script>')
     const thread = { rootId: 'live-root', threadId: 'omt_thread_1' }
     const fx = makeFakeTransport(thread)
     const base = makeGroupMsg()
@@ -385,47 +383,45 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     const bot = h.store.upsertBot({
       id: base.botId, name: 'DevBot', larkAppId: base.larkAppId, larkAppSecret: 'sec_demo',
       defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
-      groupReplyMode: 'new-topic', experimental: { live: true }, useInteractiveCard: useCard,
+      groupReplyMode: 'new-topic', experimental: { apps: true }, useInteractiveCard: useCard,
       router: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', scope: 'all_group',
         coalesceQueuedMessages: true },
     })
     const send = (overrides: Partial<InboundLarkMessage>) =>
       h.manager.inbound.handleInbound(bot.id, fx.transport, makeGroupMsg(overrides))
     try {
-      await send({ messageId: 'live-root', mentions, text: '@DevBot /page 旋转' })
-      await send({ ...thread, messageId: 'live-second', text: '交互演示：旋转' })
+      await send({ messageId: 'live-root', mentions, text: '@DevBot /apps 旋转' })
+      await send({ ...thread, messageId: 'live-second', text: '先给我设计任务页，确认后再开发' })
+      await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(2))
       expect(h.triageCalls).toHaveLength(0)
-      expect(h.submittedWorkerPrompts).toHaveLength(2)
-      for (const prompt of h.submittedWorkerPrompts) expect(prompt).toContain('必须生成')
-      expect(fx.sentReplies).toHaveLength(2)
-      for (const reply of fx.sentReplies) {
-        const payload = JSON.stringify(useCard ? reply.card : reply.post)
-        expect(payload).toContain('打开交互页')
-        expect(payload).toContain('试试旋转。')
-        expect(payload).not.toMatch(/<script>|workmate-page|workmate\/open|ticket=/)
-      }
-      await send({ ...thread, messageId: 'live-empty', text: '/page' })
-      expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('想用交互页探索什么？请在 /page 后写下问题。')
-      await send({ ...thread, messageId: 'live-quoted', text: '> /page 引用' })
+      for (const prompt of h.submittedWorkerPrompts) expect(prompt).toContain('独立')
+      await vi.waitFor(() => expect(fx.sentReplies).toHaveLength(4))
+      const bodies = fx.sentReplies.map(reply => JSON.stringify(useCard ? reply.card : reply.post))
+      expect(bodies.filter(body => body.includes('试试旋转。'))).toHaveLength(2)
+      expect(bodies.filter(body => body.includes('打开 Apps'))).toHaveLength(2)
+      expect(bodies.join('')).not.toMatch(/<script>|workmate-page|workmate\/open|ticket=/)
+      await send({ ...thread, messageId: 'live-empty', text: '/apps' })
+      expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('请在 /apps 后写下想试用的内容。')
+      await send({ ...thread, messageId: 'live-quoted', text: '> /apps 引用' })
       expect(h.triageCalls).toHaveLength(1)
-      h.store.upsertBot({ ...bot, experimental: { ...bot.experimental, live: false } })
-      await send({ ...thread, messageId: 'live-off', text: '/page 普通提问' })
+      h.store.upsertBot({ ...bot, experimental: { ...bot.experimental, apps: false } })
+      await send({ ...thread, messageId: 'live-off', text: '/apps 普通提问' })
       expect(h.triageCalls).toHaveLength(2)
       const room = { botId: bot.id, chatId: base.chatId, enabled: true }
-      h.store.upsertGroup({ ...room, liveEnabled: 'on' })
-      await send({ ...thread, messageId: 'live-group-on', text: '/page 旋转' })
+      h.store.upsertGroup({ ...room, appsEnabled: 'on' })
+      await send({ ...thread, messageId: 'live-group-on', text: '/apps 旋转' })
       expect(h.triageCalls).toHaveLength(2)
-      expect(h.submittedWorkerPrompts.at(-1)).toContain('界面设计')
-      expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('打开交互页')
+      expect(h.submittedWorkerPrompts.at(-1)).toContain('独立')
+      expect(JSON.stringify(fx.sentReplies.at(-1))).toContain('打开 Apps')
       h.store.upsertBot(bot)
-      h.store.upsertGroup({ ...room, liveEnabled: 'off' })
-      await send({ ...thread, messageId: 'live-group-off', text: '/page 普通提问' })
+      h.store.upsertGroup({ ...room, appsEnabled: 'off' })
+      await send({ ...thread, messageId: 'live-group-off', text: '/apps 普通提问' })
       expect(h.triageCalls).toHaveLength(3)
-      expect(JSON.stringify(fx.sentReplies.at(-1))).not.toContain('打开交互页')
+      expect(JSON.stringify(fx.sentReplies.at(-1))).not.toContain('打开 Apps')
       const count = fx.sentReplies.length
       const workers = h.submittedWorkerPrompts.length
-      h.store.upsertGroup({ ...room, enabled: false, liveEnabled: 'on' })
-      await send({ messageId: 'live-disabled', mentions, text: '@DevBot /page 旋转' })
+      h.store.upsertGroup({ ...room, enabled: false, appsEnabled: 'on' })
+      await send({ messageId: 'live-disabled', mentions, text: '@DevBot /apps 旋转' })
       expect(fx.sentReplies).toHaveLength(count)
       expect(h.submittedWorkerPrompts).toHaveLength(workers)
     } finally {
@@ -449,16 +445,16 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     const bot = h.store.upsertBot({
       id: msg.botId, name: 'DevBot', larkAppId: msg.larkAppId, larkAppSecret: 'sec_demo',
       defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
-      groupReplyMode: 'new-topic', experimental: { live: true }, dshSessionLinkInCard: true,
+      groupReplyMode: 'new-topic', experimental: { apps: true }, dshSessionLinkInCard: true,
     })
     try {
       await h.manager.inbound.handleInbound(bot.id, fx.transport, msg)
       expect(fx.sentReplies).toHaveLength(1)
       const payload = JSON.stringify(fx.sentReplies[0])
       expect(payload).toContain('公开答案')
-      expect(payload).toContain(proposal.startsWith('workmate-page') ? '未通过安全检查' : '格式不正确')
+      expect(payload).toContain('公开答案')
       expect(payload).not.toMatch(/补充条件|重试/)
-      expect(payload).not.toMatch(/private-source|打开交互页|接管会话|workmate\/open|ticket=/)
+      expect(payload).not.toMatch(/private-source|打开 Apps|接管会话|workmate\/open|ticket=/)
     } finally {
       await h.manager.stop()
       h.store.close()
@@ -892,13 +888,13 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       const bot = h.store.upsertBot({
         id: 'bot-1', name: 'DevBot', larkAppId: 'cli_demo', larkAppSecret: 'sec_demo',
         defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
-        experimental: { live: true }, useInteractiveCard: card, dshSessionLinkInCard: true,
+        experimental: { apps: true }, useInteractiveCard: card, dshSessionLinkInCard: true,
         replyFooterEnabled: true, replyFooterSignature: true, signature: '测试署名',
         router: { enabled: true, scope: 'passive_only', coalesceQueuedMessages: true },
       })
       vi.spyOn(h.manager.connections, 'getTransport').mockReturnValue(fx.transport)
       const sessionUrl = vi.spyOn(h.manager, 'sessionWebUrl').mockReturnValue('https://example.org/sessions/demo')
-      const prepare = vi.spyOn(h.manager.liveAnswers, 'prepare')
+      const prepare = vi.spyOn(h.manager.appsAnswers, 'prepare')
       const send = (overrides: Partial<InboundLarkMessage>) =>
         h.manager.inbound.handleInbound(bot.id, fx.transport, makeGroupMsg(overrides))
       try {
@@ -915,7 +911,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
         const prompt = h.submittedWorkerPrompts[1]
         expect(prompt).toContain('每分钟 5 升')
         expect(prompt).toContain('持续 8 分钟')
-        expect(prompt).toContain('workmate-page')
+        expect(prompt).not.toContain('workmate-page')
 
         sessionUrl.mockClear()
         const answer = '预计用水 40 升。'
@@ -930,12 +926,12 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
         const payload = JSON.stringify(card ? reply.card : reply.post)
         expect(payload).toContain(answer)
         expect(payload).toContain('测试署名')
-        expect(payload).not.toMatch(/打开交互页|workmate-page|<script>|<button>/)
+        expect(payload).not.toMatch(/打开 Apps|workmate-page|<script>|<button>/)
         expect(sessionUrl).toHaveBeenCalledTimes(page ? 0 : 1)
         expect(payload.includes('接管会话')).toBe(!page)
         expect(payload.includes('https://example.org/sessions/demo')).toBe(!page)
         expect(prepare).not.toHaveBeenCalled()
-        expect(h.store.db.prepare('SELECT count(*) AS n FROM live_answers').get()?.n).toBe(0)
+        expect(h.store.db.prepare('SELECT count(*) AS n FROM apps_answers').get()?.n).toBe(0)
       } finally {
         await h.manager.stop()
         h.store.close()
@@ -2083,7 +2079,7 @@ it.each(['om_first', 'om_middle', 'om_answer'])('removes persisted recent replie
   const options = { persistence: store, historyPersistDebounceMs: 0 }
   try {
     const initial = new TriageContextStore(options)
-    const page = encodeURIComponent('https://example.org/workmate-live#grantMarker')
+    const page = encodeURIComponent('https://example.org/workmate-apps#grantMarker')
     initial.recordWorkerReply('route', '解释 ' + page + ' https://example.org/public', Date.now(), {
       messageId: 'om_answer', partMessageIds: ['om_first', 'om_middle', 'om_answer'], chatScopeKey: 'chat',
     })

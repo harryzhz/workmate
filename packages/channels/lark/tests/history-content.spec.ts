@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { projectReplyBlocks } from '@workmate/live'
+import { projectReplyBlocks } from '@workmate/apps'
 import { recordOutboundCardMessage } from '../src/outbound-card-content.js'
 import {
-  InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport, liveReplyParts, liveReplyText,
+  InMemoryOutboundMessageContentStore, LarkBotConfigSchema, LarkBotTransport, appsReplyParts, appsReplyText,
 } from '../src/index.js'
 
 const bot = LarkBotConfigSchema.parse({
@@ -10,7 +10,7 @@ const bot = LarkBotConfigSchema.parse({
 })
 const room = 'test-room'
 const prefix = '公开结论'
-const secret = 'privatePageSource'
+const secret = 'privateAppsSource'
 const fence = '```'
 const page = fence + 'workmate-page'
 const card = (parts: string[]) => JSON.stringify({
@@ -142,9 +142,9 @@ describe('a split private fence immediately after a public code block', () => {
 
   it.each(cases)('keeps only public prose and examples in both Card and Post payloads %#', (...blocks) => {
     const projected = projectReplyBlocks(blocks)
-    const text = liveReplyText(projected.texts.join('\n'))
+    const text = appsReplyText(projected.texts.join('\n'))
     for (const useCard of [true, false]) {
-      const parts = liveReplyParts(text, { bot }, useCard)
+      const parts = appsReplyParts(text, { bot }, useCard)
       const wire = JSON.stringify(parts.map(part => useCard ? part.card : part.post))
       expectPublic([wire], blocks[0] === example ? 'const n=1' : '公开示例')
     }

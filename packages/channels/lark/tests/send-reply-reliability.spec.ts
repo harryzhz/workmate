@@ -370,17 +370,17 @@ describe('LarkBotTransport.sendReply response checking & rate-limit retry', () =
   })
 })
 
-describe('page delivery receipts', () => {
-  const target = { pageAppId: 'cli_alpha_001', chatId: 'oc_team', replyMode: 'reply' as const,
+describe('Apps delivery receipts', () => {
+  const target = { appsAppId: 'cli_alpha_001', chatId: 'oc_team', replyMode: 'reply' as const,
     replyToMessageId: 'om_source', text: '正文' }
   const data = { message_id: 'om_reply', chat_id: 'oc_team', root_id: 'om_source' }
   it('uses the bound application and platform chat, and refuses a different sending client before dispatch', async () => {
     const { transport, internals } = createTransport()
     const send = internals.client.im.message.reply = vi.fn().mockResolvedValue({ code: 0, data })
-    await expect(transport.sendReply({ ...target, pageAppId: 'other' })).rejects.toThrow()
+    await expect(transport.sendReply({ ...target, appsAppId: 'other' })).rejects.toThrow()
     expect(send).not.toHaveBeenCalled()
     await expect(transport.sendReply(target)).resolves.toMatchObject({
-      messageId: 'om_reply', rootId: 'om_source', larkAppId: target.pageAppId, chatId: target.chatId,
+      messageId: 'om_reply', rootId: 'om_source', larkAppId: target.appsAppId, chatId: target.chatId,
     })
   })
 

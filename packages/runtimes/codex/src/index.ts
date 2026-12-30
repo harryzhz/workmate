@@ -38,3 +38,5 @@ export type {
   JsonRpcMessage,
   JsonRpcTransport,
 } from './types.js'
+
+export { generateCodexApps, type AppsGeneration } from './apps.js'

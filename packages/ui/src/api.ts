@@ -287,11 +287,11 @@ export const bridgeApi = {
     const suffix = botId?.trim() ? `?botId=${seg(botId.trim())}` : ''
     return (await request<{ dreamSessions?: DreamSession[] }>(`/dream-sessions${suffix}`)).dreamSessions ?? []
   },
-  liveAnswer: (session: string, seq: number, body: object, signal: AbortSignal) =>
-    request<import('@workmate/live').LiveResponse>(`/sessions/${seg(session)}/live/${seq}`,
+  appsAnswer: (session: string, seq: number, body: object, signal: AbortSignal) =>
+    request<import('@workmate/apps').AppsResponse>(`/sessions/${seg(session)}/apps/${seq}`,
       { method: 'POST', body: JSON.stringify(body), signal }),
-  liveScope: async (sessionId: string, signal: AbortSignal) =>
-    request<import('./live/access.js').LiveAccess>(`/sessions/${seg(sessionId)}/live`, { signal }),
+  appsScope: async (sessionId: string, signal: AbortSignal) =>
+    request<import('./apps/access.js').AppsAccess>(`/sessions/${seg(sessionId)}/apps`, { signal }),
   sessionPreview: async (
     sessionId: string,
     opts?: { maxEvents?: number; signal?: AbortSignal },

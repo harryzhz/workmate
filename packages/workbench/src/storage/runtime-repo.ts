@@ -1344,9 +1344,9 @@ export class RuntimeRepo {
     }
   }
 
-  pendingPageSourceRecalled(id: string): boolean {
+  pendingAppsSourceRecalled(id: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM pending_turns WHERE id = ?
-      AND json_valid(inbound_msg_json) AND json_extract(inbound_msg_json, '$.pageSourceRecalled') = 1`).get(id)
+      AND json_valid(inbound_msg_json) AND json_extract(inbound_msg_json, '$.appsSourceRecalled') = 1`).get(id)
   }
 
   hasPendingTurn(id: string): boolean {

@@ -1,6 +1,6 @@
 import { stripCapabilityLinks } from '@workmate/channel-lark'
 import type { Context } from '@deepseek-ai/cordis'
-import { publicReplyBlocks, trimReplyEdges } from '@workmate/live'
+import { publicReplyBlocks, trimReplyEdges } from '@workmate/apps'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
