@@ -63,7 +63,11 @@ export function remainsPending(db: BridgeDatabase, order: number): boolean {
 
 /** Snapshot before claim deletes pending rows. Never infer a retry from the current error. */
 export function captureAdmissions(db: BridgeDatabase, turns: readonly Pick<LarkPendingTurn, 'id'>[]): TopicAdmission[] {
-  return db.prepare(`SELECT a.seq AS "order", a.started_at_ms AS startedAtMs, a.retry_of AS retryOf,
+  // Older builds could bind an early peer receipt to an unrelated failure.
+  // Use each persisted turn's route, since a recovered batch may also contain a real retry.
+  return db.prepare(`SELECT a.seq AS "order", a.started_at_ms AS startedAtMs,
+      CASE WHEN p.trigger = 'peer-collab' AND p.inbound_msg_json ->> 'senderType' = 'bot'
+        THEN NULL ELSE a.retry_of END AS retryOf,
       a.chat_id AS chatId, a.topic_anchor AS topicAnchor, a.bot_id AS botId, a.app_id AS appId,
       a.message_id AS messageId, a.source_at_ms AS sourceTime, p.session_id AS sessionId
     FROM json_each(?) AS ids JOIN topic_admissions a ON a.pending_id = ids.value

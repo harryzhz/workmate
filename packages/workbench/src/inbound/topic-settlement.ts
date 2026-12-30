@@ -1,9 +1,23 @@
+import type { InboundLarkMessage, LarkBotConfig } from '@workmate/channel-lark'
+import type { AgentDecision } from '../session-coordinator.js'
 import { waitForPeerResult } from '../peer/helpers.js'
 import type { ExecutionOutcome } from '../topics/topic-execution.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { ActiveTurnRecord, QueuedWorkerTurnItem, TurnStateRegistry } from './turn-state-registry.js'
 
 type HandoffOutcome = NonNullable<NonNullable<LarkPendingTurn['inboundMsg']>['immediateHandoff']>
+
+// A routed direct mention can arrive before the sender gets its channel receipt.
+// Bind that decision to this recipient and message only, never to a replay batch.
+export function routedPeerTrigger(
+  bot: Pick<LarkBotConfig, 'id' | 'larkAppId'>, msg: InboundLarkMessage,
+  decision: Pick<AgentDecision, 'trigger' | 'peerCollab'>,
+): string | undefined {
+  if (decision.trigger !== 'peer-collab' || msg.senderType !== 'bot' || msg.chatType !== 'group') return
+  if (msg.unverifiedEventContext || bot.id !== msg.botId || bot.larkAppId !== msg.larkAppId) return
+  if (!decision.peerCollab?.peerOpenId || decision.peerCollab.peerOpenId !== msg.senderOpenId?.trim()) return
+  return msg.messageId || undefined
+}
 
 function barrier() {
   let resolve!: () => void

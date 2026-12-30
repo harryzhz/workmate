@@ -4,10 +4,15 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { LarkBotTransport } from '@workmate/channel-lark'
+import {
+  decideLarkRouting, type InboundLarkMessage, type LarkBotTransport, type SendLarkProactiveOptions,
+} from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveFeishuApprovalOrigin } from '../src/approval-policy.js'
 import { LarkBridgeManager, LarkBridgeStore } from '../src/index.js'
+import { routedPeerTrigger } from '../src/inbound/topic-settlement.js'
+import { readTopicWork, reconcileTopicHistory } from '../src/storage/topic-evidence.js'
+import { taskPage } from '../src/topics/task-service.js'
 
 const tempDirs: string[] = []
 
@@ -692,5 +697,206 @@ describe('PR-1B end-to-end protocol guards (multi-hop originHuman, synthetic hot
       await manager.stop()
       store.close()
     }
+  })
+})
+
+describe('remote handoff delivery order', () => {
+  const thread = { chatId: 'oc_team', rootId: 'om_root_0', threadId: 'omt_thread_0' }
+  const key = { chatId: thread.chatId, topicAnchor: thread.rootId }
+  const trigger = 'om_handoff'
+  const members = ['writer', 'reviewer', 'editor']
+
+  function setup() {
+    const dataDir = makeTempDir()
+    const { ctx, liveTurns } = createBridgeTestHost()
+    const store = new LarkBridgeStore(dataDir)
+    const manager = new LarkBridgeManager(ctx, {
+      dataDir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 200,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    const history: InboundLarkMessage[] = []
+    for (const id of members) {
+      const config = store.upsertBot({
+        id, name: id, larkAppId: 'cli_' + id, larkAppSecret: 'sec_test', defaultWorkingDir: dataDir,
+        groupAccessMode: 'all_joined', groupSessionMode: 'thread', groupReplyMode: 'new-topic',
+        useInteractiveCard: false, topicStatusReaction: false, topicChatTabEnabled: true,
+      })
+      store.upsertGroup({
+        botId: id, chatId: thread.chatId, enabled: true,
+        collab: {
+          enabled: true, coordinatorOpenId: 'ou_writer',
+          peers: members.filter(peer => peer !== id).map(peer => ({
+            name: peer, openId: 'ou_' + peer, localBotId: peer, larkAppId: 'cli_' + peer, allowHandoff: true,
+          })),
+        },
+      })
+      const { transport } = makeMockTransport('ou_' + id)
+      Object.assign(transport, {
+        stop: vi.fn(),
+        async *listPeerCollabHistoryPages() { yield { complete: true, messages: history } },
+      })
+      manager.connections.transports.set(id, { config, transport })
+    }
+
+    // The platform can deliver the mention before the sending API resolves.
+    const outbound = Promise.withResolvers<InboundLarkMessage>()
+    const receipt = Promise.withResolvers<void>()
+    const epoch = Date.now() - 100
+    function message(botId: string, messageId: string, offset: number, mention?: string): InboundLarkMessage {
+      const text = mention ?? '@_user_1 请核对'
+      return {
+        ...thread, botId, messageId, larkAppId: 'cli_' + botId, botOpenId: 'ou_' + botId, chatType: 'group',
+        replyAnchorMessageId: thread.rootId, msgType: 'text', text, rawContent: JSON.stringify({ text }),
+        senderType: mention ? 'bot' : 'user', senderOpenId: mention ? 'ou_writer' : 'ou_user',
+        mentions: [{ key: '@_user_1', openId: 'ou_' + botId, name: botId }], imageKeys: [], createTimeMs: epoch + offset,
+      }
+    }
+    const transport = (id: string) => manager.connections.getTransport(id)!
+    transport('writer').sendProactiveMessage = vi.fn(async (input: SendLarkProactiveOptions) => {
+      expect(input).toMatchObject({ receiveId: thread.chatId, msgType: 'text' })
+      const text: string = JSON.parse(input.content).text
+      expect(text).toContain('ou_reviewer')
+      const mention = text.replace(/<at [^>]+>[^<]*<\/at>/, '@_user_1')
+      expect(mention).toBe('@_user_1 请复核')
+      const msg = message('reviewer', trigger, 1, mention)
+      history.push(msg)
+      outbound.resolve(msg)
+      await receipt.promise
+      return { ...thread, messageId: trigger, larkAppId: 'cli_writer' }
+    })
+    const receive = (msg: InboundLarkMessage) => manager.inbound.handleInbound(msg.botId, transport(msg.botId), msg)
+    async function start(msg: InboundLarkMessage) {
+      if (!history.includes(msg)) history.push(msg)
+      const index = liveTurns.length
+      const done = receive(msg)
+      await waitUntil(() => liveTurns.length > index)
+      const turn = liveTurns[index]!
+      return {
+        sessionId: turn.sessionId,
+        reply() {
+          turn.complete('处理完毕')
+          return done
+        },
+      }
+    }
+    return { dataDir, manager, store, message, start, receive, outbound, receipt, transport }
+  }
+
+  function failDelegation(store: LarkBridgeStore) {
+    const now = Date.now()
+    const reminder = store.upsertReminder({
+      id: 'independent', kind: 'delegation', title: '补齐信息', prompt: '核对附件', status: 'running',
+      createdAtMs: now, updatedAtMs: now, scheduledAt: new Date(now + 60_000).toISOString(),
+      origin: { botId: 'editor', chatType: 'group', chatId: thread.chatId, deliveryMode: 'thread', replyToMessageId: thread.rootId },
+    })
+    store.upsertReminder({ ...reminder, status: 'archived', resolution: 'error', archivedAtMs: now })
+    const failure = store.topicRepo.taskEvidence(key)!.followUpError
+    expect(failure).toBeTruthy()
+    return failure
+  }
+
+  function checkResult(store: LarkBridgeStore, turnCount: number, failure: string | null) {
+    const status = failure ? 'failed' : 'done'
+    expect(store.topicRepo.getTopic(key.chatId, key.topicAnchor)).toMatchObject({ status, turnCount })
+    expect(store.topicRepo.taskEvidence(key)?.followUpError).toBe(failure)
+    expect(store.getStorageStats().tableCounts).toMatchObject({ topic_admissions: 0, topic_delivered_sources: turnCount })
+    expect(readTopicWork(store.db, key)).toEqual([])
+    return { status, turnCount }
+  }
+
+  it.each(['listener', 'sender', 'application', 'recipient', 'context', 'other message', 'replay', 'reservation'] as const)(
+    'does not extend a live peer decision to a different or unverified %s', async kind => {
+      const { manager, store, message, start } = setup()
+      try {
+        const newer = await start(message('editor', 'om_newer', 2))
+        await newer.reply()
+        const failure = failDelegation(store)
+        const recipient = store.getBot('reviewer')!
+        const peer = message('reviewer', trigger, 1, '@_user_1 请复核')
+        const route = decideLarkRouting(recipient, peer, {
+          groupConfig: store.getGroup(recipient.id, thread.chatId),
+          hasActiveSessionForRoute: routeKey => !!store.getBinding(routeKey),
+        })
+        if (route.action !== 'agent' || route.trigger !== 'peer-collab') throw Error('Expected a routed peer')
+        const decision = kind === 'listener' ? { ...route, trigger: 'listener' as const } : route
+        const actor = kind === 'application' ? { ...recipient, larkAppId: 'cli_replaced' }
+          : kind === 'recipient' ? store.getBot('editor')! : recipient
+        const source = kind === 'context' ? { ...peer, unverifiedEventContext: true as const }
+          : kind === 'sender' ? { ...peer, senderOpenId: 'ou_other' } : peer
+        const turn = manager.topics.beginExecution({
+          msg: kind === 'other message' ? { ...source, messageId: 'om_other' } : source,
+          routedPeerTrigger: routedPeerTrigger(actor, source, decision),
+          sessionMode: 'thread', startedAtMs: Date.now(), recovery: kind === 'replay', reservation: kind === 'reservation',
+        })!
+        expect(turn.isLive()).toBe(false)
+        await turn.finish()
+        checkResult(store, 1, failure)
+      } finally {
+        await manager.stop()
+        store.close()
+      }
+    },
+  )
+
+  describe.each(['before admission', 'before reply', 'after reply'])('sender receipt %s', order => {
+    it.each(['existing failure', 'newer reply then failure', 'failure after admission', 'no failure'])('%s', async scenario => {
+      const { dataDir, manager, store, message, start, receive, outbound, receipt, transport } = setup()
+      let failure: string | null = null
+      const turnCount = scenario === 'newer reply then failure' ? 3 : 2
+      try {
+        const writer = await start(message('writer', 'om_request', 0))
+        if (scenario === 'existing failure') failure = failDelegation(store)
+        const sending = manager.peerCollab.stageOrDispatchHandoff({
+          sessionId: writer.sessionId, to: 'reviewer', summary: '请复核', immediate: true, enforceCliScope: true,
+        })
+        const handoff = await Promise.race([outbound.promise, sending.then(() => { throw Error('Missing mention') })])
+        async function acknowledge() {
+          receipt.resolve()
+          expect(await sending).toMatchObject({ dispatched: true, mode: 'feishu', messageIds: [trigger] })
+        }
+        if (scenario === 'newer reply then failure') {
+          const other = message('editor', 'om_newer', 2)
+          const editor = await start(other)
+          await editor.reply()
+          expect(store.topicRepo.taskEvidence(key)?.sourceTime).toBe(other.createTimeMs)
+          failure = failDelegation(store)
+        }
+        if (order === 'before admission') await acknowledge()
+        const reviewer = await start(handoff)
+        const pending = store.listPendingTurns().filter(turn => turn.botId === 'reviewer')
+        expect(pending).toMatchObject([{ trigger: 'peer-collab', messageId: trigger }])
+        // Check the original write before recovery can normalize a legacy retry link.
+        const admission = store.db.prepare('SELECT retry_of FROM topic_admissions WHERE pending_id = ?').get(pending[0]!.id)
+        if (scenario === 'failure after admission') failure = failDelegation(store)
+        if (order === 'before reply') await acknowledge()
+        await reviewer.reply()
+        if (order === 'after reply') await acknowledge()
+        await writer.reply()
+        const audit = store.listEvents(100).filter(event => event.botId === 'reviewer')
+        expect(audit.filter(event => event.kind === 'inbound')).toHaveLength(1)
+        expect(audit.filter(event => event.kind === 'reply')).toHaveLength(1)
+        expect(audit.some(event => event.kind === 'error')).toBe(false)
+        await receive(handoff)
+        expect(transport('reviewer').sendReply).toHaveBeenCalledTimes(1)
+        expect(transport('writer').sendReply).toHaveBeenCalledTimes(1)
+        expect(store.listPendingTurns()).toEqual([])
+        expect.soft(admission).toEqual({ retry_of: null })
+        const expected = checkResult(store, turnCount, failure)
+        const owner = taskPage(manager, { view: 'list', limit: 20, offset: 0, offsets: { active: 0, waiting: 0, done: 0 } })
+        const group = manager.topicBoardViewer.buildPublicPayload(key.chatId, 'https://example.org')
+        expect(owner.tasks).toMatchObject([expected])
+        expect(group.items).toMatchObject([expected])
+        expect(group.counts).toEqual(owner.counts)
+      } finally {
+        receipt.resolve()
+        await manager.stop()
+        store.close()
+      }
+      const reopened = new LarkBridgeStore(dataDir)
+      try {
+        reconcileTopicHistory(reopened.db)
+        checkResult(reopened, turnCount, failure)
+      } finally { reopened.close() }
+    })
   })
 })

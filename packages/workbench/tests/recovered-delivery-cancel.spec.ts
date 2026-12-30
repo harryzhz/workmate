@@ -814,6 +814,51 @@ function admission(f: RestartFixture, turn: RegisteredTurn) {
   return original!
 }
 
+// Reproduce the old writer: admission had no route, but the pending turn already
+// carried the peer-collab decision. Only the erroneous retry link must be ignored.
+function legacyPeer(f: RestartFixture, at: number, failure: string) {
+  const peer = f.prepare('alpha', at, {
+    messageId: 'om_handoff', senderType: 'bot', senderOpenId: 'ou_beta',
+  })()
+  const before = admission(f, peer)
+  expect(before.retryOf).toBe(failure)
+  const { store } = f.live
+  store.upsertPendingTurn({ ...peer.pending, trigger: 'peer-collab' })
+  store.recordPeerCollabEvent({
+    kind: 'handoff', mode: 'feishu', status: 'ok', ...scope, fromBotId: 'beta', toBotId: 'alpha',
+    triggerMessageId: peer.message.messageId, summary: '请核对',
+  })
+  expect(admission(f, peer)).toEqual({ ...before, retryOf: null })
+  return peer
+}
+
+it.each(['prior', 'during delivery', 'rejected'] as const)('preserves independent failures on legacy peer recovery (%s)', async when => {
+  const f = restartScenario()
+  await f.admit('beta', Date.now() - 10_000).reply()
+  let failure = f.failDelegation('prior')
+  const peer = legacyPeer(f, Date.now(), failure)
+  await f.complete(peer, 'running', {
+    reject: when === 'rejected',
+    onSend: () => { if (when === 'during delivery') failure = f.failDelegation('another') },
+  })
+  f.verify(peer, 'failed', when === 'rejected' ? 1 : 2, failure)
+  f.reopen()
+  f.verify(peer, 'failed', when === 'rejected' ? 1 : 2, failure)
+})
+
+it.each(['peer', 'user'] as const)('keeps retry ownership per recovered member when the latest member is a %s', async last => {
+  const f = restartScenario()
+  const t = Date.now() - 1000
+  await f.admit('beta', t - 1000).reply()
+  const failure = f.failDelegation('prior')
+  const user = () => f.prepare('alpha', t, { messageId: 'om_retry' })()
+  const peer = () => legacyPeer(f, t, failure)
+  const [first, latest] = last === 'peer' ? [user(), peer()] : [peer(), user()]
+  expect(admission(f, last === 'peer' ? first : latest).retryOf).toBe(failure)
+  await f.complete(latest, 'running', { peer: first.item })
+  f.verify(latest, last === 'peer' ? 'failed' : 'done', 2, last === 'peer' ? failure : null)
+})
+
 async function abandon(f: RestartFixture, turn: RegisteredTurn, reason: 'expired' | 'offline' | 'disabled' | 'exhausted') {
   f.reopen(false)
   const { host, store } = f.live

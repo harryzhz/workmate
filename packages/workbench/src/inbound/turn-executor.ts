@@ -36,6 +36,7 @@ import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import { isHumanThreadMention } from './thread-participation.js'
+import { routedPeerTrigger } from './topic-settlement.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   applyPinnedBindingRuntime,
@@ -322,6 +323,7 @@ export class InboundTurnExecutor {
         replyMode: preStage.routedDecision.replyMode,
         routeKey: preStage.routedDecision.routeKey,
         recovery: Boolean(recovery),
+        routedPeerTrigger: recovery ? undefined : routedPeerTrigger(bot, msg, decision),
         admissions: recovery?.admissions,
         ...(replaySources ? {
           recoverySources: () => replaySources.filter(source =>

@@ -516,6 +516,7 @@ export class TopicService {
     readonly routeKey?: string
     readonly sessionId?: string
     readonly recovery?: boolean
+    readonly routedPeerTrigger?: string
     readonly reservation?: boolean
     readonly admissions?: readonly TopicAdmission[]
     readonly recoverySources?: () => readonly InboundLarkMessage[]
@@ -543,8 +544,12 @@ export class TopicService {
     const credits = existing && (input.recovery || mayReceive)
       ? deliveredMessageIds(db, topic, msg) : undefined
     const admission = (candidate: InboundLarkMessage) => findAdmission(restored, topic, candidate)
+    // The receiver can be admitted before the sender records an open handoff.
+    // Both orders must use the same replay boundary and failure ownership.
+    const routed = verified && !input.recovery && !batch && !input.reservation &&
+      !!msg.messageId && input.routedPeerTrigger === msg.messageId
     const isHandoff = (candidate: InboundLarkMessage) =>
-      candidate.senderType === 'bot' && !!open?.has(candidate.messageId)
+      candidate.senderType === 'bot' && (open?.has(candidate.messageId) || (routed && candidate === msg))
     const eligible = (candidate: InboundLarkMessage) => {
       if (isStaleTopicMessage(existing, candidate)) return false
       if (candidate.senderType === 'bot') {

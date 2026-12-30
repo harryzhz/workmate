@@ -38,6 +38,7 @@ import type { LarkPendingTurn, LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import { confirmedReplyId } from './confirmed-reply.js'
 import { threadParticipation } from './thread-participation.js'
+import { routedPeerTrigger } from './topic-settlement.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   disabledCancelSummary,
@@ -877,6 +878,7 @@ export class TurnRoutingCoordinator {
     const execution = msg.chatType === 'group' && decision.sessionMode === 'thread'
       ? this.host.topics?.beginExecution({
           msg, startedAtMs: startedMs, sessionMode: decision.sessionMode,
+          routedPeerTrigger: routedPeerTrigger(bot, msg, decision),
           replyMode: decision.replyMode, routeKey: decision.routeKey,
         })
       : undefined
