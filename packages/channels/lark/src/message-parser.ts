@@ -1,7 +1,7 @@
 import { stripCapabilityLinks } from './capability-links.js'
 import { formatLarkEmotionToken } from './markdown.js'
 import { trimInvisibleText } from './reply-text.js'
-import type { LarkMention, ParsedSlashCommand } from './types.js'
+import type { InboundLarkMessage, LarkMention, ParsedSlashCommand } from './types.js'
 
 const SLASH_COMMANDS = new Set([
   'new',
@@ -16,6 +16,7 @@ const SLASH_COMMANDS = new Set([
   'agent',
   'auth',
   'console',
+  'usage',
   'admin-cli',
   'cot',
   'title',
@@ -205,10 +206,22 @@ export function parseSlashCommand(cleanText: string): ParsedSlashCommand | undef
   if (!match) return undefined
   const rawName = match[1]?.toLowerCase() ?? ''
   if (!SLASH_COMMANDS.has(rawName)) return undefined
-  return {
-    name: rawName as ParsedSlashCommand['name'],
-    args: (match[2] ?? '').trim(),
+  const args = (match[2] ?? '').trim()
+  // Command arguments appear in audit summaries. Never retain arbitrary quota input.
+  if (rawName === 'usage' && args) {
+    return { name: 'usage', args: args.toLowerCase() === 'refresh' ? 'refresh' : 'invalid' }
   }
+  return { name: rawName as ParsedSlashCommand['name'], args }
+}
+
+// Include commands addressed to peers so ignored inputs cannot leak into later group prompts.
+export function isUsageCommandMessage(
+  msg: Pick<InboundLarkMessage, 'text' | 'mentions' | 'botOpenId'>,
+): boolean {
+  if (!/\/usage/i.test(msg.text)) return false
+  const clean = stripBotMentions(msg.text, msg.mentions, msg.botOpenId)
+  if (parseSlashCommand(clean)?.name === 'usage') return true
+  return msg.mentions.length > 0 && parseSlashCommand(stripBotMentions(clean, msg.mentions))?.name === 'usage'
 }
 
 /**

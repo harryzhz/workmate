@@ -181,7 +181,7 @@ export function normalizeReceiveEvent(
     }
   })
 
-  const senderTypeRaw = typeof sender.sender_type === 'string' ? sender.sender_type : 'user'
+  const senderTypeRaw = sender.sender_type
   const senderType: 'user' | 'bot' =
     senderTypeRaw === 'app' || senderTypeRaw === 'bot' ? 'bot' : 'user'
   const createTimeRaw = Number(message.create_time)
@@ -208,6 +208,9 @@ export function normalizeReceiveEvent(
       ? { senderUnionId: senderId.union_id }
       : {}),
     senderType,
+    ...((senderType === 'user' && senderTypeRaw !== 'user') || typeof message.chat_type !== 'string'
+      ? { unverifiedEventContext: true as const }
+      : {}),
     text: parsedContent.text,
     rawContent,
     mentions,
