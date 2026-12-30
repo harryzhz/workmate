@@ -273,7 +273,7 @@ function extractToolCallIdFromEvent(event: SessionEvent): string {
 
 // Historical private blocks are redacted and cannot authorize generation.
 type AppsMarker = true
-export interface AppsAnswerRef { seq?: number; redacted: boolean }
+export interface AppsAnswerRef { seq?: number; redacted: boolean; usedTools?: true }
 
 /**
  * Separates tool-accompanied commentary from standalone non-tool replies and a
@@ -295,6 +295,7 @@ export class TurnFinalReplyTracker {
   private pendingApps?: AppsMarker
   private retryApps?: AppsMarker
   private answerSeq?: number
+  private usedTools = false
   private dispatchedApps = false
 
   get appsMarker(): AppsMarker | undefined {
@@ -307,7 +308,8 @@ export class TurnFinalReplyTracker {
   }
 
   answerRef(): AppsAnswerRef {
-    return { seq: this.retryTexts.length ? undefined : this.answerSeq, redacted: this.hasAppsOutput }
+    return { seq: this.retryTexts.length ? undefined : this.answerSeq, redacted: this.hasAppsOutput,
+      ...(this.usedTools && { usedTools: true as const }) }
   }
 
   private pendingFinalText = ''
@@ -418,6 +420,7 @@ export class TurnFinalReplyTracker {
   }
 
   onEvent(event: SessionEvent): void {
+    if (event.type === 'tool/result' || event.type === 'tool/call') this.usedTools = true
     if (event.type === 'tool/result') {
       const callId = extractToolCallIdFromEvent(event)
       if (callId) {
@@ -457,6 +460,7 @@ export class TurnFinalReplyTracker {
 
     const content = event.data.message.content
     const hasToolCall = content.some((b) => b.type === 'tool-call')
+    if (hasToolCall) this.usedTools = true
     const texts = content
       .filter(
         (b): b is Extract<ContentBlock, { type: 'text' }> =>

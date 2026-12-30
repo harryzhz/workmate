@@ -39,4 +39,4 @@ export type {
   JsonRpcTransport,
 } from './types.js'
 
-export { generateCodexApps, type AppsGeneration } from './apps.js'
+export { appsUnsupported, generateCodexApps, type AppsGeneration } from './apps.js'

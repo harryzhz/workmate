@@ -88,6 +88,7 @@ describe('Apps preflight and publication', () => {
 
   it.each([
     ['unsupported-tag', '<blockquote>引用文本</blockquote>' + good],
+    ['unsupported-tag', '<dialog>任务详情</dialog>' + good],
     ['unsupported-attribute', '<button onclick="go()">操作</button>'],
     ['restricted-style', '<style>p{background:url(/image)}</style>' + good],
     ['restricted-script', button + script('const action=document.querySelector("button");' + toggle)],

@@ -2516,7 +2516,7 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
   })
 })
 
-describe('Live Feishu delivery', () => {
+describe('Apps Feishu delivery', () => {
   const raw = ['可按时清空。', '```workmate-live', '{"v":1}', '```'].join('\n')
   const bot = makeBot({ dshSessionLinkInCard: true })
   it('publishes only the readable answer and the existing session footer on explicit card rejection', async () => {
@@ -2542,13 +2542,13 @@ describe('Live Feishu delivery', () => {
   const privateBlock = ['```workmate-history', 'internal-data', '```'].join('\n')
 
   it.each([
-    { live: false, mode: 'post', indent: '    ', name: 'live', split: false },
-    { live: true, mode: 'card', indent: '\t', name: 'history', split: true },
-    { live: false, mode: 'fallback', indent: '\t', name: 'live', split: false },
-    { live: true, mode: 'fallback', indent: '    ', name: 'history', split: true },
-    { live: true, mode: 'timeout', indent: '    ', name: 'live', split: true },
-  ])('collects and delivers a leading $name example via $mode with Live $live', async ({ live, mode, indent, name, split }) => {
-    const bot = makeBot({ experimental: { ...makeBot().experimental, live } })
+    { apps: false, mode: 'post', indent: '    ', name: 'live', split: false },
+    { apps: true, mode: 'card', indent: '\t', name: 'history', split: true },
+    { apps: false, mode: 'fallback', indent: '\t', name: 'live', split: false },
+    { apps: true, mode: 'fallback', indent: '    ', name: 'history', split: true },
+    { apps: true, mode: 'timeout', indent: '    ', name: 'live', split: true },
+  ])('collects and delivers a leading $name example via $mode with Apps $apps', async ({ apps, mode, indent, name, split }) => {
+    const bot = makeBot({ experimental: { ...makeBot().experimental, apps } })
     const sendReply = vi.fn().mockResolvedValue({ messageId: 'reply' })
     if (mode === 'fallback') sendReply.mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
     if (mode === 'timeout') sendReply.mockRejectedValueOnce(new Error('network timeout'))

@@ -8,7 +8,7 @@ export type AppsTurn = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 
   readonly mode: 'explicit' | 'auto' | 'empty' | 'batch-text'
 }
 
-// A coalesced answer keeps the apps's text restrictions, but grants no single-answer capability.
+// A coalesced answer keeps Apps text restrictions, but grants no single-answer capability.
 export function isPinnedApps(apps?: AppsTurn) {
   return !!apps && apps.mode !== 'batch-text'
 }

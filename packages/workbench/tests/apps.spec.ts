@@ -69,12 +69,12 @@ describe('Apps admission and delivery', () => {
     await tracker.flush()
     expect(send.mock.calls).toEqual([['工具进度']])
     expect(tracker.result()).toBe('公开结论')
-    expect(tracker.answerRef()).toEqual({ seq: 42, redacted: true })
+    expect(tracker.answerRef()).toEqual({ seq: 42, redacted: true, usedTools: true })
     emit(['重试结论', '```workmate-li', 've-jsx\n私有内容'])
     await tracker.flush()
     expect(send.mock.calls).toEqual([['工具进度'], ['公开结论']])
     expect(tracker.result()).toBe('重试结论')
-    expect(tracker.answerRef()).toEqual({ seq: 42, redacted: true })
+    expect(tracker.answerRef()).toEqual({ seq: 42, redacted: true, usedTools: true })
   })
 
   it.each([

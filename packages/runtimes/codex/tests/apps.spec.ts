@@ -8,6 +8,7 @@ function worker(options: {
   servers?: unknown[]
   stream?: (emit: (message: JsonRpcMessage) => void) => void
   abortAt?: string
+  rpcError?: { code: number; message: string }
 } = {}) {
   let emit: (message: JsonRpcMessage) => void
   let launch: StdioTransportOptions
@@ -26,12 +27,13 @@ function worker(options: {
         return
       }
       if (msg.id === undefined) return
+      if (options.rpcError && msg.method === 'config/read') return emit({ id: msg.id, error: options.rpcError })
       const disabled = launch.args.filter(a => a.startsWith('features.') && a.endsWith('=false')).map(a => a.slice(9).split('=')[0])
       const features = { ...Object.fromEntries(disabled.map(k => [k, false])), skip_host_skill_discovery: true }
-      const result = msg.method === 'config/read' ? { config: { features, web_search: 'disabled' } }
+      const result = msg.method === 'config/read' ? { config: { features, web_search: 'disabled', model_provider: 'example' } }
         : msg.method === 'mcpServerStatus/list' ? { data: options.servers ?? [] }
         : msg.method === 'thread/start' ? {
-          thread: { id: 'worker', ephemeral: true, cwd: launch.cwd, turns: [] }, cwd: launch.cwd, approvalPolicy: 'never', model: 'test-model',
+          thread: { id: 'worker', ephemeral: true, cwd: launch.cwd, turns: [] }, cwd: launch.cwd, approvalPolicy: 'never', model: 'test-model', modelProvider: 'example',
           runtimeWorkspaceRoots: [], sandbox: { type: 'readOnly', networkAccess: false }, ...options.thread,
         } : {}
       emit({ id: msg.id, result })
@@ -83,13 +85,31 @@ describe('isolated Apps compiler', () => {
     { thread: { thread: { id: 'worker', ephemeral: false } } },
     { thread: { runtimeWorkspaceRoots: ['/untrusted'] } },
     { thread: { model: 'mismatched' } },
+    { thread: { modelProvider: 'mismatched' } },
     { thread: { sandbox: { type: 'readOnly', networkAccess: true } } },
     { servers: [{ name: 'untrusted' }] },
+    { rpcError: { code: -32601, message: 'Unsupported API with private data' } },
   ])('never submits a prompt to a worker that cannot confirm isolation %#', async options => {
     const w = worker(options)
-    await expect(w.generate()).rejects.toThrow('Apps generation failed')
+    await expect(w.generate()).rejects.toMatchObject({ code: 'apps_unsupported', message: 'Apps generation unavailable' })
     expect(w.sent.some(m => m.method === 'turn/start')).toBe(false)
     expect(w.close).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { method: 'error', params: { threadId: 'worker', error: { codexErrorInfo: 'modelNotFound', message: 'private' } } },
+    { method: 'turn/completed', params: { threadId: 'worker', turn: { error: { codexErrorInfo: 'modelNotFound' } } } },
+    { method: 'model/rerouted', params: { threadId: 'worker', toModel: 'unexpected' } },
+  ])('rejects unavailable or rerouted models without exposing the worker error %#', async event => {
+    const w = worker({ stream: emit => emit(event) })
+    await expect(w.generate()).rejects.toMatchObject({ code: 'apps_unsupported', message: 'Apps generation unavailable' })
+    expect(w.onDelta).not.toHaveBeenCalled()
+    expect(w.close).toHaveBeenCalledOnce()
+  })
+
+  it('does not mislabel a launch failure as missing support', async () => {
+    const w = worker({ rpcError: { code: -32603, message: 'private' } })
+    await expect(w.generate()).rejects.toThrow(/^Apps generation failed$/)
   })
 
   it.each([

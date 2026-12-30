@@ -57,3 +57,42 @@ describe('Apps intent', () => {
     expect(appsRequest(text)).toBeUndefined()
   })
 })
+
+describe('Apps hands-on trials and existing work', () => {
+  it.each([
+    '先把页面设计出来给我确认一下，暂时不用提交代码',
+    '让我直接点点看这个审批流程', '做成可下钻的漏斗', '用能动手试的例子演示梯度下降',
+    '做一个 RGB 调色盘，我想直接混色', '让我拖拽调整排班',
+    '把商品列表做成能勾选筛选条件的小样，先让我点点看。',
+    '我想试下改折扣以后总价怎么变，先做个可操作的报价单。',
+    '先别上线。把邀请成员的弹窗做成原型给我试用。',
+    '给我做个能调参数的模拟器，看看球怎么落下。', '先让我试一遍注册流程再写代码。',
+    '不是要 HTML 附件，我要可以直接切换方案的交互预览。',
+    '请不要提交 PR，先做个原型', '给我做个可以编辑项目名称的清单',
+    '做成能修改价格的报价单', '/apps 做一个可修改单价的报价单',
+    '/apps 帮我演示怎么把超过预算的项目筛出来',
+    'Mock up the checkout flow so I can try it before implementation.',
+    'Mock up a settings flow.', 'Let me click through the onboarding flow.',
+    'Build a clickable calendar with editable prices.', '别发文件，做成可下钻的漏斗',
+  ])('recognizes a trial or control, preserving the full design constraints: %s', text => {
+    expect(appsRequest(text)).toBe('explicit')
+    expect(appsBrief(text)).toBe(text.replace(/^\/apps /, ''))
+  })
+
+  it.each([
+    '上次的交互看板帮我预览一下', '昨晚的看板给我看看。', '打开上次做好的原型',
+    '帮我看看任务页现在有多少条待确认的记录。', '查询原型页面有多少人体验过',
+    '审批按钮点了没反应，看看这个页面哪里有问题。', '用户在反馈可交互看板打开慢，排查原因。',
+    '今天讨论的交互演示怎么打开？', '把「做一个可操作的原型给我试用」翻译成英文。',
+    '请帮我把 /apps 这条命令写进帮助文档。', '先写自动化测试，确认任务页面的功能没回归。',
+    '只给我文字解释，我想试一遍流程', '直接修改仓库里原型组件的代码',
+    '先做个原型再提交 PR', '我想先试一遍 shell 脚本', '请让我动手试一下发版',
+    '给我一份能编辑的文档', '生成可修改的 Excel 文件', '导出一个可点击的原型给我下载',
+    'Show me yesterday’s interactive dashboard.', 'How do I mock up a flow?',
+    'Please fix the clickable demo.', 'Give me a clickable form and commit it.',
+    '不要做可下钻的漏斗', '不用让我试一遍注册流程', "Don't make it clickable.",
+    '做个交互原型，生成一个本地文件', '给我做个原型，只要 HTML 源码', 'Create an interactive demo as a file.',
+  ])('does not authorize a separate job for a lookup, quote, file or code change: %s', text => {
+    expect(appsRequest(text)).toBeUndefined()
+  })
+})

@@ -13,7 +13,7 @@ import { AppsService } from '../src/apps/service.js'
 import { LarkBridgeStore } from '../src/store.js'
 
 function fixture(bindings: 'stub' | 'group' | 'p2p' = 'stub') {
-  const dir = mkdtempSync(join(tmpdir(), 'live-group-'))
+  const dir = mkdtempSync(join(tmpdir(), 'apps-group-'))
   let store = new LarkBridgeStore(dir)
   const shutdown = new AbortController()
   onTestFinished(() => { shutdown.abort(); store.close(); rmSync(dir, { recursive: true, force: true }) })
@@ -46,7 +46,7 @@ function fixture(bindings: 'stub' | 'group' | 'p2p' = 'stub') {
   return { store, bot, register, msg, group, service, api, binding, managed, reopen, shutdown }
 }
 
-describe('group Live overrides', () => {
+describe('group Apps overrides', () => {
   it('defaults legacy rows to inherit, rejects invalid modes and persists independent settings through the API', async () => {
     const { api, store, bot, group, register, reopen } = fixture()
     expect(LarkGroupConfigSchema.parse({ key: 'k', botId: bot.id, chatId: 'room' }).appsEnabled).toBe('inherit')
@@ -164,7 +164,7 @@ describe('group Live overrides', () => {
   })
 })
 
-describe('live preview sharing', () => {
+describe('Apps draft sharing', () => {
   it('persists per-partner and per-group consent through owner edits without changing other groups', async () => {
     const { store, bot, api, msg, group, register, reopen } = fixture()
     group('on')

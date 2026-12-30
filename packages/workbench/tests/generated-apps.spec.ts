@@ -89,7 +89,7 @@ describe('published sandbox pages', () => {
     expect(progress.mock.calls).toEqual([[example + '\n\n公开补充']])
     expect(tracker.result()).toBe(example)
     expect(tracker.hasAppsOutput).toBe(true)
-    expect(tracker.answerRef()).toEqual({ seq: 6, redacted: true })
+    expect(tracker.answerRef()).toEqual({ seq: 6, redacted: true, usedTools: true })
 
     const { service } = await setup()
     const prepare = vi.spyOn(service, 'prepare')
@@ -280,7 +280,7 @@ describe('published sandbox pages', () => {
   })
 
   it.each(['reply first', 'receipt first', 'source', 'other bot', 'normal'])(
-    'checks recalls before binding a Live post and recording its receipt (%s)', async order => {
+    'checks recalls before binding an Apps post and recording its receipt (%s)', async order => {
       const { service } = await setup()
       const registry = new TurnStateRegistry({
         appsAnswers: service, isDisposed: () => false, connections: { isActiveTransport: () => true },

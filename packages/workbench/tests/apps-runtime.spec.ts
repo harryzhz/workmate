@@ -2,10 +2,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import { RuntimeCatalog } from '../src/runtime-catalog.js'
 
-function fixture(chunks: unknown[] = [], external?: { generateApps?: (options: unknown) => Promise<string> }) {
+function fixture(chunks: unknown[] = [], external?: { supportsApps?: boolean; generateApps?: (options: unknown) => Promise<string> }) {
   const defaults = { provider: 'test-native', model: 'small' }
   const stream = vi.fn(async function* () { yield* chunks })
-  const providers = { get: (id: string) => id === 'test-worker' ? { id } : undefined, list: () => [], ...external }
+  const providers = { get: (id: string) => id === 'test-worker' ? { id, supportsApps: external?.supportsApps } : undefined, list: () => [], ...external }
   const catalog = new RuntimeCatalog({
     get: (id: string) => id === 'externalRuntimes' ? providers
       : id === 'agentDefaultModel' ? { currentSelection: () => defaults } : undefined,
@@ -30,12 +30,34 @@ describe('Apps model selection', () => {
     expect(stream).not.toHaveBeenCalled()
   })
 
-  it('fails closed on missing or failing workers and never leaks diagnostics', async () => {
-    for (const external of [{}, { generateApps: async () => { throw Error('private provider error') } }]) {
+  it('distinguishes unsupported workers from transient provider failures without changing identity', async () => {
+    const generateApps = vi.fn(async () => { throw Error('private provider error') })
+    for (const external of [{}, { supportsApps: false, generateApps }]) {
       const { input, catalog, stream } = fixture([], external)
-      await expect(catalog.generateApps({ ...input, agentPreset: 'test-worker' })).rejects.toThrow(/^Apps generation failed$/)
+      await expect(catalog.generateApps({ ...input, agentPreset: 'test-worker' })).rejects.toMatchObject({
+        name: 'AppsUnsupportedError', code: 'apps_unsupported',
+      })
       expect(stream).not.toHaveBeenCalled()
     }
+    expect(generateApps).not.toHaveBeenCalled()
+    const { input, catalog, stream } = fixture([], { generateApps })
+    await expect(catalog.generateApps({ ...input, agentPreset: 'test-worker' })).rejects.toThrow(/^Apps generation failed$/)
+    expect(stream).not.toHaveBeenCalled()
+  })
+
+  it('preserves only the unsupported code across runtime boundaries', async () => {
+    const { input, catalog, stream } = fixture([], {
+      generateApps: async () => { throw Object.assign(Error('private diagnostics'), { code: 'apps_unsupported' }) },
+    })
+    await expect(catalog.generateApps({ ...input, agentPreset: 'test-worker' })).rejects.toMatchObject({
+      message: 'Apps generation unavailable', code: 'apps_unsupported',
+    })
+    expect(stream).not.toHaveBeenCalled()
+  })
+
+  it.each(['NO_ADAPTER', 'MODEL_UNSUPPORTED', 'UNKNOWN_MODEL'])('classifies %s without exposing native details', async code => {
+    const { input, catalog } = fixture([{ type: 'finish', reason: { kind: 'error', failure: { code, message: 'private' } } }])
+    await expect(catalog.generateApps(input)).rejects.toMatchObject({ code: 'apps_unsupported', message: 'Apps generation unavailable' })
   })
 
   it.each([
@@ -43,7 +65,7 @@ describe('Apps model selection', () => {
     { model: 'not-default' }, { provider: 'not-default' },
   ])('does not send ambiguous or stale requests to a different provider %#', async overrides => {
     const { input, catalog, stream } = fixture()
-    await expect(catalog.generateApps({ ...input, ...overrides })).rejects.toThrow('Apps generation failed')
+    await expect(catalog.generateApps({ ...input, ...overrides })).rejects.toMatchObject({ code: 'apps_unsupported' })
     expect(stream).not.toHaveBeenCalled()
   })
 

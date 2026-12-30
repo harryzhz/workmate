@@ -2,6 +2,7 @@ import { isAppsPublic } from '@workmate/apps/apps-privacy'
 import type { AgentDecision } from '../session-coordinator.js'
 import type { TurnExecutionHooksInput } from '../inbound/turn-execution-hooks.js'
 import type { ActiveTurnRecord } from '../inbound/turn-state-registry.js'
+import { asksForDetails, designNotes } from './brief.js'
 import { directApps } from '../apps.js'
 import { deliverApps, AppsDeliveryError, retireForFallback } from './delivery.js'
 import { restoredPreviewReceipt } from './preview-card.js'
@@ -102,8 +103,11 @@ export async function finishApps(input: Delivery, turn: FinishingTurn, target?: 
   const canStart = generate && !turn.answer?.redacted && seq !== undefined && !!input.service?.jobs
   const text = generate && !canStart ? input.text + '\n\n未能确认本题的 Apps 生成权限，请重试。' : input.text
   const result = await deliverApps({ ...input, text, recoveredText: true })
-  if (canStart && !input.cancelled() && !input.signal.aborted) {
-    const started = input.service!.jobs.start({ delivery: input, seq, target, receipts: result.confirmed,
+  if (canStart && !asksForDetails(result.text) && !input.cancelled() && !input.signal.aborted) {
+    // The verified body alone may provide design context. A changed or tainted
+    // body can never be a substitute source of private or tool-derived facts.
+    const design = !turn.answer?.usedTools && input.text === result.text ? designNotes(result.text) : undefined
+    const started = input.service!.jobs.start({ delivery: input, seq, target, design, receipts: result.confirmed,
       preview: !!turn.preview?.allowed() })
     if (started === false && !input.cancelled() && !input.signal.aborted) {
       await deliverApps({ ...input, text: 'Apps 暂时无法启动，请稍后重试。', recoveredText: true, preceding: result.confirmed })

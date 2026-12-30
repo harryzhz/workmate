@@ -68,6 +68,7 @@ export interface RuntimeSwarmCapability {
 }
 
 export interface ExternalRuntimeSummary {
+  readonly supportsApps?: boolean
   readonly id: string
   readonly displayName: string
   readonly description: string
@@ -233,6 +234,20 @@ export interface RuntimeSubscriptionQuotasPayload {
 }
 
 const DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS = 5 * 60_000
+
+export class AppsUnsupportedError extends Error {
+  readonly code = 'apps_unsupported'
+  constructor() {
+    super('Apps generation unavailable')
+    this.name = 'AppsUnsupportedError'
+  }
+}
+
+function unsupportedAppsCode(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('code' in error)) return false
+  return error.code === 'apps_unsupported' || error.code === 'MODEL_UNSUPPORTED' ||
+    error.code === 'UNKNOWN_MODEL' || error.code === 'NO_ADAPTER'
+}
 
 export interface AppsGenerationInput {
   readonly agentPreset: string
@@ -411,21 +426,27 @@ export class RuntimeCatalog {
   async generateApps(input: AppsGenerationInput): Promise<string> {
     try {
       const directory = this.directory()
-      if (input.signal.aborted || !input.agentPreset.trim()) throw new Error()
-      if (directory?.get(input.agentPreset)) {
-        if (!directory.generateApps) throw new Error()
+      if (input.signal.aborted) throw new Error()
+      if (!input.agentPreset.trim()) throw new AppsUnsupportedError()
+      const external = directory?.get(input.agentPreset)
+      if (external) {
+        if (!directory?.generateApps || external.supportsApps === false) throw new AppsUnsupportedError()
         const source = await directory.generateApps(input)
         if (input.signal.aborted || !source.trim() || Buffer.byteLength(source) > MAX_APPS_BYTES) throw new Error()
         return source
       }
-      if (input.runtimeProfileId || !Object.hasOwn(BUILTIN_DSH_PRESETS, input.agentPreset)) throw new Error()
+      if (input.runtimeProfileId || !Object.hasOwn(BUILTIN_DSH_PRESETS, input.agentPreset) ||
+          typeof this.ctx.llm?.stream !== 'function') throw new AppsUnsupportedError()
       const current = input.provider && input.model ? undefined : this.readAgentDefaultSelection()
       const provider = input.provider || current?.provider
       const model = input.model || current?.model
       if (!provider || !model || this.isExternalProvider(provider) ||
-          (!input.provider && model !== current?.model) || (!input.model && provider !== current?.provider)) throw new Error()
+          (!input.provider && model !== current?.model) || (!input.model && provider !== current?.provider)) {
+        throw new AppsUnsupportedError()
+      }
       return await this.nativeApps(input, provider, model)
-    } catch {
+    } catch (error) {
+      if (!input.signal.aborted && unsupportedAppsCode(error)) throw new AppsUnsupportedError()
       // Providers and process launchers can include request bodies, credentials or paths in errors.
       throw new Error(input.signal.aborted ? 'Apps generation cancelled' : 'Apps generation failed')
     }
@@ -445,6 +466,7 @@ export class RuntimeCatalog {
           (chunk.type === 'block-start' && chunk.blockType === 'tool-call') ||
           (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) throw new Error()
       if (chunk.type === 'finish') {
+        if (chunk.reason.kind === 'error' && unsupportedAppsCode(chunk.reason.failure)) throw new AppsUnsupportedError()
         if (chunk.reason.kind !== 'stop') throw new Error()
         finished = true
       }

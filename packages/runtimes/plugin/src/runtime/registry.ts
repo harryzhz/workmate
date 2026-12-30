@@ -1,4 +1,4 @@
-import type { AppsGeneration } from '@workmate/runtime-codex'
+import { appsUnsupported, type AppsGeneration } from '@workmate/runtime-codex'
 import {
   ExternalCatalogLlmAdapter,
   normalizeCatalogModels,
@@ -244,7 +244,7 @@ export class ExternalRuntimeRegistry {
     if (!base?.generateApps || (profileId && !profile) || (def?.profileId && def.profileId !== profileId) ||
         (input.provider && input.provider !== def?.providerId &&
           (!profile || input.provider !== profileProviderId(base.id, profile.id)))) {
-      throw new Error('Apps generation unavailable')
+      throw appsUnsupported()
     }
     return base.generateApps(input, profile)
   }

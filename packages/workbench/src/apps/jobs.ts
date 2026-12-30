@@ -10,6 +10,7 @@ import { appsReplyAnchor, confirmedParts } from './audience.js'
 import { deliverApps, sendPreviewCard, withAppsReceipt, type Delivery, type PreviewCardReceipt } from './delivery.js'
 import { appsPrompt } from './design.js'
 import { appsHttpRequest } from './preview-card.js'
+import { needsDesign } from './brief.js'
 import type { AppsPreview } from './previews.js'
 import type { AppsService } from './service.js'
 import { appsRecallMatches } from './turn.js'
@@ -19,6 +20,7 @@ type Target = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' |
 interface Request {
   delivery: Delivery
   target: Target
+  design?: string
   seq: number
   receipts: readonly SendLarkReplyResult[]
   preview: boolean
@@ -35,6 +37,15 @@ interface Job extends Request {
 }
 const MAX_JOBS = 8
 const GENERATION_MS = 300_000
+const notices = {
+  unsupported: '当前运行时、模型或档案不支持隔离生成 Apps。请改用支持该能力的配置后重试。',
+  details: '请补充要试用的业务场景和主要操作，例如「排班时切换日期并查看冲突」。',
+  brief: '需求过长或含有不宜分享的信息。请只提供可公开的原型需求。',
+  privacy: '生成内容未通过隐私检查，Apps 未发布。请使用公开示例数据。',
+  timeout: 'Apps 生成超时，已停止本次任务。可稍后重试。',
+  runtime: 'Apps 运行时未完成生成。请检查当前模型是否可用，或稍后重试。',
+  preflight: 'Apps 修正后仍未通过安全或交互检查，未发布。可缩小演示范围后重试。',
+}
 const keyFor = (session: string, seq: number) => JSON.stringify([session, seq])
 
 // Jobs hold only the current attempt. No model output goes through the session,
@@ -131,7 +142,9 @@ export class AppsJobs {
   private async generateSource(job: Job, signal: AbortSignal) {
     const { agentPreset, runtimeProfileId, model, provider, userText } = job.target
     const brief = appsBrief(userText)
-    if (!this.generate || !brief || Buffer.byteLength(brief) > 16_384 || !isAppsPublic(brief)) return
+    if (!this.generate) return { failure: 'unsupported' } as const
+    if (!brief || Buffer.byteLength(brief) > 16_384 || !isAppsPublic(brief)) return { failure: 'brief' } as const
+    if (!job.design && needsDesign(brief)) return { failure: 'details' } as const
     let repair: string | undefined
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!this.current(job)) return
@@ -140,7 +153,7 @@ export class AppsJobs {
       let bytes = 0
       let lastPaint = 0
       const raw = await this.generate({ agentPreset, runtimeProfileId, model, provider,
-        prompt: appsPrompt(brief, repair), signal, onDelta: delta => {
+        prompt: appsPrompt(brief, repair, job.design), signal, onDelta: delta => {
           if (signal.aborted || generation !== job.generation) return
           bytes += Buffer.byteLength(delta)
           if (bytes > MAX_APPS_BYTES) throw Error('Apps 超出大小限制')
@@ -151,26 +164,34 @@ export class AppsJobs {
         } })
       if (signal.aborted || !this.current(job)) return
       const checked = checkApps(raw)
-      if (checked.ok) return checked.source
+      if (checked.ok) return { program: checked.source }
       // A failed attempt never supplies source, credentials or input state to its successor.
       job.grant?.revoke()
       job.preview = false
       job.draft = undefined
       job.generation = randomUUID()
-      if (checked.reason === 'privacy') return
+      if (checked.reason === 'privacy') return { failure: 'privacy' } as const
       repair = appsCheckHint(checked.reason, checked.detail)
     }
+    return { failure: 'preflight' } as const
   }
 
   private async run(job: Job) {
     const { delivery, seq, receipts, signal } = job
+    const deadline = Date.now() + GENERATION_MS
     let program: string | undefined
+    let reason: keyof typeof notices = 'runtime'
     try {
-      program = await appsHttpRequest(signal, Date.now() + GENERATION_MS, budget => this.generateSource(job, budget.signal))
-    } catch {
+      const result = await appsHttpRequest(signal, deadline, budget => this.generateSource(job, budget.signal))
+      if (!result) return
+      if ('program' in result) program = result.program
+      else reason = result.failure
+    } catch (error) {
       if (signal.aborted) return
-      delivery.warn('[workmate] Apps 生成失败或超时，已保留正文')
+      if (Date.now() >= deadline) reason = 'timeout'
+      else if (error instanceof Error && 'code' in error && error.code === 'apps_unsupported') reason = 'unsupported'
     }
+    if (!program) delivery.warn('[workmate] Apps 未发布（' + reason + '），已保留正文')
     const earlyCard = await job.sending
     if (!this.current(job)) return
     const valid = () => this.current(job)
@@ -179,7 +200,7 @@ export class AppsJobs {
       previewAttempt: !!job.sending, onPreviewRevoked: () => job.grant?.revoke(),
       onPublished: () => job.grant?.commit(),
       proposal: program ? { seq, program, generation: job.generation } : undefined,
-      text: program ? 'Apps · 可操作原型' : 'Apps 生成未通过，请精简需求后重试。',
+      text: program ? 'Apps · 可操作原型' : notices[reason],
       recoveredText: !program, empty: false,
     })
   }

@@ -20,7 +20,7 @@ const fixes: Record<Diagnostic, string> = {
   privacy: '移除页面中的敏感信息和私有链接。',
   syntax: '直接提供 UTF-8 HTML 片段，不加正文或代码围栏。检查闭合标签和脚本语法。',
   unsafe: '仅使用沙箱允许的标签、样式和本地操作，移除外部资源与受限接口。',
-  'unsupported-tag': '请改用常用静态标签。引文用 p，展开用 button 和内容区，避免 form、blockquote 和 details。',
+  'unsupported-tag': '请改用常用静态标签。引文用 p，用 button 切换 section 或 aside 详情区。避免 dialog、form、blockquote 和 details。',
   'unsupported-attribute': '移除事件属性、外部地址、额外命名空间或受限输入类型。',
   'restricted-style': '使用内联本地样式，移除外部引用、转义和复杂注释。',
   'restricted-script': '避免 action、top、parent、open、view 等受限标识符和 innerHTML。禁止给任何元素（包括 button）动态赋值 .type，控件类型写在 HTML 中。createElement 必须直接写允许的标签字面量（如 div、span、button、li、p），不要传变量或用标签参数封装。',

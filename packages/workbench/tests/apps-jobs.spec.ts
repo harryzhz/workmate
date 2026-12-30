@@ -163,6 +163,7 @@ it('expires only the draft after two minutes and cancels a hung generator at the
   expect(signal.aborted).toBe(true)
   expect((await h.read()).unavailable).toBe(true)
   expect(h.send).toHaveBeenCalledOnce()
+  expect(JSON.stringify(h.send.mock.calls)).toContain('生成超时')
   expect(vi.getTimerCount()).toBe(0)
 })
 
@@ -174,4 +175,86 @@ it('does not pass private input to a generator and releases its slot', async () 
   expect(h.generate).not.toHaveBeenCalled()
   expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/launchToken|打开 Apps/)
   expect(h.service.jobs.sequences('session')).toEqual([])
+})
+
+it('carries only design facts from this acknowledged response across a short follow-up and its repair', async () => {
+  const h = fixture()
+  const body = '任务页按待确认、进行中、已完成分组。支持看板和列表切换、搜索和按来源筛选，打开任务详情再返回仍保留筛选和当前选择。另有无关寒暄。'
+  const target = { ...h.target, userText: '今天的任务页功能，先给我设计页面确认。' }
+  const ack = Promise.withResolvers<ReturnType<typeof h.receipt>>()
+  h.send.mockImplementationOnce(() => ack.promise)
+  const sent = finishApps({ ...h.delivery, text: body }, { answer: { seq: 8, redacted: false },
+    appsDelivery: { mode: 'explicit', agentPreset: target.agentPreset } }, target as never)
+  await setImmediate()
+  expect(h.generate).not.toHaveBeenCalled()
+  ack.resolve(h.receipt('body'))
+  await sent
+  h.source.resolve('<button>缺少反馈</button>')
+  await setImmediate()
+  expect(h.generate).toHaveBeenCalledTimes(2)
+  for (const [args] of h.generate.mock.calls) {
+    const input = JSON.parse(args.prompt.split('\n').at(-1)!)
+    expect(input.brief).toBe(target.userText)
+    expect(input.design).toContain('待确认、进行中、已完成')
+    expect(input.design).toContain('看板和列表切换')
+    expect(input.design).toContain('保留筛选和当前选择')
+    expect(input.design).not.toContain('无关寒暄')
+    expect(args.model).toBe(target.model)
+    expect(args.agentPreset).toBe(target.agentPreset)
+  }
+})
+
+it.each(['tool', 'private', 'code', 'quote', 'wrong audience', 'clarification'])(
+  'does not dispatch unverified design notes from %s', async kind => {
+    const h = fixture()
+    let text = '按来源筛选，选择后查看详情。'
+    if (kind === 'private') text += 'launchToken'
+    if (kind === 'code') text += '<script>display()</script>'
+    if (kind === 'quote') text += '\n> 引用消息'
+    if (kind === 'clarification') text = '请补充需要试用的业务对象和操作。'
+    if (kind === 'wrong audience') h.send.mockResolvedValueOnce({ ...h.receipt('foreign'), chatId: 'another' })
+    const call = finishApps({ ...h.delivery, text }, { answer: { seq: 8, redacted: false,
+      ...(kind === 'tool' && { usedTools: true as const }) },
+      appsDelivery: { mode: 'explicit', agentPreset: 'standard' } }, h.target as never)
+    if (kind === 'wrong audience') await expect(call).rejects.toThrow('受众')
+    else await call
+    if (kind === 'wrong audience' || kind === 'clarification') expect(h.generate).not.toHaveBeenCalled()
+    else {
+      const input = JSON.parse(h.generate.mock.calls[0]![0].prompt.split('\n').at(-1)!)
+      expect(input).toEqual({ brief: '数量试算' })
+    }
+  })
+
+it.each(['unsupported', 'runtime'])('reports %s independently without echoing the exception or switching runtime', async mode => {
+  const h = fixture()
+  h.generate.mockRejectedValueOnce(Object.assign(Error('privateDiagnosis'), {
+    code: mode === 'unsupported' ? 'apps_unsupported' : 'provider_failure',
+  }))
+  h.start()
+  await setImmediate()
+  const delivery = JSON.stringify(h.send.mock.calls)
+  expect(delivery).toContain(mode === 'unsupported' ? '不支持隔离生成' : '运行时未完成')
+  expect(delivery + JSON.stringify(h.warn.mock.calls)).not.toMatch(/privateDiagnosis|精简需求|打开 Apps/)
+  expect(h.generate).toHaveBeenCalledOnce()
+})
+
+it.each(['先设计再确认', '先给我设计页面确认。', '先做个页面给我确认'])(
+  'requests a missing subject instead of inventing a prototype for %s', async userText => {
+    const h = fixture()
+    await finishApps(h.delivery, { answer: { seq: 8, redacted: false },
+      appsDelivery: { mode: 'explicit', agentPreset: 'standard' } }, { ...h.target, userText } as never)
+    await setImmediate()
+    expect(h.generate).not.toHaveBeenCalled()
+    expect(JSON.stringify(h.send.mock.calls)).toContain('请补充')
+    expect(h.send).toHaveBeenCalledTimes(2)
+    expect(h.service.answers('session')).toEqual([])
+  })
+
+it('uses an acknowledged design for a follow-up without a repeated subject', async () => {
+  const h = fixture()
+  await finishApps({ ...h.delivery, text: '排班日历按周分组，点击日期查看冲突。' },
+    { answer: { seq: 8, redacted: false }, appsDelivery: { mode: 'explicit', agentPreset: 'standard' } },
+    { ...h.target, userText: '先设计再确认' } as never)
+  expect(h.generate).toHaveBeenCalledOnce()
+  expect(h.generate.mock.calls[0]![0].prompt).toContain('排班日历按周分组')
 })

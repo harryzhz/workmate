@@ -54,7 +54,7 @@ describe('WorkMate install scripts & release plan', () => {
     expect(res.version).toMatch(/^\d+\.\d+\.\d+/)
   })
 
-  it('stages every versioned manifest including Live and leaves unrelated changes out of the release', () => {
+  it('stages every versioned manifest including Apps and leaves unrelated changes out of the release', () => {
     const dir = mkdtempSync(join(tmpdir(), 'workmate-release-index-'))
     const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
     const plan = (...args: string[]) => execFileSync(process.execPath, ['scripts/release-plan.mjs', ...args], {

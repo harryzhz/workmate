@@ -210,7 +210,7 @@ it.each(['rejected', 'unknown', 'cancel', 'recall'])(
   }, 10000)
 
 it.each(['success', 'rejected', 'offline', 'stop', 'recall', 'overall'])(
-  'gives each Live post its own bounded SDK deadline including the replacement tail (%s)', async mode => {
+  'gives each Apps post its own bounded SDK deadline including the replacement tail (%s)', async mode => {
     const { publish, service } = timedDelivery()
     const text = '起点' + 'x'.repeat(mode === 'overall' ? 180000 : 8000) + '\n\n末段' + 'y'.repeat(5000)
     const record = vi.fn()
