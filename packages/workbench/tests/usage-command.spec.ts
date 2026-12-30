@@ -285,12 +285,121 @@ describe('private subscription quota command', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it.each([
+    ['revoked', 'declined'], ['revoked', 'lost'], ['revoked', 'timeout'],
+    ['expired', 'declined'], ['expired', 'lost'], ['expired', 'timeout'],
+    ['unknown', 'lost'], ['unreadable', 'declined'], ['unchanged', 'lost'],
+  ])('handles %s while a confirmed card update is %s', async (change, receipt) => {
+    const f = fixture()
+    const applied = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<void>()
+    let changed = false
+    let visible = ''
+    f.query.mockResolvedValueOnce(snapshot(31, 'next')).mockImplementationOnce(async options => {
+      if (change !== 'unknown') options?.onValidityCheck?.(() => {
+        if (changed && change === 'unreadable') throw Error(secret)
+        return !changed || change !== 'expired'
+      })
+      return snapshot(67)
+    })
+    f.send.mockImplementation(async ({ content }) => {
+      visible = content
+      return { messageId: 'om_private' }
+    })
+    f.patch.mockImplementationOnce(async (_, card) => {
+      if (receipt !== 'declined') visible = JSON.stringify(card)
+      applied.resolve()
+      await response.promise
+    }).mockImplementation(async (_, card) => { visible = JSON.stringify(card) })
+    const result = f.run({ chatType: 'group' })
+    await applied.promise
+    expect(visible).toContain(receipt === 'declined' ? '31%' : '67%')
+    changed = true
+    if (change === 'revoked') f.getBot.mockReturnValue({ ...f.bot, adminUsers: [] })
+    if (receipt === 'timeout') await vi.advanceTimersByTimeAsync(15_001)
+    else response.reject(new Error(secret))
+    await result
+    response.resolve() // A late successful receipt must not reopen the old view.
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.send).toHaveBeenCalledOnce()
+    expect(f.query).toHaveBeenCalledTimes(2)
+    expect(f.patch).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 2)
+    if (change !== 'unchanged') {
+      expect(f.patch.mock.calls[1]![0]).toBe('om_private')
+      expect(f.patch.mock.calls[1]![2]).toMatchObject({ privateCard: true, throwOnError: true })
+      expect(visible).toContain(change === 'revoked' ? '已取消' : '失效')
+      expect(visible).not.toMatch(/%|更新中|private-test/)
+    }
+    expect(f.notices()).toContain('未收到')
+    expect(f.notices()).not.toMatch(/%|private-test/)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['reject', 'hang'])('bounds cleanup to one attempt when it also fails (%s)', async mode => {
+    const f = fixture()
+    const pending = Promise.withResolvers<RuntimeSubscriptionQuotasPayload>()
+    f.query.mockResolvedValueOnce(snapshot(31, 'next')).mockImplementationOnce(async options => {
+      options?.onValidityCheck?.(() => true)
+      return snapshot(52, 'last')
+    }).mockReturnValue(pending.promise)
+    let stoppedBeforeCleanup = false
+    let freshBudget = false
+    f.patch.mockImplementationOnce(async () => {
+      f.getBot.mockReturnValue({ ...f.bot, adminUsers: [] })
+      throw Error(secret)
+    }).mockImplementation(async (_, _card, options) => {
+      stoppedBeforeCleanup = f.query.mock.calls[2]?.[0]?.signal?.aborted === true
+      freshBudget = options?.signal?.aborted === false
+      if (mode === 'reject') throw Error(secret)
+      return new Promise(() => {})
+    })
+    const result = f.run()
+    await vi.advanceTimersByTimeAsync(15_001)
+    await result
+    pending.resolve(snapshot(78))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.patch.mock.calls.map(([id]) => id)).toEqual(['om_private', 'om_private'])
+    expect(stoppedBeforeCleanup).toBe(true)
+    expect(freshBudget).toBe(true)
+    expect(f.cards()[2]).toContain('已取消')
+    expect(f.cards()[2]).not.toContain('%')
+    expect(f.send).toHaveBeenCalledOnce()
+    expect(f.query).toHaveBeenCalledTimes(3)
+    expect(f.notices()).toContain('未收到')
+    expect(f.notices()).not.toMatch(/%|private-test/)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not guess the private card ID after a late first-send receipt and revocation', async () => {
+    const f = fixture()
+    const ack = Promise.withResolvers<{ messageId: string }>()
+    f.send.mockReturnValue(ack.promise)
+    const command = f.run({ chatType: 'group', messageId: 'om_incoming' })
+    await vi.advanceTimersByTimeAsync(20)
+    f.getBot.mockReturnValue({ ...f.bot, adminUsers: [] })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await command
+    ack.resolve({ messageId: 'om_late' })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.notices()).toContain('未收到')
+    expect(f.send).toHaveBeenCalledOnce()
+    expect(f.patch).not.toHaveBeenCalled()
+    expect(f.query).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it.each(['missing', 'rejected', 'patch', 'timeout'])('never falls back to the group on %s', async mode => {
     const f = fixture()
     f.query.mockResolvedValueOnce(snapshot(21, 'a'))
     if (mode === 'missing') f.send.mockResolvedValue({})
     if (mode === 'rejected') f.send.mockRejectedValue(new Error(secret))
-    if (mode === 'patch') f.patch.mockRejectedValue(new Error(secret))
+    if (mode === 'patch') {
+      f.query.mockImplementationOnce(async options => {
+        options?.onValidityCheck?.(() => true)
+        return snapshot(73)
+      })
+      f.patch.mockRejectedValue(new Error(secret))
+    }
     if (mode === 'timeout') f.send.mockReturnValue(new Promise(() => {}))
     const result = f.run({ chatType: 'group' })
     await vi.advanceTimersByTimeAsync(16_000)

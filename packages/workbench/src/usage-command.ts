@@ -26,6 +26,16 @@ function expired(view: UsageView | 'error'): boolean {
   }
 }
 
+// A missing PATCH receipt cannot tell us whether the old or the new reading is visible.
+function failedPatchCleanup(view: UsageView, canRead: () => boolean): 'cancelled' | 'invalidated' | undefined {
+  try {
+    if (!canRead()) return 'cancelled'
+    if (view.isCurrent?.() !== true) return 'invalidated'
+  } catch {
+    return 'invalidated'
+  }
+}
+
 // A long poll must resume within five seconds, even if a card request is still in flight.
 // Every revision is a full view, so one pending snapshot is enough for a slow writer.
 async function* usageViews(
@@ -159,21 +169,24 @@ export async function handleUsageCommand(host: SlashCommandHost, input: SlashCom
   try {
     for await (const view of usageViews(host.runtimes, canRead, command.args === 'refresh', signal)) {
       if (signal.aborted || !canRead()) break
-      try {
-        // The producer may already have finished while a previous card awaited its receipt.
-        if (!expired(view)) {
+      // The producer may already have finished while a previous card awaited its receipt.
+      if (!expired(view)) {
+        try {
           await write(buildUsageCard(view), signal)
-          if (signal.aborted || !canRead()) break
-          if (!expired(view)) continue
+        } catch (error) {
+          if (!messageId || view === 'error' || view.invalidated || !view.items.length) throw error
+          if (signal.aborted) break
+          const reason = failedPatchCleanup(view, canRead)
+          stop.abort()
+          // Only clear the confirmed card, once, with a budget independent of the failed PATCH.
+          if (reason) await deliverCard(usageTransport, senderOpenId, messageId, buildUsageCard(reason))
+          throw error
         }
-        await write(buildUsageCard('invalidated'), signal)
-        break
-      } catch (error) {
-        // A cancelled PATCH can still leave the previous card visible. Close that card
-        // with a fresh bounded request, but never repeat a send with an unknown receipt.
-        if (!signal.aborted || !messageId) throw error
-        break
+        if (signal.aborted || !canRead()) break
+        if (!expired(view)) continue
       }
+      await write(buildUsageCard('invalidated'), signal)
+      return
     }
     if (host.shutdownSignal?.aborted || !canRead()) {
       if (messageId) await write(buildUsageCard('cancelled'))
