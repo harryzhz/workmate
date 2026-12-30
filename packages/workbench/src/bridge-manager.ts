@@ -47,11 +47,8 @@ import { LarkDirectoryEnricher } from './directory-enrichment.js'
 import { DreamingService } from './dreaming-service.js'
 import { ExternalSessionLinkTracker } from './external-session-links.js'
 import {
-  clearBridgeHotReloadSwap,
   createBridgeSwapGuard,
   getHotReloadRecoveryReport,
-  isBridgeHotReloadSwapping,
-  markBridgeHotReloadSwap,
   sweepUnclaimedDetachedHandles,
 } from './hot-reload-handoff.js'
 import { MemberIdentityService } from './identity/identity-service.js'
@@ -727,13 +724,13 @@ export class LarkBridgeManager {
         cancelDrain: (updateId) => this.drain.cancelDrain(updateId),
         prepareHotReloadSwap: (operationId) => {
           this.drain.commitHotReloadSwap(operationId)
-          markBridgeHotReloadSwap(config.dataDir, operationId)
+          this.swap.beginUpdate(operationId)
         },
         finishHotReloadSwap: (operationId, opts) => {
-          clearBridgeHotReloadSwap(config.dataDir, operationId)
-          if (opts?.disposeDetached && !isBridgeHotReloadSwapping(config.dataDir)) {
-            void sweepUnclaimedDetachedHandles(config.dataDir, { forceAll: true }).catch(() => {})
-          }
+          if (!this.swap.finishUpdate(operationId) || !opts?.disposeDetached) return
+          void sweepUnclaimedDetachedHandles(config.dataDir, { forceAll: true }).catch((err) => {
+            this.ctx.logger.warn(`[workmate] failed to release detached agents: ${err instanceof Error ? err.message : String(err)}`)
+          })
         },
         countActiveExternalAgents: () => {
           try {

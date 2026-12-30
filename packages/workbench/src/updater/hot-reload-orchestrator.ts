@@ -163,6 +163,7 @@ function createOperationPublisher(statusFile: string): (next: PluginUpdateOperat
       next.status === 'succeeded' || next.status === 'failed' || next.status === 'rolled_back'
     if (finished) {
       state.active = undefined
+      state.bridgeSwap = undefined
       state.drainAbort = undefined
       state.drainForceRequested = false
       state.last = next

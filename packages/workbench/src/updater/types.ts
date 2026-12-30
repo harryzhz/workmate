@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { atomicWriteTextFile } from '../atomic-fs.js'
 import type { DreamingService } from '../dreaming-service.js'
-import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
+import type { BridgeSwapMarker, HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { BridgeLifecycleStatus } from '../types.js'
 
 export type ManagedPluginId = 'workmate'
@@ -223,6 +223,8 @@ export interface PluginUpdateServiceOptions {
 export interface GlobalUpdateState {
   starting?: boolean
   active?: PluginUpdateOperation
+  /** Shared across module reloads, never written to the operation status file. */
+  bridgeSwap?: BridgeSwapMarker
   last?: PluginUpdateOperation
   drainAbort?: AbortController
   drainForceRequested?: boolean
@@ -286,6 +288,7 @@ export function resetGlobalUpdateState(): void {
   const state = getGlobalUpdateState()
   state.starting = false
   state.active = undefined
+  state.bridgeSwap = undefined
   state.last = undefined
   state.drainAbort = undefined
   state.drainForceRequested = false
