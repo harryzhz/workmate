@@ -1,3 +1,5 @@
+import { sourceTime } from './topic-admissions.js'
+import type { ExecutionResult } from '../topics/topic-execution.js'
 import type { TaskOutcome } from '../topics/topic-lifecycle.js'
 import { isTopicStatus, stripCapabilityLinks, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
 import { boardText } from '../topics/topic-board-privacy.js'
@@ -177,12 +179,17 @@ export class TopicRepo {
 
   // Source identifiers stay inside the lifecycle code, never in topic DTOs.
   taskEvidence(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>) {
-    return this.db.prepare(
+    const row = this.db.prepare(
       `SELECT task_outcome AS outcome, task_source_at_ms AS sourceTime, task_source_id AS sourceId,
-              task_follow_up_error AS followUpError
+              task_follow_up_error AS followUpError, task_result_started_at_ms AS started, task_result_order AS seq
          FROM chat_topics WHERE chat_id = ? AND topic_anchor = ?`,
-    ).get(key.chatId, key.topicAnchor) as
-      { outcome: TaskOutcome | null; sourceTime: number | null; sourceId: string | null; followUpError: string | null } | undefined
+    ).get(key.chatId, key.topicAnchor) as {
+      outcome: TaskOutcome | null; sourceTime: number | null; sourceId: string | null
+      followUpError: string | null; started: number | null; seq: number | null
+    } | undefined
+    if (!row) return undefined
+    const { started, seq, ...evidence } = row
+    return { ...evidence, position: started != null && seq != null ? { startedAtMs: started, order: seq } : undefined }
   }
 
   recordFailedFollowUp(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): void {
@@ -193,19 +200,22 @@ export class TopicRepo {
   recordTaskOutcome(
     key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
     outcome: TaskOutcome | null,
-    source?: { messageId: string; createTimeMs: number; createTimeEstimated?: boolean },
-    sessionId?: string,
+    result?: Pick<ExecutionResult, 'source' | 'sessionId' | 'position' | 'newerReceipt'>,
   ): void {
-    const time = source && !source.createTimeEstimated && Number.isFinite(source.createTimeMs)
-      ? source.createTimeMs : null
+    const { source, position, sessionId, newerReceipt = false } = result ?? {}
+    const time = source ? sourceTime(source) : null
     this.db.prepare(
       `UPDATE chat_topics SET task_outcome = $outcome,
          task_source_id = COALESCE($source, task_source_id),
+         task_result_started_at_ms = CASE WHEN $source IS NULL THEN task_result_started_at_ms ELSE $started END,
+         task_result_order = CASE WHEN $source IS NULL THEN task_result_order ELSE $seq END,
          task_source_at_ms = CASE WHEN $source IS NULL THEN task_source_at_ms ELSE $time END,
-         latest_session_id = COALESCE($session, latest_session_id),
+         task_result_session_id = CASE WHEN $source IS NULL THEN task_result_session_id ELSE $session END,
+         latest_session_id = CASE WHEN $newerReceipt THEN latest_session_id ELSE COALESCE($session, latest_session_id) END,
          task_follow_up_error = CASE WHEN $outcome IN ('delivered', 'manual_reopen') THEN NULL ELSE task_follow_up_error END
        WHERE chat_id = $chat AND topic_anchor = $anchor`,
     ).run({
+      $started: position?.startedAtMs ?? null, $seq: position?.order ?? null, $newerReceipt: Number(newerReceipt),
       $outcome: outcome, $source: source?.messageId ?? null, $time: time, $session: sessionId ?? null,
       $chat: key.chatId, $anchor: key.topicAnchor,
     })

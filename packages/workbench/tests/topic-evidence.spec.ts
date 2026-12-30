@@ -54,7 +54,7 @@ describe('topic lifecycle evidence', () => {
     original.close()
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(47)
+      expect(upgraded.getStats().schemaVersion).toBe(49)
       expect(upgraded.prepare('SELECT * FROM chat_topics').get()).toMatchObject({
         task_outcome: null, task_source_id: null, task_source_at_ms: null, status: 'active', updated_at_ms: 2,
       })
@@ -63,11 +63,11 @@ describe('topic lifecycle evidence', () => {
     try { expect(old.prepare('SELECT status FROM chat_topics').get()?.status).toBe('active') } finally { old.close() }
   })
 
-  it('adds obligations to an existing v46 store without changing the winning receipt', () => {
+  it.each([46, 47])('upgrades a v%s store without changing the winning receipt', version => {
     const dir = mkdtempSync(join(tmpdir(), 'task-upgrade-'))
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
-    const file = join(dir, 'v46.db')
-    const original = new BridgeDatabase(file, { migrations: ALL_MIGRATIONS.filter(m => m.version <= 46) })
+    const file = join(dir, 'prior.db')
+    const original = new BridgeDatabase(file, { migrations: ALL_MIGRATIONS.filter(m => m.version <= version) })
     original.exec(`INSERT INTO chat_topics(chat_id,topic_anchor,owner_bot_id,created_at_ms,updated_at_ms,
       status,status_reason,task_outcome,task_source_id,task_source_at_ms,latest_session_id)
       VALUES ('team','root','writer',1,3,'done','auto_done','delivered','source',2,'session')`)
@@ -75,17 +75,19 @@ describe('topic lifecycle evidence', () => {
     original.close()
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.listAppliedMigrations().filter(m => m.version <= 46)).toEqual(history)
+      expect(upgraded.listAppliedMigrations().filter(m => m.version <= version)).toEqual(history)
       expect(upgraded.prepare('SELECT * FROM chat_topics').get()).toMatchObject({
         status: 'done', task_source_id: 'source', task_source_at_ms: 2, latest_session_id: 'session',
         task_follow_up_error: null, updated_at_ms: 3,
+        task_result_started_at_ms: null, task_result_order: null, task_result_session_id: null,
       })
       expect(upgraded.getStats().tableCounts.topic_handoffs).toBe(0)
+      expect(upgraded.getStats().tableCounts.topic_admissions).toBe(0)
       expect(upgraded.integrityCheck().ok).toBe(true)
     } finally { upgraded.close() }
   })
 
-  it('preserves a separately installed v45 migration when adding task evidence', () => {
+  it.each([45, 48])('preserves independent migrations through v%s when adding task evidence', version => {
     const dir = mkdtempSync(join(tmpdir(), 'task-upgrade-'))
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
     const file = join(dir, 'prior.db')
@@ -93,14 +95,21 @@ describe('topic lifecycle evidence', () => {
     const v45 = ALL_MIGRATIONS.find(m => m.version === 45 && !m.name.endsWith('_topic_lifecycle')) ?? {
       version: 45, name: '045_independent', sql: 'CREATE TABLE unrelated_data (id INTEGER PRIMARY KEY)',
     }
-    const original = new BridgeDatabase(file, { migrations: [...previous, v45] })
+    const migrations = [...previous, v45]
+    if (version === 48) {
+      migrations.push(...ALL_MIGRATIONS.filter(m => m.version === 46 || m.version === 47))
+      migrations.push(ALL_MIGRATIONS.find(m => m.version === 48 && !m.name.endsWith('_topic_admissions')) ?? {
+        version: 48, name: '048_independent', sql: 'CREATE TABLE other_data (id INTEGER PRIMARY KEY)',
+      })
+    }
+    const original = new BridgeDatabase(file, { migrations })
     const history = original.listAppliedMigrations()
     original.close()
 
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(47)
-      expect(upgraded.listAppliedMigrations().filter(m => m.version <= 45)).toEqual(history)
+      expect(upgraded.getStats().schemaVersion).toBe(49)
+      expect(upgraded.listAppliedMigrations().filter(m => m.version <= version)).toEqual(history)
       expect(upgraded.integrityCheck().ok).toBe(true)
     } finally { upgraded.close() }
   })

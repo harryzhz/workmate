@@ -2019,11 +2019,12 @@ describe('task outcomes after reply and handoff settlement', () => {
     vi.mocked(host.connections.isActiveTransport).mockReturnValue(false)
     const pipeline = new InboundPipeline(host)
     const now = Date.now()
-    const source = makeMsg({ botId: bot.id, rootId: 'om_root', threadId: 'omt_thread', createTimeMs: now })
+    const source = makeMsg({ botId: bot.id, larkAppId: bot.larkAppId, rootId: 'om_root', threadId: 'omt_thread', createTimeMs: now })
     const sending = topics.beginExecution({ msg: source, startedAtMs: now, sessionMode: 'thread' })!
     sending.outcome = 'handoff'
     const handoff = {
-      ...source, messageId: 'local_handoff', botId: 'peer', senderType: 'bot' as const, createTimeMs: now + 1, localBusSynthetic: true,
+      ...source, messageId: 'local_handoff', botId: 'peer', larkAppId: 'cli_peer', senderType: 'bot' as const,
+      createTimeMs: now + 1, localBusSynthetic: true,
     }
     const receiving = pipeline.handleInbound('peer', transport, handoff)
     const next = successor !== 'rejected' && topics.beginExecution({

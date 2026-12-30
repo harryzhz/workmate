@@ -89,6 +89,7 @@ interface RunLiveTurnReattachInput {
 }
 
 interface DeliverRecoveredCompletedTurnInput {
+  readonly admissions?: readonly import('../storage/topic-admissions.js').TopicAdmission[]
   readonly pageDetected?: boolean
   readonly targets?: RecoveredReplyTargets
   readonly bot: LarkBotConfig | undefined
@@ -234,6 +235,7 @@ function buildReattachBatchItems(
     })
     mActiveTurn.topicExecution = host.topics?.beginExecution({
       msg: mMsg, startedAtMs: member.startedAtMs, sessionId, recovery: true,
+      admissions: host.topics?.captureAdmissions?.([member]),
       routeKey: mDecision.routeKey, replyMode: mDecision.replyMode, sessionMode: mDecision.sessionMode,
     })
     return {
@@ -1303,7 +1305,7 @@ export async function deliverRecoveredCompletedTurn(
   const turn = members.at(-1)
   const execution = turn?.inboundMsg && host.topics?.beginExecution({
     msg: turn.inboundMsg, startedAtMs: turn.startedAtMs, sessionId: turn.sessionId,
-    recovery: true, routeKey: turn.routeKey, replyMode: turn.replyMode,
+    recovery: true, routeKey: turn.routeKey, replyMode: turn.replyMode, admissions: input.admissions,
     recoverySources: () => survivors().flatMap(member => member.inboundMsg ? [member.inboundMsg] : []),
   })
   try {

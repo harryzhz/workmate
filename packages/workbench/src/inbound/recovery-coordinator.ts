@@ -449,8 +449,9 @@ export class TurnRecoveryCoordinator {
     if (!last) return true
     // Claiming the persisted row precedes a potentially slow CoT close. Keep
     // this topic busy until the actual delivery execution has taken over.
+    const admissions = this.host.topics?.captureAdmissions?.(ready)
     const reservation = last.inboundMsg && this.host.topics?.beginExecution({
-      msg: last.inboundMsg, routeKey: last.routeKey, replyMode: last.replyMode,
+      msg: last.inboundMsg, routeKey: last.routeKey, replyMode: last.replyMode, admissions,
       startedAtMs: last.startedAtMs, sessionId: last.sessionId, recovery: true, reservation: true,
       recoverySources: () => ready.flatMap(member => member.inboundMsg ? [member.inboundMsg] : []),
     })
@@ -463,7 +464,7 @@ export class TurnRecoveryCoordinator {
         await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
         const lead = claimed.at(-1)!
         await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
-          bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets,
+          bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets, admissions,
           pageDetected: inspection.pageDetected,
           replyText: inspection.replyText,
           missedIntermediates: inspection.missedIntermediates,
@@ -689,6 +690,7 @@ export class TurnRecoveryCoordinator {
     for (const followup of survivingFollowups) {
       this.recoveringTurnIds.add(followup.id)
       const execution = followup.inboundMsg && this.host.topics?.beginExecution({
+        admissions: this.host.topics?.captureAdmissions?.([followup]),
         msg: followup.inboundMsg, routeKey: followup.routeKey, replyMode: followup.replyMode,
         startedAtMs: followup.startedAtMs, sessionId: followup.sessionId, recovery: true, reservation: true,
       })
@@ -1170,6 +1172,7 @@ export class TurnRecoveryCoordinator {
       traceId,
       {
         pendingTurnId: item.id,
+        admissions: this.host.topics?.captureAdmissions?.([item, ...peerItems]),
         mergedInput: replayMsg.mergedInput,
         replayMentionIds: decision.trigger === 'active-thread' ? replayMentionIds(item, peerItems) : undefined,
         pageDelivery: replayMsg.pageDelivery ??

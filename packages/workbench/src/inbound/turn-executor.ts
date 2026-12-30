@@ -322,6 +322,7 @@ export class InboundTurnExecutor {
         replyMode: preStage.routedDecision.replyMode,
         routeKey: preStage.routedDecision.routeKey,
         recovery: Boolean(recovery),
+        admissions: recovery?.admissions,
         ...(replaySources ? {
           recoverySources: () => replaySources.filter(source =>
             !this.registry.isMessageRecalled(bot.id, source.messageId, Date.now(), source.chatId)),

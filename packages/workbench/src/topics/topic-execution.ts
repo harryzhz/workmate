@@ -1,5 +1,6 @@
 import type { InboundLarkMessage } from '@workmate/channel-lark'
 import type { TaskOutcome } from './topic-lifecycle.js'
+import { isLater, type ExecutionOrder } from '../storage/topic-admissions.js'
 import type { TopicKey } from '../storage/topic-evidence.js'
 
 export type ExecutionReaction = 'active' | 'done' | null
@@ -8,6 +9,8 @@ export type ExecutionOutcome = Exclude<TaskOutcome, 'manual_reopen' | 'running'>
 export type TaskSource = Pick<InboundLarkMessage, 'messageId' | 'createTimeMs' | 'createTimeEstimated'>
 
 export interface ExecutionResult {
+  readonly position?: ExecutionOrder
+  readonly newerReceipt?: boolean
   readonly outcome: ExecutionOutcome
   readonly source: TaskSource
   readonly sessionId?: string
@@ -26,20 +29,9 @@ export interface TopicExecution {
   readonly finish: () => Promise<void>
 }
 
-interface ExecutionOrder {
-  readonly startedAtMs: number
-  readonly order: number
-}
-
-function isLater(a: ExecutionOrder | undefined, b: ExecutionOrder): boolean {
-  return !!a && (a.startedAtMs > b.startedAtMs || (a.startedAtMs === b.startedAtMs && a.order > b.order))
-}
-
 interface ExecutionGroup {
   running: number
   reservations: Set<{ accepts: (messageId: string) => boolean; taken: boolean }>
-  latest?: ExecutionOrder & ExecutionResult
-  newestStart?: number
   receipt?: ExecutionOrder
 }
 
@@ -50,22 +42,21 @@ function keyOf(topic: TopicKey): string {
 /**
  * The turn registry releases its claim before sending. Keep the topic busy through
  * delivery and dispatch, including queued followers and other bots on this host.
- * Only retain the newest result while overlapping calls drain, never a turn history.
+ * Persist each independent result immediately, but defer the reaction until the group drains.
  */
 export class TopicExecutions {
   private readonly groups = new Map<string, ExecutionGroup>()
-  private order = 0
 
   begin(
     topic: TopicKey,
-    startedAtMs: number,
-    onIdle: (result?: ExecutionResult) => Promise<void>,
+    onFinish: (result?: ExecutionResult) => Promise<void>,
     options: {
       currentSource?: TopicExecution['currentSource']
       reservation?: boolean
-      source: TaskSource
+      source: InboundLarkMessage
       sessionId?: string
-      retryOf?: string
+      admission: (source: InboundLarkMessage) => ExecutionOrder & { retryOf?: string | null }
+      superseded: (position: ExecutionOrder) => boolean
       onRefused?: () => void
       sources?: () => readonly InboundLarkMessage[]
     },
@@ -76,8 +67,6 @@ export class TopicExecutions {
     const group: ExecutionGroup = this.groups.get(key) ?? { running: 0, reservations: new Set() }
     this.groups.set(key, group)
     group.running++
-    if (!reservation) group.newestStart = Math.max(group.newestStart ?? startedAtMs, startedAtMs)
-    const stamp = { startedAtMs, order: ++this.order }
     // A different request on the same session cannot consume a queued follow-up.
     const slot = reservation ? {
       taken: false,
@@ -97,7 +86,8 @@ export class TopicExecutions {
       outcome: reservation ? 'joined' : 'stopped',
       hasSuccessor: () => !!slot?.taken,
       claimReceipt: () => {
-        if (isLater(group.latest, stamp) || isLater(group.receipt, stamp)) return false
+        const stamp = options.admission(currentSource?.() ?? options.source)
+        if (options.superseded(stamp) || isLater(group.receipt, stamp)) return false
         group.receipt = stamp
         return true
       },
@@ -110,25 +100,19 @@ export class TopicExecutions {
           if (!slot.taken && execution.outcome === 'failed') options.onRefused?.()
         } else if (currentSource && !survivor) execution.outcome = 'interrupted'
         finished = true
-        const { latest } = group
+        if (--group.running === 0) this.groups.delete(key)
         // A steered input joined the original turn and has no independent result.
-        if (execution.outcome !== 'joined' && !isLater(latest, stamp)) {
-          const { messageId, createTimeMs, createTimeEstimated } = survivor ?? options.source
-          group.latest = {
-            ...stamp, outcome: execution.outcome, sessionId: execution.sessionId, retryOf: options.retryOf,
-            source: { messageId, createTimeMs, createTimeEstimated },
-          }
-        }
-        if (--group.running > 0) return
-        this.groups.delete(key)
-        await onIdle(group.latest)
+        if (execution.outcome === 'joined') return onFinish()
+        const source = survivor ?? options.source
+        const position = options.admission(source)
+        return onFinish({
+          position, newerReceipt: isLater(group.receipt, position),
+          outcome: execution.outcome, sessionId: execution.sessionId,
+          retryOf: position.retryOf ?? undefined, source,
+        })
       },
     }
     return execution
-  }
-
-  isOlder(topic: TopicKey, startedAtMs: number): boolean {
-    return (this.groups.get(keyOf(topic))?.newestStart ?? startedAtMs) > startedAtMs
   }
 
   has(topic: TopicKey): boolean {

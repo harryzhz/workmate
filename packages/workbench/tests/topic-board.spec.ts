@@ -719,7 +719,7 @@ describe('group task board Pin commands', () => {
       await vi.waitFor(() => expect(mock.transport.addReaction).toHaveBeenCalled())
       const execution = topics.beginExecution({
         msg: {
-          botId: bot.id, chatId, chatType: 'group', rootId: topicAnchor, messageId: 'om_new',
+          botId: bot.id, larkAppId: bot.larkAppId, chatId, chatType: 'group', rootId: topicAnchor, messageId: 'om_new',
           senderType: 'user', createTimeMs: Date.now() + 1,
         } as InboundLarkMessage,
         sessionMode: 'thread', startedAtMs: Date.now(),

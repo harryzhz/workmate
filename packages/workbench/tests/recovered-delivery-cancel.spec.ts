@@ -5,9 +5,17 @@ import {
   LarkBotConfigSchema, LarkBotTransport, LarkGroupConfigSchema,
   type InboundLarkMessage, type SendLarkReplyOptions,
 } from '@workmate/channel-lark'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { InboundPipeline, type InboundPipelineHost } from '../src/inbound-pipeline.js'
+import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
+import { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
+import { TurnStateRegistry } from '../src/inbound/turn-state-registry.js'
+import { InboundMediaCache } from '../src/media-intake.js'
+import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js'
+import { reconcileTopicHistory } from '../src/storage/topic-evidence.js'
 import { LarkBridgeStore } from '../src/store.js'
+import { taskPage } from '../src/topics/task-service.js'
+import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
 import { TopicService } from '../src/topics/topic-service.js'
 import type { LarkPendingTurn } from '../src/types.js'
 
@@ -27,6 +35,38 @@ const handoff = (summary: string) => ({
 })
 const first = { messageId: 'om_first' }
 const survivor = { ...first, pendingHandoff: handoff('有效请求') }
+
+function recoveryHost(
+  store: LarkBridgeStore, transport: LarkBotTransport,
+  messages: string[] = ['最终答复'], beforeRead?: () => Promise<void>,
+) {
+  const read = async () => {
+    await beforeRead?.()
+    return { events: [
+      { type: 'turn/start', data: { turn: 1 } },
+      ...messages.map(text => ({ type: 'assistant/message', data: {
+        turn: 1, message: { role: 'assistant', content: [{ type: 'text', text }] },
+      } })),
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ] }
+  }
+  const ctx = {
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    agents: { get: () => undefined }, sessions: { get: () => undefined },
+    get: (key: string) => key === 'sessionPersistence'
+      ? { open: async () => ({ read, close: async () => {} }) } : undefined,
+  } as unknown as InboundPipelineHost['ctx']
+  const dispatchStagedHandoff = vi.fn()
+  const topics = new TopicService({ ctx, store, getTransport: () => transport })
+  const host = {
+    ctx, store, topics, isDisposed: () => false, sessionWebUrl: () => undefined,
+    connections: { getTransport: () => transport, isActiveTransport: () => true },
+    sessions: { reclaimLiveAgent: () => undefined, getActor: () => undefined },
+    titleGuard: { ensureCleanSessionTitle: vi.fn() }, shutdownSignal: new AbortController().signal,
+    triage: { context: { recordWorkerReply: vi.fn() } }, peerCollab: { dispatchStagedHandoff },
+  } as unknown as InboundPipelineHost
+  return { host, topics, dispatchStagedHandoff }
+}
 
 async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean, options: {
   initial?: 'manual' | 'automatic'
@@ -58,31 +98,10 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
   })
   const addReaction = vi.fn(async (_root: string, emoji: string) => 'rx_' + emoji)
   const transport = { sendReply, addReaction, removeReaction: vi.fn(async () => {}) } as unknown as LarkBotTransport
-  const dispatchStagedHandoff = vi.fn()
-  const read = async () => {
-    if (phase === 'read') await pause()
-    const messages = phase === 'intermediate' ? ['进度一', '进度二', '最终答复'] : ['最终答复']
-    return { events: [
-      { type: 'turn/start', data: { turn: 1 } },
-      ...messages.map(text => ({ type: 'assistant/message', data: {
-        turn: 1, message: { role: 'assistant', content: [{ type: 'text', text }] },
-      } })),
-      { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-    ] }
-  }
-  const ctx = {
-    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-    agents: { get: () => undefined }, sessions: { get: () => undefined },
-    get: (key: string) => key === 'sessionPersistence'
-      ? { open: async () => ({ read, close: async () => {} }) } : undefined,
-  } as unknown as InboundPipelineHost['ctx']
-  const topics = new TopicService({ ctx, store, getTransport: () => transport })
-  const host = {
-    ctx, store, topics, isDisposed: () => false, sessionWebUrl: () => undefined,
-    connections: { getTransport: () => transport, isActiveTransport: () => true },
-    sessions: { reclaimLiveAgent: () => undefined, getActor: () => undefined },
-    peerCollab: { dispatchStagedHandoff },
-  } as unknown as InboundPipelineHost
+  const { topics, host, dispatchStagedHandoff } = recoveryHost(
+    store, transport, phase === 'intermediate' ? ['进度一', '进度二', '最终答复'] : undefined,
+    phase === 'read' ? pause : undefined,
+  )
   await topics.recordReplyDelivery({
     bot, msg: msg(scope.rootId), sessionId, sessionMode: 'thread',
     sent: { messageId: 'om_prior', ...scope },
@@ -475,4 +494,268 @@ describe('completed recovery during Lark SDK rate-limit backoff', () => {
       expect(f.dispatchStagedHandoff).not.toHaveBeenCalled()
     } finally { vi.useRealTimers(); f.close() }
   })
+})
+
+const taskKey = { chatId: scope.chatId, topicAnchor: scope.rootId }
+type DeliveryMode = 'live' | 'running' | 'interrupted'
+
+// Only the channel and the completed SDK turn are simulated. Both partners register
+// real pending rows and settle through the same claim path as a live delivery.
+function restartScenario() {
+  const dir = mkdtempSync(join(tmpdir(), 'workmate-topic-restart-'))
+  const sendReply = vi.fn(async (input: SendLarkReplyOptions) => ({
+    ...scope, messageId: 'om_receipt_' + input.replyToMessageId,
+  }))
+  const transport = { sendReply, getCachedUserName: () => 'Demo', removeReaction: vi.fn() } as unknown as LarkBotTransport
+
+  function open() {
+    const store = new LarkBridgeStore(dir)
+    const { topics, host } = recoveryHost(store, transport)
+    const registry = new TurnStateRegistry(host)
+    const delivery = new TurnReplyDelivery(host, registry, new InboundPayloadHydrator(host))
+    return { store, topics, host, registry, delivery, close: () => { topics.dispose(); store.close() } }
+  }
+
+  let live = open()
+  onTestFinished(() => { live.close(); rmSync(dir, { recursive: true, force: true }) })
+  for (const id of ['alpha', 'beta']) {
+    live.store.upsertBot({
+      ...bot, id, name: id, larkAppId: 'cli_' + id, defaultWorkingDir: dir, topicChatTabEnabled: true,
+      topicStatusReaction: false, replyFooterEnabled: false, sendIntermediateMessages: false,
+    })
+    live.store.upsertGroup({ botId: id, chatId: scope.chatId, enabled: true })
+  }
+
+  function admit(id: 'alpha' | 'beta', startedAtMs: number, createTimeMs = startedAtMs) {
+    const { store, topics, registry, delivery } = live
+    const actor = store.getBot(id)!
+    const message = {
+      ...msg('om_turn_' + id), botId: id, larkAppId: actor.larkAppId, createTimeMs,
+      rawContent: '{}', mentions: [], msgType: 'text' as const,
+    }
+    const routeKey = [actor.larkAppId, scope.chatId, scope.rootId].join(':')
+    const sessionId = 'session-' + id
+    const traceId = 'trace-' + id
+    const execution = topics.beginExecution({
+      msg: message, startedAtMs, routeKey, sessionMode: 'thread', replyMode: 'new-topic',
+    })!
+    expect(execution.isLive()).toBe(true)
+    const cancelController = new AbortController()
+    const activeTurn = registry.registerActiveTurn({
+      traceId, botId: id, chatId: scope.chatId, messageId: message.messageId, routeKey, trigger: 'mention',
+      allowSilentEmptyReply: false, startedAtMs, transport, inboundMsg: message, replyMode: 'new-topic',
+      cancelController, intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
+    })
+    activeTurn.topicExecution = execution
+    activeTurn.sessionId = execution.sessionId = sessionId
+    activeTurn.targetTurn = 1
+    registry.persistActiveTurn(activeTurn)
+    const pending = store.listPendingTurns().find(row => row.id === activeTurn.id)!
+    expect(pending).toMatchObject({ sessionId, targetTurn: 1 })
+
+    async function reply(rejected = false) {
+      if (rejected) sendReply.mockImplementationOnce(async input => {
+        input.onAttemptState?.('rejected')
+        throw new Error('delivery rejected')
+      })
+      const decision: AgentDecision = {
+        action: 'agent', trigger: 'mention', routeKey, workingDir: dir, workspaceName: 'test', agentPreset: 'standard',
+        sessionMode: 'thread', replyMode: 'new-topic', useCard: false, cotEnabled: false, cotToolResultEnabled: true,
+        sendIntermediateMessages: false, allowSilentEmptyReply: false, autoCloseAfterCompletion: false,
+        turnReminders: [], userText: message.text, promptText: message.text,
+      }
+      const acquired = { sessionId, isNew: true, disposeAfter: false, agent: { session: { id: sessionId } } }
+      await delivery.settleBatchReply({
+        bot: actor, transport, groupConfig: undefined, acquired: acquired as unknown as AcquiredAgent,
+        effectiveDecision: decision, startedMs: startedAtMs, replyText: '已处理',
+        batchItems: [{ msg: message, decision, activeTurn, cancelController, mediaCache: new InboundMediaCache(), traceId }],
+      })
+      expect(execution.outcome).toBe(rejected ? 'failed' : 'delivered')
+      await execution.finish()
+      expect(store.hasPendingTurn(activeTurn.id)).toBe(false)
+      expect(deliveryEvents(sessionId)).toEqual([rejected ? 'error' : 'reply'])
+    }
+    return { message, sessionId, activeTurn, pending, reply }
+  }
+
+  function deliveryEvents(id: string) {
+    return live.store.listEvents(20)
+      .filter(event => event.sessionId === id && (event.kind === 'reply' || event.kind === 'error'))
+      .map(event => event.kind)
+  }
+
+  function failDelegation(id: string) {
+    const now = Date.now()
+    const job = live.store.upsertReminder({
+      id, title: '待跟进', prompt: '核查', scheduledAt: new Date(now + 60_000).toISOString(),
+      status: 'running', kind: 'delegation', createdAtMs: now, updatedAtMs: now,
+      origin: { botId: bot.id, chatId: scope.chatId, chatType: 'group', deliveryMode: 'thread', replyToMessageId: scope.rootId },
+    })
+    live.store.upsertReminder({ ...job, status: 'archived', resolution: 'error', archivedAtMs: now })
+    const marker = live.store.topicRepo.taskEvidence(taskKey)!.followUpError
+    expect(marker).toBeTruthy()
+    return marker!
+  }
+
+  function reopen() {
+    live.close()
+    live = open()
+    reconcileTopicHistory(live.store.db)
+  }
+
+  async function replay(pending: LarkPendingTurn) {
+    live.store.upsertPendingTurn(pending)
+    reopen()
+    const { store, host } = live
+    await new InboundPipeline(host).recoverStalePendingTurns(pending.botId)
+    expect(store.listPendingTurns()).toEqual([])
+    sendReply.mockClear()
+    expect(await new InboundPipeline(host).recoverStalePendingTurns(pending.botId)).toBe(0)
+    expect(sendReply).not.toHaveBeenCalled()
+  }
+
+  async function complete(turn: ReturnType<typeof admit>, mode: DeliveryMode, options: {
+    onSend?: () => void
+    reject?: boolean
+  } = {}) {
+    if (mode === 'interrupted') {
+      const decided = live.store.topicRepo.taskEvidence(taskKey)
+      live.registry.suspendSingleTurnForRestart(turn.activeTurn, Date.now(), { preserveLiveAgents: true })
+      const execution = turn.activeTurn.topicExecution!
+      execution.outcome = 'interrupted'
+      await execution.finish()
+      expect(live.store.topicRepo.taskEvidence(taskKey)).toEqual(decided)
+    }
+    if (mode !== 'live') {
+      reopen()
+      expect(live.store.listPendingTurns()).toMatchObject([{ id: turn.activeTurn.id, status: mode }])
+    }
+    const { store, host } = live
+    sendReply.mockClear()
+    const blocked = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    sendReply.mockImplementationOnce(async () => {
+      blocked.resolve()
+      await resume.promise
+      if (options.reject) throw Object.assign(new Error('delivery rejected'), { code: 230001 })
+      return { ...scope, messageId: 'om_recovered' }
+    })
+    const pipeline = new InboundPipeline(host)
+    const completion = mode === 'live' ? turn.reply() : pipeline.recoverStalePendingTurns(turn.message.botId)
+    await Promise.race([blocked.promise, completion.then(() => { throw Error('delivery missed barrier') })])
+    try {
+      expect(store.listPendingTurns()).toEqual([])
+      options.onSend?.()
+    } finally {
+      resume.resolve()
+      await completion
+    }
+    expect(pipeline.getActiveCount()).toBe(0)
+    expect(store.listPendingTurns()).toEqual([])
+    expect(store.getStorageStats().tableCounts.topic_admissions).toBe(0)
+    expect(await new InboundPipeline(host).recoverStalePendingTurns(turn.message.botId)).toBe(0)
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ replyToMessageId: turn.message.messageId }))
+    expect(deliveryEvents(turn.sessionId)).toEqual([options.reject ? 'error' : 'reply'])
+  }
+
+  function verify(
+    winner: ReturnType<typeof admit>, status: 'failed' | 'done', turnCount: number, followUpError: string | null = null,
+  ) {
+    const { store, topics } = live
+    const pending = { listPending: () => [] }
+    const expected = { status, turnCount }
+    function check() {
+      expect(store.topicRepo.getTopic(scope.chatId, scope.rootId)).toMatchObject({
+        ...expected, latestSessionId: winner.sessionId, statusReason: status === 'done' ? 'auto_done' : 'failed',
+      })
+      expect(store.topicRepo.taskEvidence(taskKey)).toMatchObject({
+        sourceId: winner.message.messageId, sourceTime: winner.message.createTimeMs, followUpError,
+      })
+      const host = { store, topics, questions: pending, approvals: pending } as unknown as Parameters<typeof taskPage>[0]
+      const owner = taskPage(host, {
+        view: 'list', limit: 30, offset: 0, offsets: { waiting: 0, active: 0, done: 0 },
+      })
+      const board = new TopicBoardViewerService(store).buildPublicPayload(scope.chatId, 'https://example.com')
+      expect(owner.tasks).toMatchObject([{ ...expected, topic: { latestSessionId: winner.sessionId } }])
+      expect(board.items).toMatchObject([expected])
+      expect(owner.counts).toEqual(board.counts)
+      expect(owner.counts).toEqual({ waiting: 0, active: 0, done: 0, [status]: 1 })
+    }
+    check()
+    expect(reconcileTopicHistory(store.db)).toBe(0)
+    check()
+  }
+  return {
+    admit, failDelegation, complete, replay, verify,
+    topic: () => live.store.topicRepo.getTopic(scope.chatId, scope.rootId),
+    markDone: () => live.topics.markDone({ ...taskKey, botId: bot.id }),
+  }
+}
+
+describe.each(['live', 'running', 'interrupted'] as const)('topic delivery across restart (%s)', mode => {
+  it.each([
+    { outcome: 'delivered', delta: 1 },
+    { outcome: 'rejected', delta: 1 },
+    { outcome: 'rejected', delta: 0 },
+  ])('counts the older receipt but keeps the newer $outcome result ($delta ms apart)', async ({ outcome, delta }) => {
+    const f = restartScenario()
+    const start = Date.now() - 10_000
+    const older = f.admit('alpha', start, start - 1000)
+    // The older input has a later message timestamp. Admission order must win even within a millisecond.
+    const newer = f.admit('beta', start + delta, start - 2000)
+    const rejected = outcome === 'rejected'
+    await newer.reply(rejected)
+    await f.complete(older, mode)
+    f.verify(newer, rejected ? 'failed' : 'done', rejected ? 1 : 2)
+  })
+
+  it.each(['none', 'after admission', 'while sending'] as const)('only clears the matching error (later failure %s)', async when => {
+    const f = restartScenario()
+    await f.admit('beta', Date.now() - 10_000).reply()
+    const first = f.failDelegation('first')
+    const retry = f.admit('alpha', Date.now())
+    let subsequent: string | null = null
+    if (when === 'after admission') subsequent = f.failDelegation('next')
+    await f.complete(retry, mode, {
+      onSend: () => { if (when === 'while sending') subsequent = f.failDelegation('next') },
+    })
+    if (when !== 'none') {
+      expect(subsequent).toBeTruthy()
+      expect(subsequent).not.toBe(first)
+    }
+    f.verify(retry, when === 'none' ? 'done' : 'failed', 2, subsequent)
+  })
+})
+
+it('keeps the original delegation failure when the recovered retry is rejected', async () => {
+  const f = restartScenario()
+  await f.admit('beta', Date.now() - 10_000).reply()
+  const failure = f.failDelegation('first')
+  const retry = f.admit('alpha', Date.now())
+  await f.complete(retry, 'running', { reject: true })
+  f.verify(retry, 'failed', 1, failure)
+})
+
+it('does not credit a consumed retry again when its original pending row reappears', async () => {
+  const f = restartScenario()
+  await f.admit('beta', Date.now() - 10_000).reply()
+  f.failDelegation('first')
+  const retry = f.admit('alpha', Date.now())
+  await retry.reply()
+  f.verify(retry, 'done', 2)
+  const later = f.failDelegation('later')
+  await f.replay(retry.pending)
+  f.verify(retry, 'failed', 2, later)
+})
+
+it('honors a manual close after registration across restart and accepts a later user turn', async () => {
+  const f = restartScenario()
+  const pending = f.admit('alpha', Date.now() - 10_000)
+  const closed = (await f.markDone())!
+  expect(closed).toMatchObject({ status: 'done', statusReason: 'manual_done', turnCount: 0 })
+  await f.complete(pending, 'interrupted')
+  expect(f.topic()).toEqual(closed)
+  const next = f.admit('beta', closed.lastClosedAtMs! + 1)
+  await next.reply()
+  f.verify(next, 'done', 1)
 })

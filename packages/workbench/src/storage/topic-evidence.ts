@@ -23,13 +23,16 @@ export interface TopicWork extends TopicKey {
 
 // SQLite extracts addressing fields only. Never bring prompts, message bodies or artifacts into JS.
 function workSources(byChat: boolean, source: WorkSource): string {
+  const suspended = `status = 'interrupted' AND interrupt_kind IN ('hot_reload', 'graceful_shutdown')
+    AND EXISTS (SELECT 1 FROM topic_admissions a WHERE a.pending_id = pending_turns.id)`
   const turns = `
     SELECT CASE WHEN status = 'interrupted' THEN 'interrupted' ELSE 'turn' END AS kind, id, chat_id, session_id,
       CASE WHEN reply_mode = 'new-topic' AND thread IS NULL AND root IS NOT NULL
            THEN coalesce(anchor, message_id) ELSE root END AS root,
       thread, scope, message_id AS message, source_time
     FROM (
-      SELECT id, chat_id, session_id, message_id, reply_mode, status,
+      SELECT id, chat_id, session_id, message_id, reply_mode,
+        CASE WHEN ${suspended} THEN 'recovering' ELSE status END AS status,
         CASE WHEN coalesce(inbound_msg_json ->> 'createTimeEstimated', 0) = 0
           AND json_type(inbound_msg_json, '$.createTimeMs') IN ('integer','real')
           THEN inbound_msg_json ->> 'createTimeMs' END AS source_time,
@@ -38,7 +41,8 @@ function workSources(byChat: boolean, source: WorkSource): string {
         nullif(inbound_msg_json ->> 'replyAnchorMessageId', '') AS anchor,
         substr(route_key, instr(route_key, ':') + length(chat_id) + 2) AS scope
       FROM pending_turns
-      WHERE status IN ('running', 'recovering'${source.includeInterrupted ? ", 'interrupted'" : ''}) AND trigger <> 'p2p'
+      WHERE (status IN ('running', 'recovering') OR (${source.includeInterrupted ? "status = 'interrupted'" : suspended}))
+        AND trigger <> 'p2p'
         AND (inbound_msg_json IS NULL OR json_valid(inbound_msg_json))
         AND coalesce(inbound_msg_json ->> 'chatType', 'group') = 'group'
         AND coalesce(inbound_msg_json ->> 'skipTopicTracking', 0) = 0
@@ -282,6 +286,12 @@ function reconcileBatch(
  */
 export function reconcileTopicHistory(db: BridgeDatabase): number {
   return db.transaction(() => {
+    // Admissions interrupted before registration have no recoverable work.
+    db.prepare('DELETE FROM topic_admissions WHERE pending_id IS NULL').run()
+    // A receipt may have updated the visible session before that turn finished.
+    db.prepare(`UPDATE chat_topics SET latest_session_id = task_result_session_id
+      WHERE task_result_session_id IS NOT NULL AND latest_session_id IS NOT task_result_session_id
+        AND closed_at_ms IS NULL AND status_reason = 'running'`).run()
     rememberTopicReminders(db)
     const records = readTopicWork(db, undefined, { includeInterrupted: true })
     const work = new Map(records.map(row => [JSON.stringify([row.chatId, row.topicAnchor]), row]))

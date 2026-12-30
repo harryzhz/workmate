@@ -284,6 +284,7 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly admissions?: readonly import('../storage/topic-admissions.js').TopicAdmission[]
   readonly replayMentionIds?: Set<string>
   readonly mergedInput?: true
   readonly pageDelivery?: import('../live/turn.js').PageTurn
