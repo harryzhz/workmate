@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -8,15 +7,13 @@ import {
 } from '@workmate/runtime-codex'
 import { BUILTIN_RUNTIMES, type ExternalRuntimeSpec } from '../config.js'
 import { expandUserPath } from '../profile-store.js'
+import { quotaFileVersions } from './launch-version.js'
 
 const IDLE_MS = 60_000
 
 function launchVersion(options: CodexTransportFactoryOptions): string {
   const home = expandUserPath(options.env.TRAE_HOME || '~/.trae')
-  return [options.cliBin, join(home, 'traecli.toml'), join(home, 'auth.json')].map(path => {
-    const info = statSync(path, { throwIfNoEntry: false, bigint: true })
-    return info ? `${info.dev}:${info.ino}:${info.ctimeNs}` : '-'
-  }).join('|')
+  return quotaFileVersions([options.cliBin, join(home, 'traecli.toml'), join(home, 'auth.json')])
 }
 
 /**
@@ -64,7 +61,11 @@ export class TraeQuotaTransport {
     }
     const timer = setTimeout(discard, IDLE_MS)
     timer.unref?.()
-    const off = transport.onClose(discard)
+    const off = transport.onClose(() => {
+      if (this.idle?.transport !== transport) return
+      this.warn('TRAE 备用额度进程意外退出，本次按需启动')
+      discard()
+    })
     signal?.addEventListener('abort', discard, { once: true })
     this.idle = {
       // Match the values passed at spawn, even when a caller mutates its launch plan.
@@ -78,7 +79,15 @@ export class TraeQuotaTransport {
     }
   }
 
-  take(options: CodexTransportFactoryOptions): JsonRpcTransport {
+  get probeOptions() {
+    return {
+      logger: this.warn,
+      takePreparedTransport: (options: CodexTransportFactoryOptions) => this.take(options, 'prepared'),
+      transportFactory: this.spawn,
+    }
+  }
+
+  take(options: CodexTransportFactoryOptions, mode: 'prepared' | 'any' = 'any'): JsonRpcTransport | undefined {
     const idle = this.idle
     if (idle && isDeepStrictEqual(idle.options, options)) {
       try {
@@ -93,7 +102,7 @@ export class TraeQuotaTransport {
       }
     }
     void this.dispose()
-    return this.spawn(options)
+    return mode === 'prepared' ? undefined : this.spawn(options)
   }
 
   async dispose(): Promise<void> {

@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { createQuestionWait } from './question-wait.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -41,12 +42,14 @@ import {
   resolveCodexProxyEndpoint,
 } from './profile-model-catalog.js'
 import {
+  codexConfigPaths,
   resolveCodexProfileToml,
   resolveProfileCapabilities,
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
 import { isCodexFamilyApiOrProxyMode, probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import { quotaLaunchVersion } from './quota/launch-version.js'
 import { TraeQuotaTransport } from './quota/trae-quota-transport.js'
 import {
   appendSwarmOrchestrationGuidance,
@@ -365,6 +368,12 @@ export function createCodexRuntime(
         ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
         ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
       }),
+    subscriptionQuotaVersion: profile => quotaLaunchVersion(spec, profile, env => {
+      const { homeDir, mainConfigPath, standalonePath } = codexConfigPaths(spec, env, profile?.cliProfile)
+      const files = [join(homeDir, 'auth.json'), mainConfigPath]
+      if (standalonePath && !profile?.configFile) files.push(standalonePath)
+      return files
+    }),
     probeSubscriptionQuota: (profile, opts) =>
       probeCodexFamilySubscriptionQuota(spec, profile, opts, { standby }),
   }

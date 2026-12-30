@@ -78,6 +78,8 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
     externalId: string,
     options?: { readonly sinceMs?: number; readonly untilMs?: number },
   ): ExternalUsageLedgerSnapshot | undefined
+  /** Internal launch/credential version. An unresolved source is ineligible for reuse. */
+  subscriptionQuotaVersion?(profile?: ExternalRuntimeProfile): string | undefined
   /**
    * Optional subscription-quota probe for authenticated subscription accounts.
    * API-key / proxy modes and unauthenticated setups MUST return `undefined`.

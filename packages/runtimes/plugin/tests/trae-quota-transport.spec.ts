@@ -2,9 +2,11 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { CodexRuntimeClient, type CodexTransportFactoryOptions, type JsonRpcTransport } from '@workmate/runtime-codex'
+import { CodexRuntimeClient, type CodexTransportFactoryOptions, type JsonRpcMessage, type JsonRpcTransport } from '@workmate/runtime-codex'
 import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { BUILTIN_RUNTIMES } from '../src/runtime/config.js'
+import { resolveRuntimeLaunchPlan } from '../src/runtime/profile-resolver.js'
+import { probeCodexFamilySubscriptionQuota } from '../src/runtime/quota/codex-quota.js'
 import { TraeQuotaTransport } from '../src/runtime/quota/trae-quota-transport.js'
 
 const dirs: string[] = []
@@ -15,17 +17,22 @@ function setup() {
     cwd, args: [], env: { TRAE_HOME: cwd }, cliBin: join(cwd, 'test-cli'),
   }
   const spawn = vi.fn(() => {
-    const listeners = new Set<() => void>()
+    const listeners = new Set<(error?: Error) => void>()
+    const messages = new Set<(message: JsonRpcMessage) => void>()
     return {
-      send: vi.fn(),
-      onMessage: vi.fn(() => () => {}),
-      onClose: (fn: () => void) => {
+      send: vi.fn<(message: JsonRpcMessage) => void>(),
+      onMessage: (fn: (message: JsonRpcMessage) => void) => {
+        messages.add(fn)
+        return () => { messages.delete(fn) }
+      },
+      onClose: (fn: (error?: Error) => void) => {
         listeners.add(fn)
         return () => { listeners.delete(fn) }
       },
       close: vi.fn(async () => {}),
-      exit: () => { for (const fn of listeners) fn() },
-    } satisfies JsonRpcTransport & { exit: () => void }
+      exit: (error?: Error) => { for (const fn of listeners) fn(error) },
+      emit: (message: JsonRpcMessage) => { for (const fn of messages) fn(message) },
+    } satisfies JsonRpcTransport & { exit: (error?: Error) => void; emit: (message: JsonRpcMessage) => void }
   })
   const warn = vi.fn()
   return { spawn, options, warn, standby: new TraeQuotaTransport(warn, spawn) }
@@ -93,10 +100,62 @@ it('cleans up on abort, expiry and disposal and reports optional warmup failures
   await standby.dispose()
   for (const result of spawn.mock.results) expect(result.value.close).toHaveBeenCalledOnce()
   expect(vi.getTimerCount()).toBe(0)
+  expect(warn).not.toHaveBeenCalled()
   spawn.mockImplementationOnce(() => { throw new Error('private') })
   standby.prepare(options)
   expect(warn).toHaveBeenCalledOnce()
   expect(warn.mock.calls.flat().join(' ')).not.toContain('private')
+})
+
+it.each([undefined, new Error('private spawn error')])('warns once on an unexpected idle exit (%s)', async error => {
+  const { standby, spawn, options, warn } = setup()
+  standby.prepare(options)
+  const idle = spawn.mock.results[0]!.value
+  idle.close.mockRejectedValueOnce(new Error('private cleanup error'))
+  idle.exit(error)
+  idle.exit(error)
+  await Promise.resolve()
+  expect(idle.close).toHaveBeenCalledOnce()
+  expect(warn).toHaveBeenCalledTimes(2)
+  expect(warn.mock.calls.flat().join(' ')).not.toContain('private')
+  expect(standby.take(options)).not.toBe(idle)
+})
+
+it('recovers a claimed standby disconnect with one cold launch before querying the account and quota', async () => {
+  const { standby, spawn, options, warn } = setup()
+  const spec = {
+    ...BUILTIN_RUNTIMES.find(entry => entry.id === 'trae')!,
+    commandCandidates: [process.execPath], env: { TRAE_HOME: options.cwd },
+  }
+  const { args, env } = resolveRuntimeLaunchPlan(spec)
+  standby.prepare({ cliBin: process.execPath, cwd: process.cwd(), args, env })
+  const prepared = spawn.mock.results[0]!.value
+  prepared.send.mockImplementation(() => prepared.exit(new Error('private child error')))
+  const cold = spawn.getMockImplementation()!()
+  cold.send.mockImplementation(({ id, method }) => {
+    if (id === undefined) return
+    const result = method === 'account/read' ? { account: { type: 'trae' } } : { usage: { usage_percent: 32 } }
+    cold.emit({ id, result })
+  })
+  spawn.mockReturnValueOnce(cold)
+  const onReading = vi.fn()
+  try {
+    const result = await probeCodexFamilySubscriptionQuota(spec, undefined, { onReading }, { standby })
+    expect(result).toMatchObject({ status: 'ok', groups: [{ windows: [{ remainingPct: 68 }] }] })
+    expect(onReading).toHaveBeenCalledExactlyOnceWith(result)
+    expect(prepared.send.mock.calls.map(([m]) => m.method)).toEqual(['initialize'])
+    expect(cold.send.mock.calls.map(([m]) => m.method)).toEqual([
+      'initialize', 'initialized', 'account/read', 'model/internalUsage/read',
+    ])
+    expect(prepared.close).toHaveBeenCalledOnce()
+    expect(cold.close).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('private')
+    expect(spawn).toHaveBeenCalledTimes(3)
+    expect(spawn.mock.results[2]!.value.send).not.toHaveBeenCalled()
+  } finally {
+    await standby.dispose()
+  }
 })
 
 it('compares the original launch arguments and environment even if their source changes in place', () => {

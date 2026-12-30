@@ -1403,6 +1403,119 @@ describe('CodexRuntimeClient', () => {
     expect(tx.closed).toBe(true)
   })
 
+  it('retains the original initialization failure and warns once if cleanup also fails', async () => {
+    const logger = vi.fn()
+    const failure = new Error('initialization error')
+    const tx = new MockTransport(() => { throw failure })
+    const close = vi.spyOn(tx, 'close').mockRejectedValue(new Error('private diagnostics'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), transportFactory: () => tx, logger,
+    })).rejects.toBe(failure)
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledOnce()
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private')
+  })
+
+  it('performs at most one cold handshake and never retries the cold channel on another disconnect', async () => {
+    const logger = vi.fn()
+    const failure = new Error('cold process exited')
+    const prepared = new MockTransport((_, tx) => tx.emitClose(new Error('private details')))
+    const cold = new MockTransport((_, tx) => tx.emitClose(failure))
+    const factory = vi.fn(() => cold)
+    const close = vi.spyOn(prepared, 'close').mockRejectedValue(new Error('private close details'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })).rejects.toBe(failure)
+    expect(factory).toHaveBeenCalledOnce()
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledTimes(2)
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private')
+    for (const tx of [prepared, cold]) expect(tx.sent.map(m => m.method)).toEqual(['initialize'])
+  })
+
+  it.each([
+    ['initialize', 401],
+    ['initialize', 429],
+    ['initialize', -32602],
+    ['account/read', 401],
+    ['account/read', undefined],
+    ['model/internalUsage/read', 429],
+    ['model/internalUsage/read', undefined],
+  ] as const)('never replays RPC errors or a disconnect after the handshake (%s, %s)', async (method, code) => {
+    const prepared = new MockTransport((msg, tx) => {
+      if (msg.id === undefined) return
+      if (msg.method === method) {
+        if (code !== undefined) tx.emit({ id: msg.id, error: { code, message: 'refused' } })
+        tx.emitClose(new Error('disconnected'))
+        return
+      }
+      tx.emit({ id: msg.id, result: msg.method === 'account/read' ? { account: { type: 'trae' } } : {} })
+    })
+    const factory = vi.fn(() => new MockTransport())
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+    })).rejects.toThrow(code === undefined ? 'disconnected' : 'refused')
+    expect(factory).not.toHaveBeenCalled()
+    expect(prepared.sent.filter(m => m.method === method)).toHaveLength(1)
+  })
+
+  it.each(['401 unauthorized', 'authentication failed', 'rate limited', 'timed out'])('does not retry a terminal CLI exit (%s)', async reason => {
+    const prepared = new MockTransport((_, tx) => tx.emitClose(new Error(reason)))
+    const factory = vi.fn(() => new MockTransport())
+    const logger = vi.fn()
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })).rejects.toThrow(reason)
+    expect(factory).not.toHaveBeenCalled()
+    expect(logger).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the original probe deadline when a prepared process disconnects', async () => {
+    vi.useFakeTimers()
+    try {
+      const prepared = new MockTransport(() => setTimeout(() => prepared.emitClose(), 30))
+      const cold = new MockTransport()
+      const factory = vi.fn(() => cold)
+      const result = CodexRuntimeClient.probeAccountQuota({
+        cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+        logger: vi.fn(), requestTimeoutMs: 50,
+      })
+      const rejected = expect(result).rejects.toThrow('timed out')
+      await vi.advanceTimersByTimeAsync(50)
+      expect(factory).toHaveBeenCalledOnce()
+      expect(cold.closed).toBe(true)
+      await rejected
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['timeout', 'abort'])('does not restart or double-close a stalled handshake on %s', async reason => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const prepared = new MockTransport()
+      const close = vi.spyOn(prepared, 'close').mockImplementation(async () => prepared.emitClose())
+      const factory = vi.fn(() => new MockTransport())
+      const logger = vi.fn()
+      const result = CodexRuntimeClient.probeAccountQuota({
+        cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+        requestTimeoutMs: 50, signal: controller.signal, logger,
+      })
+      const rejected = expect(result).rejects.toThrow(reason === 'timeout' ? 'timed out' : 'cancelled')
+      if (reason === 'abort') controller.abort(new Error('cancelled'))
+      else await vi.advanceTimersByTimeAsync(50)
+      await rejected
+      expect(factory).not.toHaveBeenCalled()
+      expect(close).toHaveBeenCalledOnce()
+      expect(logger).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reports a cleanup failure without discarding a confirmed quota or exposing diagnostics', async () => {
     const logger = vi.fn()
     const tx = new MockTransport((msg, transport) => {

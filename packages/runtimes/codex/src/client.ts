@@ -39,6 +39,9 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 12_000
+// A CLI can also report a terminal refusal in stderr while closing its pipes.
+const TERMINAL_HANDSHAKE_ERROR =
+  /\b(?:401|403|429|unauthorized|unauthenticated|forbidden|auth(?:entication|orization)?[ _-](?:failed|required|denied)|rate[ _-]limit\w*|too many requests|timed?[ _-]?out|aborted|cancell?ed|not logged in|not signed in|login required|token expired|invalid token)\b/i
 /** Default inactivity timeout (ms) for an in-flight Codex turn with no open tool calls. */
 export const DEFAULT_TURN_IDLE_TIMEOUT_MS = 30 * 60_000
 /** Default inactivity timeout (ms) while one or more tool calls or child turns remain open. */
@@ -157,6 +160,7 @@ export class CodexRuntimeClient {
   private readonly clientName: string
   private readonly clientVersion: string
   private readonly logger: (message: string) => void
+  private readonly warn: (message: string) => void
   private readonly transportFactory: (options: CodexTransportFactoryOptions) => JsonRpcTransport
   private readonly dispatcher: JsonRpcDispatcher
 
@@ -184,6 +188,7 @@ export class CodexRuntimeClient {
     this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
+    this.warn = options.logger ?? ((message) => process.emitWarning(message))
     this.transportFactory = options.transportFactory ?? ((opts) => new CodexStdioTransport(opts))
     this.dispatcher = new JsonRpcDispatcher({
       label: this.label,
@@ -205,30 +210,56 @@ export class CodexRuntimeClient {
   }
 
   async initialize(): Promise<void> {
+    return this.connect()
+  }
+
+  private async connect(takePrepared?: CodexAccountQuotaProbeOptions['takePreparedTransport']): Promise<void> {
     if (this.initialized && this.dispatcher.activeTransport && !this.closed) return
     this.closed = false
-    const transport = this.transportFactory({
+    const options = {
       cliBin: this.cliBin,
       args: this.args,
       cwd: this.cwd,
       env: this.env,
-    })
+    }
+    const prepared = takePrepared?.(options)
+    const transport = prepared ?? this.transportFactory(options)
     this.dispatcher.attach(transport)
     transport.onMessage((msg) => this.handleMessage(msg))
-    transport.onClose((err) => this.handleTransportClosed(transport, err))
+    let disconnected: Error | undefined
+    transport.onClose((err) => {
+      disconnected = err ?? new Error('codex app-server transport closed')
+      this.handleTransportClosed(transport, disconnected)
+    })
 
     try {
       await this.request('initialize', {
         clientInfo: { name: this.clientName, version: this.clientVersion },
         capabilities: { experimentalApi: true },
       })
+      if (disconnected) throw disconnected
       this.dispatcher.notify('initialized', {}, false)
+      if (disconnected) throw disconnected
       this.initialized = true
     } catch (err) {
-      if (this.dispatcher.detach(transport)) {
-        this.initialized = false
+      if (this.dispatcher.detach(transport)) this.initialized = false
+      const interrupted = prepared && err instanceof Error && disconnected === err && !this.closed
+      if (interrupted) this.warn('Prepared quota process disconnected during initialization')
+      // Cancellation and the overall quota timeout already own the close operation.
+      if (!this.closed) {
+        try {
+          await transport.close()
+        } catch {
+          this.warn('Failed to close the app server after initialization failed')
+        }
       }
-      await transport.close().catch(() => {})
+      if (
+        interrupted && !this.closed && !(err instanceof CodexRpcError) &&
+        err.name !== 'AbortError' && err.name !== 'TimeoutError' && !TERMINAL_HANDSHAKE_ERROR.test(err.message)
+      ) {
+        // Reuse the original deadline. Never retry account or quota requests.
+        return this.connect()
+      }
       throw err
     }
   }
@@ -686,7 +717,7 @@ export class CodexRuntimeClient {
   static async probeAccountQuota(
     options: CodexAccountQuotaProbeOptions,
   ): Promise<CodexAccountQuotaProbeResult | undefined> {
-    const { signal, onResult, ...runtimeOptions } = options
+    const { signal, onResult, takePreparedTransport, ...runtimeOptions } = options
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error('Account quota probe aborted')
     }
@@ -704,9 +735,7 @@ export class CodexRuntimeClient {
         await client.close()
       } catch {
         // Cleanup must not replace the verified reading, RPC error or cancellation.
-        const warning = 'Failed to close the subscription quota process'
-        if (runtimeOptions.logger) runtimeOptions.logger(warning)
-        else process.emitWarning(warning)
+        client.warn('Failed to close the subscription quota process')
       }
     }
     const onAbort = () => { void close() }
@@ -717,6 +746,7 @@ export class CodexRuntimeClient {
     }, timeoutMs)
     timer.unref?.()
     try {
+      await client.connect(takePreparedTransport)
       const result = await client.readAccountQuota((info) => {
         confirmed = info
       })
@@ -759,7 +789,6 @@ export class CodexRuntimeClient {
       readonly method: string
     }) => void,
   ): Promise<CodexAccountQuotaProbeResult | undefined> {
-    await this.initialize()
     const accountRead = await this.request('account/read', {})
     const root =
       accountRead && typeof accountRead === 'object' && !Array.isArray(accountRead)

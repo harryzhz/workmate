@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto'
 import type { ExternalRuntimeProfile } from '../../types.js'
 import type { ExternalRuntimeDefinition } from '../definition.js'
-import { QuotaProbeRun, RECONNECT_MS } from './probe-run.js'
+import { CompletedQuotaReads, QuotaProbeRun } from './probe-run.js'
 import type {
   RuntimeQuotaProbeOutcome,
   RuntimeSubscriptionQuotaItem,
@@ -73,10 +74,12 @@ export class RuntimeSubscriptionQuotaService {
   private readonly maxConcurrency: number
   private readonly now: () => number
 
-  private cached?: { runId: string; payload: RuntimeSubscriptionQuotasPayload }
+  private cached?: RuntimeSubscriptionQuotasPayload
+  private readonly completed = new CompletedQuotaReads()
   private activeRun?: QuotaProbeRun
   private readonly lastSuccessByKey = new Map<string, RuntimeSubscriptionQuotaItem>()
   private readonly lastBySlot = new Map<string, Reading>()
+  private versions = new Map<string, string>()
   private disposed = false
 
   constructor(options: RuntimeSubscriptionQuotaServiceOptions) {
@@ -103,21 +106,28 @@ export class RuntimeSubscriptionQuotaService {
     }
     if (this.disposed) return this.empty(Boolean(progress))
 
+    const slots = this.ensureTargets()
+    const versions = this.versions
+    const result = await this.readCurrent(options, slots)
+    // A running query or a long poll can outlive an external login/profile change.
+    if (versions === this.versions && !this.disposed) this.ensureTargets()
+    return versions === this.versions ? result : this.empty(true)
+  }
+
+  private async readCurrent(
+    options: RuntimeSubscriptionQuotaQueryOptions,
+    slots: ProbeSlot[],
+  ): Promise<RuntimeSubscriptionQuotasPayload> {
+    const { progress } = options
+
     if (progress !== undefined && progress !== 'start') {
-      // A continuation may arrive just after the last provider finishes. Never start
-      // another run or return a different generation to an expired cursor.
-      const id = /^([^.]+)\.\d+\.\d+$/.exec(progress)?.[1]
-      if (!id) return this.empty(true)
-      if (this.cached?.runId === id && this.now() - this.cached.payload.generatedAtMs <= RECONNECT_MS) {
-        return this.cached.payload
-      }
-      if (!this.activeRun?.hasCursor(progress)) return this.empty(true)
-      return this.activeRun.read(options)
+      if (this.activeRun?.hasCursor(progress)) return this.activeRun.read(options)
+      return this.completed.lookup(progress, this.now()) ?? this.empty(true)
     }
 
-    const cached = this.cached?.payload
+    const cached = this.cached
     if (!options.refresh && cached && this.now() < cached.generatedAtMs + this.ttlMs) return cached
-    const run = this.activeRun ?? this.startRun()
+    const run = this.activeRun ?? this.startRun(slots)
     return run.read(options)
   }
 
@@ -129,9 +139,15 @@ export class RuntimeSubscriptionQuotaService {
   }
 
   invalidate(): void {
-    this.cached = undefined
+    this.versions = new Map()
     this.lastBySlot.clear()
     this.lastSuccessByKey.clear()
+    this.resetQueries()
+  }
+
+  private resetQueries(): void {
+    this.cached = undefined
+    this.completed.clear()
     this.activeRun?.cancel(this.empty(true))
     this.activeRun = undefined
   }
@@ -141,25 +157,49 @@ export class RuntimeSubscriptionQuotaService {
     this.invalidate()
   }
 
-  private startRun(): QuotaProbeRun {
-    const slots = this.getTargets()
-      .filter((target) => typeof target.runtime.probeSubscriptionQuota === 'function')
-      .map((target): ProbeSlot => {
-        const key = target.profile ? `${target.runtime.id}:${target.profile.id}` : target.runtime.id
-        const previous = this.lastBySlot.get(key)
-        if (!previous || this.now() - previous.item.fetchedAtMs > this.staleMaxAgeMs) {
-          return { target, key }
-        }
-        const reading = { ...previous, item: { ...previous.item, refreshing: true } }
-        return { target, key, reading }
-      })
+  /** Keep only the current catalog, keyed by slot. Never retain credentials or launch parameters. */
+  private ensureTargets(): ProbeSlot[] {
+    const slots: ProbeSlot[] = []
+    const versions = new Map<string, string>()
+    for (const target of this.getTargets()) {
+      const { runtime, profile } = target
+      if (!runtime.probeSubscriptionQuota) continue
+      const version = runtime.subscriptionQuotaVersion
+        ? runtime.subscriptionQuotaVersion(profile)
+        : createHash('sha256').update(JSON.stringify(profile ?? null)).digest('hex')
+      if (version === undefined) continue
+      const key = profile ? `${runtime.id}:${profile.id}` : runtime.id
+      versions.set(key, version)
+      slots.push({ key, target })
+    }
+    const changed = (key: string) => this.versions.get(key) !== versions.get(key)
+    if (versions.size !== this.versions.size || slots.some(slot => changed(slot.key))) {
+      for (const key of this.lastBySlot.keys()) {
+        if (changed(key)) this.lastBySlot.delete(key)
+      }
+      for (const [account, item] of this.lastSuccessByKey) {
+        if (changed(item.key)) this.lastSuccessByKey.delete(account)
+      }
+      this.versions = versions
+      this.resetQueries()
+    }
+    return slots
+  }
+
+  private startRun(slots: ProbeSlot[]): QuotaProbeRun {
+    for (const slot of slots) {
+      const previous = this.lastBySlot.get(slot.key)
+      if (previous && this.now() - previous.item.fetchedAtMs <= this.staleMaxAgeMs) {
+        slot.reading = { ...previous, item: { ...previous.item, refreshing: true } }
+      }
+    }
 
     const snapshot = (): RuntimeSubscriptionQuotasPayload => ({
       generatedAtMs: this.now(),
       ttlMs: this.ttlMs,
       items: collectItems(slots),
     })
-    const run = new QuotaProbeRun(snapshot)
+    const run = new QuotaProbeRun(snapshot, this.now)
     this.activeRun = run
     run.signal.addEventListener('abort', () => {
       if (this.activeRun === run) this.activeRun = undefined
@@ -169,7 +209,8 @@ export class RuntimeSubscriptionQuotaService {
       () => {
         if (this.activeRun !== run) return
         const payload = snapshot()
-        this.cached = { runId: run.id, payload }
+        this.cached = payload
+        this.completed.save(run, payload)
         this.activeRun = undefined
         run.finish(payload)
       },

@@ -135,7 +135,7 @@ export interface CodexProfileTomlResolution {
   readonly mainConfigPath: string
 }
 
-function defaultAgySettingsPath(env: NodeJS.ProcessEnv): string {
+export function defaultAgySettingsPath(env: NodeJS.ProcessEnv): string {
   const userHome = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir()
   return join(userHome, '.gemini', 'antigravity-cli', 'settings.json')
 }
@@ -403,6 +403,17 @@ export function readClaudeProfileSettingsMeta(
   }
 }
 
+export function codexConfigPaths(spec: ExternalRuntimeSpec, env: NodeJS.ProcessEnv, cliProfile?: string) {
+  const isTrae = spec.id === 'trae'
+  const homeDir = expandUserPath(isTrae ? env.TRAE_HOME || '~/.trae' : env.CODEX_HOME || '~/.codex')
+  const filename = isTrae ? 'traecli.toml' : 'config.toml'
+  return {
+    homeDir,
+    mainConfigPath: join(homeDir, filename),
+    standalonePath: cliProfile ? join(homeDir, `${cliProfile}.${filename}`) : undefined,
+  }
+}
+
 export function resolveCodexProfileToml(
   spec: ExternalRuntimeSpec,
   profile: ExternalRuntimeProfile,
@@ -410,10 +421,7 @@ export function resolveCodexProfileToml(
   strict: boolean,
 ): CodexProfileTomlResolution | undefined {
   const isTrae = spec.id === 'trae'
-  const homeDir = isTrae
-    ? expandUserPath(env.TRAE_HOME || '~/.trae')
-    : expandUserPath(env.CODEX_HOME || '~/.codex')
-  const mainConfigPath = join(homeDir, isTrae ? 'traecli.toml' : 'config.toml')
+  const { homeDir, mainConfigPath, standalonePath } = codexConfigPaths(spec, env, profile.cliProfile)
   const explicitConfigPath = profile.configFile ? expandUserPath(profile.configFile) : undefined
   if (explicitConfigPath) {
     if (!existsSync(explicitConfigPath)) {
@@ -430,10 +438,8 @@ export function resolveCodexProfileToml(
       return undefined
     }
   }
-  if (!profile.cliProfile) return undefined
+  if (!profile.cliProfile || !standalonePath) return undefined
 
-  const ext = isTrae ? '.traecli.toml' : '.config.toml'
-  const standalonePath = join(homeDir, `${profile.cliProfile}${ext}`)
   if (existsSync(standalonePath)) {
     try {
       const doc = parseTomlDocument(readFileSync(standalonePath, 'utf8'))
@@ -616,10 +622,9 @@ function resolveCodexAppServerPlan(
 
   const isTrae = spec.id === 'trae'
   const explicitConfigPath = profile.configFile ? expandUserPath(profile.configFile) : undefined
-  const canonicalTraeProfilePath =
-    isTrae && profile.cliProfile
-      ? join(expandUserPath(env.TRAE_HOME || '~/.trae'), `${profile.cliProfile}.traecli.toml`)
-      : undefined
+  const canonicalTraeProfilePath = isTrae
+    ? codexConfigPaths(spec, env, profile.cliProfile).standalonePath
+    : undefined
   const useNativeTraeProfile = Boolean(
     isTrae &&
       profile.cliProfile &&

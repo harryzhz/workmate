@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import {
   CodexQuotaProbeError,
   CodexRpcError,
@@ -16,12 +15,12 @@ import {
   resolveCodexProxyEndpoint,
 } from '../profile-model-catalog.js'
 import {
+  codexConfigPaths,
   resolveCodexProfileToml,
   resolveRuntimeLaunchPlan,
   type CodexProfileTomlResolution,
   type ResolvedRuntimeLaunchPlan,
 } from '../profile-resolver.js'
-import { expandUserPath } from '../profile-store.js'
 import { parseTomlDocument } from '../toml-subset.js'
 import {
   asFiniteNumber,
@@ -89,11 +88,7 @@ export function isCodexFamilyApiOrProxyMode(
   }
 
   const isTrae = spec.id === 'trae'
-  const homeDir =
-    tomlResolution?.homeDir ??
-    expandUserPath(isTrae ? plan.env.TRAE_HOME || '~/.trae' : plan.env.CODEX_HOME || '~/.codex')
-  const mainConfigPath =
-    tomlResolution?.mainConfigPath ?? join(homeDir, isTrae ? 'traecli.toml' : 'config.toml')
+  const mainConfigPath = tomlResolution?.mainConfigPath ?? codexConfigPaths(spec, plan.env).mainConfigPath
   const mainDoc = readTomlFileSafe(mainConfigPath)
 
   // Standalone profile TOML replaces main config.toml in isolated probe env, so it does
@@ -461,7 +456,7 @@ export async function probeCodexFamilySubscriptionQuota(
   try {
     const probed = await probeAccountQuota({
       ...launch,
-      ...(standby ? { transportFactory: standby.take.bind(standby) } : {}),
+      ...standby?.probeOptions,
       onResult: (result) => {
         reading = parse(result)
         if (reading) options.onReading?.(reading)
