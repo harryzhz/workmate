@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { CodexRuntimeClient, type CodexTransportFactoryOptions, type JsonRpcMessage, type JsonRpcTransport } from '@workmate/runtime-codex'
+import { StdioProcessExitError } from '@workmate/runtime-shared-stdio'
 import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { BUILTIN_RUNTIMES } from '../src/runtime/config.js'
 import { resolveRuntimeLaunchPlan } from '../src/runtime/profile-resolver.js'
@@ -130,7 +131,9 @@ it('recovers a claimed standby disconnect with one cold launch before querying t
   const { args, env } = resolveRuntimeLaunchPlan(spec)
   standby.prepare({ cliBin: process.execPath, cwd: process.cwd(), args, env })
   const prepared = spawn.mock.results[0]!.value
-  prepared.send.mockImplementation(() => prepared.exit(new Error('private child error')))
+  prepared.send.mockImplementation(() => prepared.exit(new StdioProcessExitError('private child error', {
+    label: 'test', reason: 'exit', code: 17, signal: null,
+  })))
   const cold = spawn.getMockImplementation()!()
   cold.send.mockImplementation(({ id, method }) => {
     if (id === undefined) return
@@ -153,6 +156,53 @@ it('recovers a claimed standby disconnect with one cold launch before querying t
     expect(warn.mock.calls.flat().join(' ')).not.toContain('private')
     expect(spawn).toHaveBeenCalledTimes(3)
     expect(spawn.mock.results[2]!.value.send).not.toHaveBeenCalled()
+  } finally {
+    await standby.dispose()
+  }
+})
+
+it.each([
+  '', 'invalid_grant', 'The access token has expired.', 'invalid credentials', 'authentication error',
+  'too_many_requests', 'context deadline exceeded', '未分类的诊断',
+])('only recovers a silent standby exit through real stdio (%s)', async diagnostic => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'quota-handshake-')))
+  dirs.push(cwd)
+  // Only the first child exits during initialize. A second child would accept every request.
+  const script = String.raw`
+    const fs = require('node:fs')
+    const first = !fs.existsSync('calls')
+    fs.appendFileSync('calls', 'launch\n')
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { method, id } = JSON.parse(line)
+      if (id === undefined) return
+      fs.appendFileSync('calls', method + '\n')
+      if (first && method === 'initialize') {
+        if (process.env.DIAGNOSTIC) fs.writeSync(2, process.env.DIAGNOSTIC + '\n')
+        process.exit(17)
+      }
+      const result = method === 'account/read' ? { account: { type: 'trae' } } : {}
+      console.log(JSON.stringify({ id, result }))
+    })
+  `
+  const options = {
+    cwd, cliBin: process.execPath, args: ['-e', script], env: { TRAE_HOME: cwd, DIAGNOSTIC: diagnostic },
+  }
+  const warn = vi.fn()
+  const standby = new TraeQuotaTransport(warn)
+  try {
+    standby.prepare(options)
+    const probe = CodexRuntimeClient.probeAccountQuota({ ...options, ...standby.probeOptions })
+    if (diagnostic) {
+      await expect(probe).rejects.toMatchObject({ name: 'StdioProcessExitError', diagnostics: diagnostic })
+      expect(warn.mock.calls.flat().join(' ')).not.toContain(diagnostic)
+    } else {
+      await expect(probe).resolves.toMatchObject({ mode: 'trae' })
+    }
+    expect(warn).toHaveBeenCalledOnce()
+    const calls = readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n')
+    expect(calls).toEqual(diagnostic
+      ? ['launch', 'initialize']
+      : ['launch', 'initialize', 'launch', 'initialize', 'account/read', 'model/internalUsage/read'])
   } finally {
     await standby.dispose()
   }

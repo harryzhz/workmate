@@ -1,3 +1,4 @@
+import { StdioProcessExitError } from '@workmate/runtime-shared-stdio'
 import { describe, expect, it, vi } from 'vitest'
 import {
   CodexQuotaProbeError,
@@ -1416,10 +1417,16 @@ describe('CodexRuntimeClient', () => {
     expect(logger.mock.calls.flat().join(' ')).not.toContain('private')
   })
 
+  function unexpectedExit() {
+    return new StdioProcessExitError('private details', {
+      reason: 'exit', label: 'test', code: 17, signal: null,
+    })
+  }
+
   it('performs at most one cold handshake and never retries the cold channel on another disconnect', async () => {
     const logger = vi.fn()
     const failure = new Error('cold process exited')
-    const prepared = new MockTransport((_, tx) => tx.emitClose(new Error('private details')))
+    const prepared = new MockTransport((_, tx) => tx.emitClose(unexpectedExit()))
     const cold = new MockTransport((_, tx) => tx.emitClose(failure))
     const factory = vi.fn(() => cold)
     const close = vi.spyOn(prepared, 'close').mockRejectedValue(new Error('private close details'))
@@ -1470,10 +1477,30 @@ describe('CodexRuntimeClient', () => {
     expect(logger).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    undefined,
+    new Error('unclassified disconnect'),
+    new StdioProcessExitError('pipe closed', { reason: 'stdin_error', label: 'test', code: null, signal: null }),
+    new StdioProcessExitError('process exited', {
+      reason: 'exit', label: 'test', code: 17, signal: null, diagnostics: 'unclassified details',
+    }),
+  ])('requires a confirmed process exit without diagnostics before a cold launch (%s)', async error => {
+    const prepared = new MockTransport((_, tx) => tx.emitClose(error))
+    const factory = vi.fn(() => { throw new Error('unexpected cold launch') })
+    const logger = vi.fn()
+    const probe = CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })
+    if (error) await expect(probe).rejects.toBe(error)
+    else await expect(probe).rejects.toThrow('transport closed')
+    expect(factory).not.toHaveBeenCalled()
+    expect(logger).toHaveBeenCalledOnce()
+  })
+
   it('keeps the original probe deadline when a prepared process disconnects', async () => {
     vi.useFakeTimers()
     try {
-      const prepared = new MockTransport(() => setTimeout(() => prepared.emitClose(), 30))
+      const prepared = new MockTransport(() => setTimeout(() => prepared.emitClose(unexpectedExit()), 30))
       const cold = new MockTransport()
       const factory = vi.fn(() => cold)
       const result = CodexRuntimeClient.probeAccountQuota({

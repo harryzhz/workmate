@@ -1,5 +1,5 @@
 import { basename } from 'node:path'
-import { JsonRpcDispatcher, asRecord, asString } from '@workmate/runtime-shared-stdio'
+import { JsonRpcDispatcher, asRecord, asString, isStdioProcessExitError } from '@workmate/runtime-shared-stdio'
 import {
   addCodexTokenUsage,
   extractCodexCumulativeTokenUsage,
@@ -39,9 +39,6 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_QUOTA_PROBE_TIMEOUT_MS = 12_000
-// A CLI can also report a terminal refusal in stderr while closing its pipes.
-const TERMINAL_HANDSHAKE_ERROR =
-  /\b(?:401|403|429|unauthorized|unauthenticated|forbidden|auth(?:entication|orization)?[ _-](?:failed|required|denied)|rate[ _-]limit\w*|too many requests|timed?[ _-]?out|aborted|cancell?ed|not logged in|not signed in|login required|token expired|invalid token)\b/i
 /** Default inactivity timeout (ms) for an in-flight Codex turn with no open tool calls. */
 export const DEFAULT_TURN_IDLE_TIMEOUT_MS = 30 * 60_000
 /** Default inactivity timeout (ms) while one or more tool calls or child turns remain open. */
@@ -253,10 +250,8 @@ export class CodexRuntimeClient {
           this.warn('Failed to close the app server after initialization failed')
         }
       }
-      if (
-        interrupted && !this.closed && !(err instanceof CodexRpcError) &&
-        err.name !== 'AbortError' && err.name !== 'TimeoutError' && !TERMINAL_HANDSHAKE_ERROR.test(err.message)
-      ) {
+      // Only a confirmed silent exit is recoverable. A write failure can precede stderr.
+      if (interrupted && !this.closed && isStdioProcessExitError(err) && err.reason === 'exit' && !err.diagnostics) {
         // Reuse the original deadline. Never retry account or quota requests.
         return this.connect()
       }
