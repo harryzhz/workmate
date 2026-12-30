@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { createQuestionWait } from './question-wait.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -29,6 +30,7 @@ import { readCodexUsageLedger } from './codex-usage-ledger.js'
 import {
   contextWindowFor,
   expandRuntimeCwd,
+  findRunnableBinary,
   resolveRuntimeSkillDirs,
   type ExternalRuntimeSpec,
 } from './config.js'
@@ -42,12 +44,15 @@ import {
   resolveCodexProxyEndpoint,
 } from './profile-model-catalog.js'
 import {
+  codexConfigPaths,
   resolveCodexProfileToml,
   resolveProfileCapabilities,
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
-import { probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import { isCodexFamilyApiOrProxyMode, probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import { quotaLaunchVersion } from './quota/launch-version.js'
+import { TraeQuotaTransport } from './quota/trae-quota-transport.js'
 import {
   appendSwarmOrchestrationGuidance,
   type RuntimeSwarmCapability,
@@ -289,8 +294,16 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
 }
 
 /** `codex app-server` JSON-RPC runtime. */
-export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDefinition {
+export function createCodexRuntime(
+  spec: ExternalRuntimeSpec,
+  onWarn?: (message: string) => void,
+): ExternalRuntimeDefinition {
+  const standby = TraeQuotaTransport.forBuiltin(spec, onWarn)
   return {
+    ...(standby ? {
+      dispose: () => standby.dispose(),
+      invalidateProfile: () => standby.dispose(),
+    } : {}),
     ...toRuntimeSummary(spec),
     fallbackModels: spec.fallbackModels,
     getProfileCapabilities: () => resolveProfileCapabilities(spec),
@@ -301,6 +314,10 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
       const tomlResolution = profile
         ? resolveCodexProfileToml(spec, profile, plan.env, false)
         : undefined
+      if (standby && !profile && !isCodexFamilyApiOrProxyMode(spec, profile, plan, tomlResolution)) {
+        const cliBin = findRunnableBinary(plan.command, plan.env)
+        if (cliBin) standby.prepare({ cwd: process.cwd(), cliBin, args: plan.args, env: plan.env })
+      }
       const proxyEndpoint = resolveCodexProxyEndpoint(profile, plan.env, tomlResolution)
       const isolated = prepareIsolatedCodexProbeEnv(spec, profile, plan, tomlResolution)
       try {
@@ -360,7 +377,13 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
         ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
         ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
       }),
+    subscriptionQuotaVersion: profile => quotaLaunchVersion(spec, profile, env => {
+      const { homeDir, mainConfigPath, standalonePath } = codexConfigPaths(spec, env, profile?.cliProfile)
+      const files = [join(homeDir, 'auth.json'), mainConfigPath]
+      if (standalonePath && !profile?.configFile) files.push(standalonePath)
+      return files
+    }),
     probeSubscriptionQuota: (profile, opts) =>
-      probeCodexFamilySubscriptionQuota(spec, profile, opts),
+      probeCodexFamilySubscriptionQuota(spec, profile, opts, { standby }),
   }
 }

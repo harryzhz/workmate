@@ -180,7 +180,7 @@ describe('runtime-quota-model pure helpers', () => {
       ttlMs: 300_000,
       items: [makeItem({ key: 'agy', runtimeName: 'Antigravity' })],
     })
-    expect(sub).toMatch(/^已检测 1 个订阅运行时 · 更新于 \d{2}:\d{2}$/)
+    expect(sub).toBe('已检测 1 个订阅运行时')
   })
 
   it('summarizes runtime quota items with bottleneck priority, deterministic tie-breaking, and multi-group labels', () => {
@@ -670,7 +670,7 @@ describe('runtime-quota-model pure helpers', () => {
     expect(popoverHtml).toContain('35%')
     expect(popoverHtml).toContain('100%')
     expect(popoverHtml).toContain('aria-label="关闭详情"')
-    expect(popoverHtml).toMatch(/快照更新于 \d{2}:\d{2}/)
+    expect(popoverHtml).toMatch(/CLI 返回于 \d{2}:\d{2}/)
 
     // 5. Settled empty list without error hides panel cleanly
     expect(
@@ -689,11 +689,10 @@ describe('runtime-quota-model pure helpers', () => {
     const viewsDir = resolve(import.meta.dirname, '..', 'src', 'views')
     const overviewSrc = readFileSync(resolve(viewsDir, 'OverviewView.tsx'), 'utf8')
     const activitySrc = readFileSync(resolve(viewsDir, 'ActivityMatrixPanel.tsx'), 'utf8')
-    const obsSrc = readFileSync(resolve(viewsDir, 'ObservabilityView.tsx'), 'utf8')
 
     // Layout order: ActivityMatrixPanel -> RuntimeQuotaPanel -> .fb-obs-grid-2
     const activityIdx = overviewSrc.indexOf('<ActivityMatrixPanel')
-    const quotaIdx = overviewSrc.indexOf('<RuntimeQuotaPanel')
+    const quotaIdx = overviewSrc.indexOf('{quotaPanel}', activityIdx)
     const grid2Idx = overviewSrc.indexOf('<div className="fb-obs-grid-2">')
     expect(activityIdx).toBeGreaterThan(-1)
     expect(quotaIdx).toBeGreaterThan(activityIdx)
@@ -704,10 +703,6 @@ describe('runtime-quota-model pure helpers', () => {
     expect(activitySrc).toContain('label="活跃历史视图切换"')
     expect(activitySrc).toContain('正在加载活跃历史…')
     expect(activitySrc).not.toContain('活跃节律')
-
-    // ObservabilityView initializes runtimeQuotasLoading=true and triggers active enter refresh in dedicated overview effect
-    expect(obsSrc).toContain('useState(true)')
-    expect(obsSrc).toContain("void loadRuntimeQuotas('enter')")
 
     const appended: Array<{ id?: string; textContent?: string }> = []
     vi.stubGlobal('document', {

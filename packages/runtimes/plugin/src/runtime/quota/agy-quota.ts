@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import type { ExternalRuntimeProfile } from '../../types.js'
 import type { ExternalRuntimeSpec } from '../config.js'
 import { isCustomProxyBaseUrl } from '../profile-model-catalog.js'
-import { readAgySettingsFile, resolveRuntimeLaunchPlan } from '../profile-resolver.js'
+import { defaultAgySettingsPath, readAgySettingsFile, resolveRuntimeLaunchPlan } from '../profile-resolver.js'
 import { expandUserPath } from '../profile-store.js'
 import {
   asFiniteNumber,
@@ -1142,9 +1142,7 @@ export async function probeAgySubscriptionQuota(
   }
 
   const expandedConfigFile = profile?.configFile ? expandUserPath(profile.configFile) : undefined
-  const settingsPath =
-    expandedConfigFile ??
-    join(resolveAgyUserHome(plan.env), '.gemini', 'antigravity-cli', 'settings.json')
+  const settingsPath = expandedConfigFile ?? defaultAgySettingsPath(plan.env)
   const settingsMeta = readAgySettingsFile(settingsPath)
 
   if (

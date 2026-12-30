@@ -1,5 +1,5 @@
 import { basename } from 'node:path'
-import { JsonRpcDispatcher, asRecord, asString } from '@workmate/runtime-shared-stdio'
+import { JsonRpcDispatcher, asRecord, asString, isStdioProcessExitError } from '@workmate/runtime-shared-stdio'
 import {
   addCodexTokenUsage,
   extractCodexCumulativeTokenUsage,
@@ -157,6 +157,7 @@ export class CodexRuntimeClient {
   private readonly clientName: string
   private readonly clientVersion: string
   private readonly logger: (message: string) => void
+  private readonly warn: (message: string) => void
   private readonly transportFactory: (options: CodexTransportFactoryOptions) => JsonRpcTransport
   private readonly dispatcher: JsonRpcDispatcher
 
@@ -184,6 +185,7 @@ export class CodexRuntimeClient {
     this.clientName = options.clientName ?? 'workmate'
     this.clientVersion = options.clientVersion ?? '0.1.0'
     this.logger = options.logger ?? (() => {})
+    this.warn = options.logger ?? ((message) => process.emitWarning(message))
     this.transportFactory = options.transportFactory ?? ((opts) => new CodexStdioTransport(opts))
     this.dispatcher = new JsonRpcDispatcher({
       label: this.label,
@@ -205,30 +207,54 @@ export class CodexRuntimeClient {
   }
 
   async initialize(): Promise<void> {
+    return this.connect()
+  }
+
+  private async connect(takePrepared?: CodexAccountQuotaProbeOptions['takePreparedTransport']): Promise<void> {
     if (this.initialized && this.dispatcher.activeTransport && !this.closed) return
     this.closed = false
-    const transport = this.transportFactory({
+    const options = {
       cliBin: this.cliBin,
       args: this.args,
       cwd: this.cwd,
       env: this.env,
-    })
+    }
+    const prepared = takePrepared?.(options)
+    const transport = prepared ?? this.transportFactory(options)
     this.dispatcher.attach(transport)
     transport.onMessage((msg) => this.handleMessage(msg))
-    transport.onClose((err) => this.handleTransportClosed(transport, err))
+    let disconnected: Error | undefined
+    transport.onClose((err) => {
+      disconnected = err ?? new Error('codex app-server transport closed')
+      this.handleTransportClosed(transport, disconnected)
+    })
 
     try {
       await this.request('initialize', {
         clientInfo: { name: this.clientName, version: this.clientVersion },
         capabilities: { experimentalApi: true },
       })
+      if (disconnected) throw disconnected
       this.dispatcher.notify('initialized', {}, false)
+      if (disconnected) throw disconnected
       this.initialized = true
     } catch (err) {
-      if (this.dispatcher.detach(transport)) {
-        this.initialized = false
+      if (this.dispatcher.detach(transport)) this.initialized = false
+      const interrupted = prepared && err instanceof Error && disconnected === err && !this.closed
+      if (interrupted) this.warn('Prepared quota process disconnected during initialization')
+      // Cancellation and the overall quota timeout already own the close operation.
+      if (!this.closed) {
+        try {
+          await transport.close()
+        } catch {
+          this.warn('Failed to close the app server after initialization failed')
+        }
       }
-      await transport.close().catch(() => {})
+      // Only a confirmed silent exit is recoverable. A write failure can precede stderr.
+      if (interrupted && !this.closed && isStdioProcessExitError(err) && err.reason === 'exit' && !err.diagnostics) {
+        // Reuse the original deadline. Never retry account or quota requests.
+        return this.connect()
+      }
       throw err
     }
   }
@@ -686,7 +712,7 @@ export class CodexRuntimeClient {
   static async probeAccountQuota(
     options: CodexAccountQuotaProbeOptions,
   ): Promise<CodexAccountQuotaProbeResult | undefined> {
-    const { signal, ...runtimeOptions } = options
+    const { signal, onResult, takePreparedTransport, ...runtimeOptions } = options
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error('Account quota probe aborted')
     }
@@ -699,19 +725,28 @@ export class CodexRuntimeClient {
     let confirmed:
       | { readonly mode: 'chatgpt' | 'trae'; readonly accountRead: unknown; readonly method: string }
       | undefined
-    const onAbort = () => {
-      void client.close().catch(() => {})
+    const close = async () => {
+      try {
+        await client.close()
+      } catch {
+        // Cleanup must not replace the verified reading, RPC error or cancellation.
+        client.warn('Failed to close the subscription quota process')
+      }
     }
+    const onAbort = () => { void close() }
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
-      void client.close().catch(() => {})
+      onAbort()
     }, timeoutMs)
     timer.unref?.()
     try {
-      return await client.readAccountQuota((info) => {
+      await client.connect(takePreparedTransport)
+      const result = await client.readAccountQuota((info) => {
         confirmed = info
       })
+      if (result && !signal?.aborted) onResult?.(result)
+      return result
     } catch (err) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error
@@ -738,7 +773,7 @@ export class CodexRuntimeClient {
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      await client.close()
+      await close()
     }
   }
 
@@ -749,7 +784,6 @@ export class CodexRuntimeClient {
       readonly method: string
     }) => void,
   ): Promise<CodexAccountQuotaProbeResult | undefined> {
-    await this.initialize()
     const accountRead = await this.request('account/read', {})
     const root =
       accountRead && typeof accountRead === 'object' && !Array.isArray(accountRead)
@@ -763,7 +797,7 @@ export class CodexRuntimeClient {
 
     if (accountType === 'chatgpt' && root?.requiresOpenaiAuth === true) {
       onConfirmed?.({ mode: 'chatgpt', accountRead, method: 'account/rateLimits/read' })
-      const rateLimits = await this.request('account/rateLimits/read', {})
+      const rateLimits = await this.readSubscriptionLimits()
       return { mode: 'chatgpt', accountRead, rateLimits }
     }
     if (accountType === 'trae') {
@@ -772,6 +806,22 @@ export class CodexRuntimeClient {
       return { mode: 'trae', accountRead, internalUsage }
     }
     return undefined
+  }
+
+  private async readSubscriptionLimits(): Promise<unknown> {
+    const method = 'account/rateLimits/read'
+    try {
+      return await this.request(method, { excludeResetCreditDetails: true })
+    } catch (error) {
+      // Only retry clients explicitly rejecting the new field, never auth or upstream errors.
+      if (!(error instanceof CodexRpcError) || error.code !== -32602) throw error
+      const message = error.message.replace(/['"`]/g, '')
+      const rejected =
+        /\b(?:unknown|unexpected|unrecognized|unsupported)\s+(?:(?:field|param(?:eter)?|argument|option|property):?\s+)?excludeResetCreditDetails\b/i.test(message) ||
+        /\bexcludeResetCreditDetails\b\s+(?:is\s+)?(?:unsupported|not supported|not allowed)\b/i.test(message)
+      if (!rejected) throw error
+      return await this.request(method, {})
+    }
   }
 
   private request(method: string, params: unknown): Promise<unknown> {

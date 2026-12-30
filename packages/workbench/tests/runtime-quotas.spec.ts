@@ -103,6 +103,27 @@ describe('GET /observability/runtime-quotas & RuntimeCatalog capability passthro
     expect(timings).toContain('GET /observability/runtime-quotas')
   })
 
+  it('authorizes each progress read and forwards its cursor without forcing another probe', async () => {
+    const getRuntimeSubscriptionQuotas = vi.fn(async () => ({
+      generatedAtMs: 200, ttlMs: 300_000, nextCursor: 'next', items: [],
+    }))
+    const manager = { getRuntimeSubscriptionQuotas } as unknown as LarkBridgeManager
+    const signal = new AbortController().signal
+    const read = (query: string, principalKind = 'owner') =>
+      dispatchLarkApiRequest({} as Context, manager, {
+        method: 'GET', path: '/observability/runtime-quotas?' + query,
+        isCliAuthenticated: false, principalKind, signal,
+      })
+    expect((await read('progress=next', 'viewer')).status).toBe(403)
+    expect((await read('progress=' + 'x'.repeat(81))).status).toBe(400)
+    expect(getRuntimeSubscriptionQuotas).not.toHaveBeenCalled()
+    const early = await read('progress=start&refresh=1')
+    expect(early.payload).toMatchObject({ nextCursor: 'next' })
+    expect(getRuntimeSubscriptionQuotas).toHaveBeenCalledWith({ refresh: true, progress: 'start', signal })
+    await read('progress=next')
+    expect(getRuntimeSubscriptionQuotas).toHaveBeenLastCalledWith({ refresh: false, progress: 'next', signal })
+  })
+
   it('RuntimeCatalog delegates to externalRuntimes.listSubscriptionQuotas and falls back to empty items when unavailable', async () => {
     const emptyCtx = { get: () => undefined } as unknown as Context
     const emptyCatalog = new RuntimeCatalog(emptyCtx)

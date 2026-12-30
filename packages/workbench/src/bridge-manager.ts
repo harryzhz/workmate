@@ -76,7 +76,7 @@ import {
   type GeneratePromptOutput,
 } from './prompt-generator-service.js'
 import { ProactiveReminderService } from './reminder-service.js'
-import { RuntimeCatalog } from './runtime-catalog.js'
+import { RuntimeCatalog, type RuntimeSubscriptionQuotaQueryOptions } from './runtime-catalog.js'
 import {
   DEFAULT_MAX_CONCURRENT_TURNS_PER_RUNTIME,
   RuntimeConcurrencyLimiter,
@@ -1114,10 +1114,7 @@ export class LarkBridgeManager {
     return this.observability.getActivityMatrix(options)
   }
 
-  getRuntimeSubscriptionQuotas(options?: {
-    readonly refresh?: boolean
-    readonly signal?: AbortSignal
-  }) {
+  getRuntimeSubscriptionQuotas(options?: RuntimeSubscriptionQuotaQueryOptions) {
     return this.runtimes.listSubscriptionQuotas(options)
   }
 

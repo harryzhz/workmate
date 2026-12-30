@@ -676,12 +676,15 @@ export interface RuntimeSubscriptionQuotaItem {
   }
   status: 'ok' | 'error'
   stale?: boolean
+  refreshing?: boolean
   error?: string
   groups: RuntimeQuotaGroup[]
   fetchedAtMs: number
 }
 
 export interface RuntimeSubscriptionQuotasPayload {
+  nextCursor?: string
+  invalidated?: boolean
   generatedAtMs: number
   ttlMs: number
   items: RuntimeSubscriptionQuotaItem[]

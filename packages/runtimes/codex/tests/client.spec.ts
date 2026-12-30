@@ -1,3 +1,4 @@
+import { StdioProcessExitError } from '@workmate/runtime-shared-stdio'
 import { describe, expect, it, vi } from 'vitest'
 import {
   CodexQuotaProbeError,
@@ -1371,6 +1372,195 @@ describe('CodexRuntimeClient', () => {
     await client.close()
   })
 
+  it.each([
+    [-32602, 'unknown field `excludeResetCreditDetails`', true],
+    [-32602, 'parameter "excludeResetCreditDetails" is not supported', true],
+    [-32602, 'unknown field "other", expected "excludeResetCreditDetails"', false],
+    [-32602, 'unexpected upstream response while reading excludeResetCreditDetails', false],
+    [-32602, 'unsupported field other', false],
+    [-32602, 'invalid params', false],
+    [401, 'unauthorized', false],
+    [429, 'rate limit exceeded', false],
+  ] as const)('only retries an explicitly unsupported lightweight quota field (%s, %s)', async (code, message, retry) => {
+    const requests: unknown[] = []
+    const tx = new MockTransport((msg, transport) => {
+      if (msg.id === undefined) return
+      if (msg.method === 'account/rateLimits/read') {
+        requests.push(msg.params)
+        if (requests.length === 1) {
+          transport.emit({ id: msg.id, error: { code, message } })
+          return
+        }
+      }
+      const result = msg.method === 'account/read'
+        ? { account: { type: 'chatgpt' }, requiresOpenaiAuth: true }
+        : {}
+      transport.emit({ id: msg.id, result })
+    })
+    const pending = CodexRuntimeClient.probeAccountQuota({ cwd: '/tmp', transportFactory: () => tx })
+    if (retry) await expect(pending).resolves.toMatchObject({ mode: 'chatgpt' })
+    else await expect(pending).rejects.toBeInstanceOf(CodexQuotaProbeError)
+    expect(requests).toEqual([{ excludeResetCreditDetails: true }, ...(retry ? [{}] : [])])
+    expect(tx.closed).toBe(true)
+  })
+
+  it('retains the original initialization failure and warns once if cleanup also fails', async () => {
+    const logger = vi.fn()
+    const failure = new Error('initialization error')
+    const tx = new MockTransport(() => { throw failure })
+    const close = vi.spyOn(tx, 'close').mockRejectedValue(new Error('private diagnostics'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), transportFactory: () => tx, logger,
+    })).rejects.toBe(failure)
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledOnce()
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private')
+  })
+
+  function unexpectedExit() {
+    return new StdioProcessExitError('private details', {
+      reason: 'exit', label: 'test', code: 17, signal: null,
+    })
+  }
+
+  it('performs at most one cold handshake and never retries the cold channel on another disconnect', async () => {
+    const logger = vi.fn()
+    const failure = new Error('cold process exited')
+    const prepared = new MockTransport((_, tx) => tx.emitClose(unexpectedExit()))
+    const cold = new MockTransport((_, tx) => tx.emitClose(failure))
+    const factory = vi.fn(() => cold)
+    const close = vi.spyOn(prepared, 'close').mockRejectedValue(new Error('private close details'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })).rejects.toBe(failure)
+    expect(factory).toHaveBeenCalledOnce()
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledTimes(2)
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private')
+    for (const tx of [prepared, cold]) expect(tx.sent.map(m => m.method)).toEqual(['initialize'])
+  })
+
+  it.each([
+    ['initialize', 401],
+    ['initialize', 429],
+    ['initialize', -32602],
+    ['account/read', 401],
+    ['account/read', undefined],
+    ['model/internalUsage/read', 429],
+    ['model/internalUsage/read', undefined],
+  ] as const)('never replays RPC errors or a disconnect after the handshake (%s, %s)', async (method, code) => {
+    const prepared = new MockTransport((msg, tx) => {
+      if (msg.id === undefined) return
+      if (msg.method === method) {
+        if (code !== undefined) tx.emit({ id: msg.id, error: { code, message: 'refused' } })
+        tx.emitClose(new Error('disconnected'))
+        return
+      }
+      tx.emit({ id: msg.id, result: msg.method === 'account/read' ? { account: { type: 'trae' } } : {} })
+    })
+    const factory = vi.fn(() => new MockTransport())
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+    })).rejects.toThrow(code === undefined ? 'disconnected' : 'refused')
+    expect(factory).not.toHaveBeenCalled()
+    expect(prepared.sent.filter(m => m.method === method)).toHaveLength(1)
+  })
+
+  it.each(['401 unauthorized', 'authentication failed', 'rate limited', 'timed out'])('does not retry a terminal CLI exit (%s)', async reason => {
+    const prepared = new MockTransport((_, tx) => tx.emitClose(new Error(reason)))
+    const factory = vi.fn(() => new MockTransport())
+    const logger = vi.fn()
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })).rejects.toThrow(reason)
+    expect(factory).not.toHaveBeenCalled()
+    expect(logger).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    undefined,
+    new Error('unclassified disconnect'),
+    new StdioProcessExitError('pipe closed', { reason: 'stdin_error', label: 'test', code: null, signal: null }),
+    new StdioProcessExitError('process exited', {
+      reason: 'exit', label: 'test', code: 17, signal: null, diagnostics: 'unclassified details',
+    }),
+  ])('requires a confirmed process exit without diagnostics before a cold launch (%s)', async error => {
+    const prepared = new MockTransport((_, tx) => tx.emitClose(error))
+    const factory = vi.fn(() => { throw new Error('unexpected cold launch') })
+    const logger = vi.fn()
+    const probe = CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory, logger,
+    })
+    if (error) await expect(probe).rejects.toBe(error)
+    else await expect(probe).rejects.toThrow('transport closed')
+    expect(factory).not.toHaveBeenCalled()
+    expect(logger).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the original probe deadline when a prepared process disconnects', async () => {
+    vi.useFakeTimers()
+    try {
+      const prepared = new MockTransport(() => setTimeout(() => prepared.emitClose(unexpectedExit()), 30))
+      const cold = new MockTransport()
+      const factory = vi.fn(() => cold)
+      const result = CodexRuntimeClient.probeAccountQuota({
+        cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+        logger: vi.fn(), requestTimeoutMs: 50,
+      })
+      const rejected = expect(result).rejects.toThrow('timed out')
+      await vi.advanceTimersByTimeAsync(50)
+      expect(factory).toHaveBeenCalledOnce()
+      expect(cold.closed).toBe(true)
+      await rejected
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['timeout', 'abort'])('does not restart or double-close a stalled handshake on %s', async reason => {
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const prepared = new MockTransport()
+      const close = vi.spyOn(prepared, 'close').mockImplementation(async () => prepared.emitClose())
+      const factory = vi.fn(() => new MockTransport())
+      const logger = vi.fn()
+      const result = CodexRuntimeClient.probeAccountQuota({
+        cwd: process.cwd(), takePreparedTransport: () => prepared, transportFactory: factory,
+        requestTimeoutMs: 50, signal: controller.signal, logger,
+      })
+      const rejected = expect(result).rejects.toThrow(reason === 'timeout' ? 'timed out' : 'cancelled')
+      if (reason === 'abort') controller.abort(new Error('cancelled'))
+      else await vi.advanceTimersByTimeAsync(50)
+      await rejected
+      expect(factory).not.toHaveBeenCalled()
+      expect(close).toHaveBeenCalledOnce()
+      expect(logger).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a cleanup failure without discarding a confirmed quota or exposing diagnostics', async () => {
+    const logger = vi.fn()
+    const tx = new MockTransport((msg, transport) => {
+      if (msg.id === undefined) return
+      const result = msg.method === 'account/read'
+        ? { account: { type: 'trae' } }
+        : { usage: { usage_percent: 25 } }
+      transport.emit({ id: msg.id, result })
+    })
+    const close = vi.spyOn(tx, 'close').mockRejectedValue(new Error('private details'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), transportFactory: () => tx, logger,
+    })).resolves.toMatchObject({ mode: 'trae', internalUsage: { usage: { usage_percent: 25 } } })
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledOnce()
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private details')
+  })
+
   it('probeAccountQuota reads ChatGPT rateLimits, TRAE internalUsage, skips API-key mode, and cancels on AbortSignal', async () => {
     // 1. ChatGPT subscription account -> calls account/rateLimits/read and closes transport
     const chatgptTransport = new MockTransport((msg, t) => {
@@ -1394,6 +1584,8 @@ describe('CodexRuntimeClient', () => {
       cwd: '/tmp',
       transportFactory: () => chatgptTransport,
     })
+    expect(chatgptTransport.sent.find(m => m.method === 'account/rateLimits/read')?.params)
+      .toEqual({ excludeResetCreditDetails: true })
     expect(chatgptRes?.mode).toBe('chatgpt')
     expect(chatgptRes?.rateLimits).toBeDefined()
     expect(chatgptTransport.closed).toBe(true)
@@ -1436,10 +1628,13 @@ describe('CodexRuntimeClient', () => {
         })
       }
     })
+    const reported = vi.fn(() => { expect(traeTransport.closed).toBe(false) })
     const traeRes = await CodexRuntimeClient.probeAccountQuota({
       cwd: '/tmp',
       transportFactory: () => traeTransport,
+      onResult: reported,
     })
+    expect(reported).toHaveBeenCalledExactlyOnceWith(traeRes)
     expect(traeRes?.mode).toBe('trae')
     expect(traeRes?.internalUsage).toEqual({ usage: { usage_percent: 25 } })
     expect(traeTransport.closed).toBe(true)
