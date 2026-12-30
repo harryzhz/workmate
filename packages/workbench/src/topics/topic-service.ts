@@ -23,8 +23,9 @@ import { confirmedReplyId } from '../inbound/confirmed-reply.js'
 import type { TopicInteraction } from '../approval-policy.js'
 import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
 import { classifyTopic, type TaskOutcome } from './topic-lifecycle.js'
-import { readTopicWork } from '../storage/topic-evidence.js'
-import { TopicExecutions, type ExecutionOutcome, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
+import { readTopicWork, type TopicKey } from '../storage/topic-evidence.js'
+import { receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
+import { TopicExecutions, type ExecutionResult, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import type { LarkBridgeStore } from '../store.js'
 
 function isStaleTopicMessage(topic: ChatTopicRecord | undefined, msg: InboundLarkMessage): boolean {
@@ -259,11 +260,11 @@ export class TopicService {
   private readonly unsubscribeWork?: () => void
 
   constructor(private readonly host: TopicServiceHost) {
-    this.unsubscribeWork = host.store.onTopicWorkChanged?.((key, failed) => {
+    this.unsubscribeWork = host.store.onTopicWorkChanged?.(key => {
       if (this.disposed || this.host.isDisposed?.() || this.executions.has(key)) return
       const topic = host.store.topicRepo.getTopic(key.chatId, key.topicAnchor)
       if (!topic) return
-      const result = this.refreshStatus(topic, failed ? 'failed' : undefined)
+      const result = this.refreshStatus(topic)
       if (!this.host.isRestoring?.() && result.status !== topic.status) {
         void this.syncStatusReaction(result).catch(err => this.logReactionError(err))
       }
@@ -480,8 +481,9 @@ export class TopicService {
   }
 
   private isReplay(topic: ChatTopicRecord | undefined, msg: InboundLarkMessage): boolean {
-    if (topic?.status !== 'done' || topic.statusReason !== 'auto_done') return false
+    if (!topic) return false
     const last = this.host.store.topicRepo.taskEvidence(topic)
+    if (!last?.followUpError && topic.statusReason !== 'auto_done') return false
     return last?.sourceId === msg.messageId || (last?.sourceTime != null &&
       !msg.createTimeEstimated && msg.createTimeMs < last.sourceTime)
   }
@@ -513,25 +515,40 @@ export class TopicService {
     ))
     const autoDone = existing?.status === 'done' && existing.statusReason === 'auto_done'
     const cannotReopen = existing?.status === 'done' && !autoDone && (input.recovery || msg.senderType !== 'user')
-    const source = currentSource?.() ?? msg
-    const stale = currentSource ? !currentSource() : isStaleTopicMessage(existing, msg)
-    if (cannotReopen || stale || this.isReplay(existing, source)) {
+    const source = currentSource ? currentSource() : msg
+    const wrongThread = source?.senderType === 'bot' && source.threadId && existing?.threadId &&
+      source.threadId !== existing.threadId
+    if (!source || wrongThread || cannotReopen || isStaleTopicMessage(existing, source) || this.isReplay(existing, source)) {
       // Delivery can still proceed. Never join the current execution group or publish its reaction.
       return { topic, outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
     }
-    if (!input.reservation) this.admitTask(topic, existing, anchor, source, input.sessionId)
-    return this.executions.begin(topic, input.startedAtMs, async outcome => {
-      await this.finishTask(topic, outcome)
-    }, { currentSource, reservation: input.reservation, sourceId: source.messageId, sources })
+    const { db, topicRepo } = this.host.store
+    const retryOf = existing && !input.recovery ? topicRepo.taskEvidence(topic)?.followUpError : undefined
+    const local = source.localBusSynthetic && input.reservation
+    if (!input.reservation) {
+      this.admitTask(topic, existing, anchor, source, input.startedAtMs, input.sessionId)
+      for (const candidate of sources?.() ?? [source]) {
+        if (candidate.senderType !== 'bot' || isStaleTopicMessage(existing, candidate) ||
+          !sameTopicSource(msg, candidate, anchor, input.replyMode) ||
+          this.host.store.getBot(candidate.botId)?.larkAppId !== candidate.larkAppId ||
+          (candidate.threadId && existing?.threadId && candidate.threadId !== existing.threadId)) continue
+        receiveHandoff(db, topic, candidate)
+      }
+    }
+    return this.executions.begin(topic, input.startedAtMs, result => this.finishTask(topic, result), {
+      currentSource, reservation: input.reservation, source, sources, sessionId: input.sessionId,
+      retryOf: retryOf ?? undefined,
+      onRefused: local ? () => refuseLocalHandoff(db, topic, source) : undefined,
+    })
   }
 
   private admitTask(
-    key: { chatId: string; topicAnchor: string }, existing: ChatTopicRecord | undefined,
-    anchor: ResolvedTopicAnchorInfo, msg: InboundLarkMessage, sessionId?: string,
+    key: TopicKey, existing: ChatTopicRecord | undefined,
+    anchor: ResolvedTopicAnchorInfo, msg: InboundLarkMessage, startedAtMs: number, sessionId?: string,
   ): void {
     const { topicRepo: repo } = this.host.store
     if (existing) {
-      repo.recordTaskOutcome(key, 'running', msg)
+      if (!this.executions.isOlder(key, startedAtMs)) repo.recordTaskOutcome(key, 'running', msg, sessionId)
       if (existing.statusReason === 'running' && this.executions.has(key)) return
       void this.activateForExecution(existing, msg.botId).catch(err => this.logReactionError(err))
       return
@@ -549,31 +566,39 @@ export class TopicService {
   }
 
   private async finishTask(
-    key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>, outcome?: ExecutionOutcome,
+    key: TopicKey, result?: ExecutionResult,
   ): Promise<void> {
     if (this.disposed || this.host.isDisposed?.()) return
     const repo = this.host.store.topicRepo
     const current = repo.getTopic(key.chatId, key.topicAnchor)
     if (!current || current.status === 'done' && current.statusReason !== 'auto_done') return
+    const outcome = result?.outcome
     const independent = outcome === 'stopped' ? null : outcome === 'joined' ? undefined : outcome
-    const updated = this.refreshStatus(current, independent)
+    const updated = this.refreshStatus(current, independent, result)
     await this.syncStatusReaction(updated, updated.statusReason === 'manual_reopen' ? null : 'active')
       .catch(err => this.logReactionError(err))
   }
 
-  private refreshStatus(topic: ChatTopicRecord, outcome?: TaskOutcome | null): ChatTopicRecord {
+  private refreshStatus(
+    topic: ChatTopicRecord, outcome?: TaskOutcome | null, result?: ExecutionResult,
+  ): ChatTopicRecord {
     if (topic.status === 'done' && topic.statusReason !== 'auto_done') return topic
     const { topicRepo: repo, db } = this.host.store
     const work = readTopicWork(db, topic)[0]
     const interaction = this.interactionState(topic)
+    const previous = repo.taskEvidence(topic)
+    // A successful answer may retire only a failure that existed when that retry began.
+    const retrySucceeded = outcome === 'delivered' && result?.retryOf === previous?.followUpError
+    if (previous?.followUpError && !retrySucceeded) outcome = 'failed'
     const next = classifyTopic({
-      outcome: outcome === undefined ? repo.taskEvidence(topic)?.outcome ?? undefined : outcome ?? undefined,
+      outcome: outcome === undefined ? previous?.outcome ?? undefined : outcome ?? undefined,
       waiting: interaction === 'waiting', executing: this.executions.has(topic),
+      handoff: work?.handoff, missingHandoff: work?.missingHandoff,
       pending: interaction === 'queued' || !!work?.pending, followUp: !!work?.followUp,
     })
     const changed = topic.status !== next.status || topic.statusReason !== next.reason
     const updated = db.transaction(() => {
-      if (outcome !== undefined) repo.recordTaskOutcome(topic, outcome)
+      if (outcome !== undefined) repo.recordTaskOutcome(topic, outcome, result?.source, result?.sessionId)
       if (!changed) return topic
       // Only explicit closure advances the replay boundary or retires a session.
       return repo.updateStatus(topic.chatId, topic.topicAnchor, next.status, {
@@ -677,7 +702,9 @@ export class TopicService {
 
     // Re-resolve the receipt's canonical topic, including untracked deliveries and restarts.
     if (input.execution && !input.execution.isLive()) return existing
-    if (isStaleTopicMessage(existing, msg) || this.isReplay(existing, msg)) return existing
+    // Tracked sources already passed replay protection before their own admission
+    // wrote the in-flight source. An untracked receipt still needs that check.
+    if (isStaleTopicMessage(existing, msg) || (!input.execution && this.isReplay(existing, msg))) return existing
     if (existing?.status === 'done' && existing.statusReason !== 'auto_done') return existing
     if (sent?.messageId) {
       const receipt = `${bot.id}:${msg.chatId}:${sent.messageId}`
@@ -699,6 +726,7 @@ export class TopicService {
     }) === 'waiting'
     const targetStatus: TopicStatus = hasPendingInteraction ? 'waiting' : 'active'
 
+    if (input.execution && input.sessionId) input.execution.sessionId = input.sessionId
     const superseded = input.execution?.claimReceipt?.() === false
     const creatorOpenId =
       msg.senderType === 'user' ? msg.senderOpenId : input.originHumanOpenId
@@ -750,8 +778,7 @@ export class TopicService {
     // reactions. A tracked execution publishes its final state only when it drains.
     if (!input.execution && !this.executions.has(saved)) {
       const outcome = sent?.messageId?.trim() ? 'delivered' : 'unconfirmed'
-      repo.recordTaskOutcome(saved, outcome, msg)
-      await this.finishTask(saved, outcome)
+      await this.finishTask(saved, { outcome, source: msg, sessionId: input.sessionId })
     } else if (saved.status === 'waiting') {
       await this.syncStatusReaction(saved)
     }

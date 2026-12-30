@@ -43,6 +43,7 @@ import { LIVE_ANSWERS_MIGRATION } from './042-live-answers.js'
 import { OUTBOUND_CARD_SANITIZATION_MIGRATION } from './043-outbound-card-sanitization.js'
 import { THREAD_PARTICIPATION_MIGRATION } from './044-thread-participation.js'
 import { TOPIC_LIFECYCLE_MIGRATION } from './046-topic-lifecycle.js'
+import { TOPIC_OBLIGATIONS_MIGRATION } from './047-topic-obligations.js'
 
 export type { SqlMigration }
 export {
@@ -87,6 +88,7 @@ export {
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
   THREAD_PARTICIPATION_MIGRATION,
   TOPIC_LIFECYCLE_MIGRATION,
+  TOPIC_OBLIGATIONS_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -131,6 +133,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   OUTBOUND_CARD_SANITIZATION_MIGRATION,
   THREAD_PARTICIPATION_MIGRATION,
   TOPIC_LIFECYCLE_MIGRATION,
+  TOPIC_OBLIGATIONS_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -154,6 +157,7 @@ export const ENTITY_TABLE_NAMES = [
   'collab_task_sessions',
   'chat_topics',
   'topic_reminder_links',
+  'topic_handoffs',
   'chat_topic_boards',
   'chat_topic_board_pins',
   'outbound_card_contents',

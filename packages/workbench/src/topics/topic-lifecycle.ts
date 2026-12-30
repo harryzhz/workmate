@@ -10,6 +10,8 @@ export interface TopicEvidence {
   readonly executing?: boolean
   readonly pending: boolean
   readonly followUp: boolean
+  readonly handoff?: boolean
+  readonly missingHandoff?: boolean
 }
 
 export function classifyTopic(input: TopicEvidence): { status: TopicStatus; reason: string } {
@@ -17,11 +19,13 @@ export function classifyTopic(input: TopicEvidence): { status: TopicStatus; reas
   if (input.waiting) return { status: 'waiting', reason: 'pending_interaction' }
   if (input.executing) return { status: 'active', reason: 'running' }
   if (input.pending) return { status: 'active', reason: 'queued' }
-  if (outcome === 'handoff' || outcome === 'manual_reopen') return { status: 'active', reason: outcome }
+  if (input.handoff || (outcome === 'handoff' && !input.missingHandoff)) return { status: 'active', reason: 'handoff' }
+  if (outcome === 'manual_reopen') return { status: 'active', reason: outcome }
   if (input.followUp) {
     const failed = outcome === 'failed' || outcome === 'interrupted' || outcome === 'unconfirmed'
     return { status: 'active', reason: failed ? 'follow_up_failed' : 'follow_up' }
   }
+  if (input.missingHandoff) return { status: 'unverified', reason: 'unconfirmed' }
   if (outcome === 'delivered') return { status: 'done', reason: 'auto_done' }
   if (!outcome || outcome === 'silent') return { status: 'unverified', reason: outcome ?? 'history' }
   return { status: 'failed', reason: outcome === 'running' ? 'interrupted' : outcome }

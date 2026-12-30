@@ -103,6 +103,7 @@ export interface PeerHandoffDispatcherDeps {
 }
 
 interface FeishuHandoffInput {
+  readonly sourceAtMs?: number
   readonly bot: LarkBotConfig
   readonly transport: LarkBotTransport
   readonly chatId: string
@@ -532,6 +533,7 @@ async function tryDispatchLocalHandoff(
         kind: 'handoff',
         mode: 'local',
         fromBotId: bot.id,
+        rootId: input.sentReply?.rootId ?? msg.rootId ?? msg.messageId, targetAppId: pending.targetAppId, sourceAtMs: msg.createTimeMs,
         ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
         fromSessionId: sessionId,
         ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
@@ -576,6 +578,7 @@ export async function dispatchStagedHandoff(
     ...(anchor.replyToMessageId ? { replyToMessageId: anchor.replyToMessageId } : {}),
     replyInThread: anchor.replyInThread,
     threadAnchor: anchor.threadAnchor,
+    sourceAtMs: msg.createTimeMs,
     sessionId,
     traceId,
     routeKey: deliveredRouteKey,
@@ -650,6 +653,8 @@ function recordFeishuHandoffEvent(
   store.recordPeerCollabEvent({
     kind: 'handoff',
     mode: 'feishu',
+    rootId: input.replyToMessageId, targetAppId: input.pending.targetAppId,
+    sourceAtMs: input.sourceAtMs ?? input.pending.stagedAtMs,
     fromBotId: input.bot.id,
     ...(input.transport.state?.botOpenId ? { fromOpenId: input.transport.state.botOpenId } : {}),
     ...(input.sessionId ? { fromSessionId: input.sessionId } : {}),

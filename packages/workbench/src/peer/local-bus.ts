@@ -449,6 +449,7 @@ export class LocalPeerBus implements LocalPeerBusPort {
       this.host.store.recordPeerCollabEvent({
         kind: 'handoff',
         mode: 'local',
+        rootId: sentReply?.rootId ?? msg.rootId ?? msg.messageId, sourceAtMs: msg.createTimeMs,
         fromBotId: sourceBot.id,
         ...(sourceOpenId ? { fromOpenId: sourceOpenId } : {}),
         fromSessionId: input.sessionId,

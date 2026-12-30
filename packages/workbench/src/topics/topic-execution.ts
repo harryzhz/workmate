@@ -1,15 +1,25 @@
 import type { InboundLarkMessage } from '@workmate/channel-lark'
 import type { TaskOutcome } from './topic-lifecycle.js'
-import type { ChatTopicRecord } from '../storage/topic-repo.js'
+import type { TopicKey } from '../storage/topic-evidence.js'
 
 export type ExecutionReaction = 'active' | 'done' | null
 export type ExecutionOutcome = Exclude<TaskOutcome, 'manual_reopen' | 'running'> | 'joined' | 'stopped'
+
+export type TaskSource = Pick<InboundLarkMessage, 'messageId' | 'createTimeMs' | 'createTimeEstimated'>
+
+export interface ExecutionResult {
+  readonly outcome: ExecutionOutcome
+  readonly source: TaskSource
+  readonly sessionId?: string
+  readonly retryOf?: string
+}
 
 export interface TopicExecution {
   readonly topic: TopicKey
   /** A recovered batch can lose individual sources while a send is in flight. */
   readonly currentSource?: () => InboundLarkMessage | undefined
   outcome: ExecutionOutcome
+  sessionId?: string
   readonly hasSuccessor?: () => boolean
   readonly claimReceipt?: () => boolean
   readonly isLive: () => boolean
@@ -28,11 +38,10 @@ function isLater(a: ExecutionOrder | undefined, b: ExecutionOrder): boolean {
 interface ExecutionGroup {
   running: number
   reservations: Set<{ accepts: (messageId: string) => boolean; taken: boolean }>
-  latest?: ExecutionOrder & { outcome: ExecutionOutcome }
+  latest?: ExecutionOrder & ExecutionResult
+  newestStart?: number
   receipt?: ExecutionOrder
 }
-
-type TopicKey = Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>
 
 function keyOf(topic: TopicKey): string {
   return `${topic.chatId}:${topic.topicAnchor}`
@@ -50,19 +59,24 @@ export class TopicExecutions {
   begin(
     topic: TopicKey,
     startedAtMs: number,
-    onIdle: (outcome: ExecutionOutcome | undefined) => Promise<void>,
+    onIdle: (result?: ExecutionResult) => Promise<void>,
     options: {
       currentSource?: TopicExecution['currentSource']
       reservation?: boolean
-      sourceId: string
+      source: TaskSource
+      sessionId?: string
+      retryOf?: string
+      onRefused?: () => void
       sources?: () => readonly InboundLarkMessage[]
     },
   ): TopicExecution {
-    const { currentSource, reservation, sourceId, sources } = options
+    const { currentSource, reservation, sources } = options
+    const sourceId = options.source.messageId
     const key = keyOf(topic)
     const group: ExecutionGroup = this.groups.get(key) ?? { running: 0, reservations: new Set() }
     this.groups.set(key, group)
     group.running++
+    if (!reservation) group.newestStart = Math.max(group.newestStart ?? startedAtMs, startedAtMs)
     const stamp = { startedAtMs, order: ++this.order }
     // A different request on the same session cannot consume a queued follow-up.
     const slot = reservation ? {
@@ -78,6 +92,7 @@ export class TopicExecutions {
     let finished = false
     const execution: TopicExecution = {
       topic,
+      sessionId: options.sessionId,
       currentSource,
       outcome: reservation ? 'joined' : 'stopped',
       hasSuccessor: () => !!slot?.taken,
@@ -89,20 +104,31 @@ export class TopicExecutions {
       isLive: () => !finished && this.groups.get(key) === group && (!currentSource || Boolean(currentSource())),
       finish: async () => {
         if (finished || this.groups.get(key) !== group) return
-        if (slot) group.reservations.delete(slot)
-        else if (currentSource && !currentSource()) execution.outcome = 'interrupted'
+        const survivor = currentSource?.()
+        if (slot) {
+          group.reservations.delete(slot)
+          if (!slot.taken && execution.outcome === 'failed') options.onRefused?.()
+        } else if (currentSource && !survivor) execution.outcome = 'interrupted'
         finished = true
         const { latest } = group
         // A steered input joined the original turn and has no independent result.
         if (execution.outcome !== 'joined' && !isLater(latest, stamp)) {
-          group.latest = { ...stamp, outcome: execution.outcome }
+          const { messageId, createTimeMs, createTimeEstimated } = survivor ?? options.source
+          group.latest = {
+            ...stamp, outcome: execution.outcome, sessionId: execution.sessionId, retryOf: options.retryOf,
+            source: { messageId, createTimeMs, createTimeEstimated },
+          }
         }
         if (--group.running > 0) return
         this.groups.delete(key)
-        await onIdle(group.latest?.outcome)
+        await onIdle(group.latest)
       },
     }
     return execution
+  }
+
+  isOlder(topic: TopicKey, startedAtMs: number): boolean {
+    return (this.groups.get(keyOf(topic))?.newestStart ?? startedAtMs) > startedAtMs
   }
 
   has(topic: TopicKey): boolean {

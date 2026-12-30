@@ -54,13 +54,35 @@ describe('topic lifecycle evidence', () => {
     original.close()
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(46)
+      expect(upgraded.getStats().schemaVersion).toBe(47)
       expect(upgraded.prepare('SELECT * FROM chat_topics').get()).toMatchObject({
         task_outcome: null, task_source_id: null, task_source_at_ms: null, status: 'active', updated_at_ms: 2,
       })
     } finally { upgraded.close() }
     const old = new BridgeDatabase(file, { migrations })
     try { expect(old.prepare('SELECT status FROM chat_topics').get()?.status).toBe('active') } finally { old.close() }
+  })
+
+  it('adds obligations to an existing v46 store without changing the winning receipt', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-upgrade-'))
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+    const file = join(dir, 'v46.db')
+    const original = new BridgeDatabase(file, { migrations: ALL_MIGRATIONS.filter(m => m.version <= 46) })
+    original.exec(`INSERT INTO chat_topics(chat_id,topic_anchor,owner_bot_id,created_at_ms,updated_at_ms,
+      status,status_reason,task_outcome,task_source_id,task_source_at_ms,latest_session_id)
+      VALUES ('team','root','writer',1,3,'done','auto_done','delivered','source',2,'session')`)
+    const history = original.listAppliedMigrations()
+    original.close()
+    const upgraded = new BridgeDatabase(file)
+    try {
+      expect(upgraded.listAppliedMigrations().filter(m => m.version <= 46)).toEqual(history)
+      expect(upgraded.prepare('SELECT * FROM chat_topics').get()).toMatchObject({
+        status: 'done', task_source_id: 'source', task_source_at_ms: 2, latest_session_id: 'session',
+        task_follow_up_error: null, updated_at_ms: 3,
+      })
+      expect(upgraded.getStats().tableCounts.topic_handoffs).toBe(0)
+      expect(upgraded.integrityCheck().ok).toBe(true)
+    } finally { upgraded.close() }
   })
 
   it('preserves a separately installed v45 migration when adding task evidence', () => {
@@ -77,7 +99,7 @@ describe('topic lifecycle evidence', () => {
 
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(46)
+      expect(upgraded.getStats().schemaVersion).toBe(47)
       expect(upgraded.listAppliedMigrations().filter(m => m.version <= 45)).toEqual(history)
       expect(upgraded.integrityCheck().ok).toBe(true)
     } finally { upgraded.close() }
@@ -203,6 +225,38 @@ describe('topic lifecycle evidence', () => {
     expect(changes).toEqual([a, a, b, { ...b, failed: true },
       { ...a, topicAnchor: 'om_third' }, { ...a, topicAnchor: 'om_third' }])
     expect(readTopicWork(store.db)).toEqual([])
+  })
+
+  it('bounds early receipts independently and cannot complete on overflow or audit pruning', async () => {
+    const { db, topic, status } = fixture()
+    const key = topic('root', 'team', 'session')
+    const { TopicRepo } = await import('../src/storage/topic-repo.js')
+    const { trackHandoff, receiveHandoff } = await import('../src/storage/topic-handoffs.js')
+    const { reconcileTopicHistory } = await import('../src/storage/topic-evidence.js')
+    const repo = new TopicRepo(db)
+    repo.recordTaskOutcome(key, 'delivered')
+    const receive = (messageId: string) => receiveHandoff(db, key, {
+      senderType: 'bot', messageId, botId: 'reviewer', larkAppId: 'cli_review',
+    })
+    db.transaction(() => {
+      for (let i = 0; i < 520; i++) {
+        trackHandoff(db, repo, {
+          id: 'event-' + i, kind: 'handoff', mode: 'feishu', chatId: key.chatId, threadId: 'omt_root',
+          fromBotId: 'writer', toBotId: 'reviewer', triggerMessageId: 'transfer-' + i,
+          status: 'ok', summary: 'review', createdAtMs: 100,
+        }, {})
+        receive('unrelated-' + i)
+      }
+    })
+    expect(db.getStats().tableCounts.topic_handoffs).toBe(512 + 512 + 1)
+    reconcileTopicHistory(db)
+    expect(status('root')).toMatchObject({ status: 'active', status_reason: 'handoff' })
+    db.transaction(() => { for (let i = 0; i < 512; i++) receive('transfer-' + i) })
+    reconcileTopicHistory(db)
+    expect(status('root')?.status).toBe('unverified')
+    expect(reconcileTopicHistory(db)).toBe(0)
+    repo.updateStatus(key.chatId, key.topicAnchor, 'done', { reason: 'manual_done', closedAtMs: 200 })
+    expect(db.getStats().tableCounts.topic_handoffs).toBe(0)
   })
 
   it('separates abandoned waits from manual closes and retains their outstanding follow-ups', async () => {

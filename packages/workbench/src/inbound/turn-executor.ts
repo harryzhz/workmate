@@ -1336,6 +1336,7 @@ export class InboundTurnExecutor {
       cancelGuard,
     } = options
     activeTurn.sessionId = acquired.sessionId
+    if (activeTurn.topicExecution) activeTurn.topicExecution.sessionId = acquired.sessionId
     const activeBinding = this.host.store.getBinding(acquired.routeKey)
     const boundDecision = applyPinnedBindingRuntime(routedDecision, acquired.routeKey, activeBinding)
     const trackedRouteKey = boundDecision !== routedDecision ? acquired.routeKey : routedDecision.routeKey

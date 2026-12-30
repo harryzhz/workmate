@@ -21,7 +21,8 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
-import { readTopicWork, type TopicWork } from './storage/topic-evidence.js'
+import { trackHandoff, type HandoffIdentity } from './storage/topic-handoffs.js'
+import { readTopicWork, type TopicKey } from './storage/topic-evidence.js'
 import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
@@ -862,14 +863,14 @@ export class LarkBridgeStore {
     return this.runtimeRepo.getReminder(id)
   }
 
-  private readonly topicWorkListeners = new Set<(topic: TopicWork, failed?: boolean) => void>()
+  private readonly topicWorkListeners = new Set<(topic: TopicKey, failed?: boolean) => void>()
 
-  onTopicWorkChanged(listener: (topic: TopicWork, failed?: boolean) => void): () => void {
+  onTopicWorkChanged(listener: (topic: TopicKey, failed?: boolean) => void): () => void {
     this.topicWorkListeners.add(listener)
     return () => this.topicWorkListeners.delete(listener)
   }
 
-  private notifyTopicWork(topic: TopicWork, failed?: boolean): void {
+  private notifyTopicWork(topic: TopicKey, failed?: boolean): void {
     for (const listener of this.topicWorkListeners) listener(topic, failed)
   }
 
@@ -879,9 +880,14 @@ export class LarkBridgeStore {
     source: { turnId: string } | { reminderId: string }, write: () => T,
     failed = false,
   ): T {
-    if (!this.topicWorkListeners.size) return write()
+    if (!failed && !this.topicWorkListeners.size) return write()
     const [before] = readTopicWork(this.db, undefined, source)
-    const result = write()
+    // Archive and retain the error together, even while the sender is still unwinding.
+    const result = failed && before ? this.db.transaction(() => {
+      const saved = write()
+      this.topicRepo.recordFailedFollowUp(before)
+      return saved
+    }) : write()
     const [after] = readTopicWork(this.db, undefined, source)
     if (before?.chatId === after?.chatId && before?.topicAnchor === after?.topicAnchor) return result
     if (before) this.notifyTopicWork(before, failed)
@@ -1309,8 +1315,14 @@ export class LarkBridgeStore {
     return this.telemetryRepo.listEventsByTrace(traceId)
   }
 
-  recordPeerCollabEvent(input: RecordPeerCollabEventInput) {
-    return this.peerCollabRepo.recordEvent(input)
+  recordPeerCollabEvent(input: RecordPeerCollabEventInput & HandoffIdentity) {
+    if (input.kind !== 'handoff' || input.status !== 'ok') return this.peerCollabRepo.recordEvent(input)
+    const { record, topic } = this.db.transaction(() => {
+      const record = this.peerCollabRepo.recordEvent(input)
+      return { record, topic: trackHandoff(this.db, this.topicRepo, record, input) }
+    })
+    if (topic) this.notifyTopicWork(topic)
+    return record
   }
 
   listPeerCollabEvents(options?: ListPeerCollabEventsOptions) {

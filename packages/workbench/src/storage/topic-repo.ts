@@ -178,24 +178,37 @@ export class TopicRepo {
   // Source identifiers stay inside the lifecycle code, never in topic DTOs.
   taskEvidence(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>) {
     return this.db.prepare(
-      `SELECT task_outcome AS outcome, task_source_at_ms AS sourceTime, task_source_id AS sourceId
+      `SELECT task_outcome AS outcome, task_source_at_ms AS sourceTime, task_source_id AS sourceId,
+              task_follow_up_error AS followUpError
          FROM chat_topics WHERE chat_id = ? AND topic_anchor = ?`,
     ).get(key.chatId, key.topicAnchor) as
-      { outcome: TaskOutcome | null; sourceTime: number | null; sourceId: string | null } | undefined
+      { outcome: TaskOutcome | null; sourceTime: number | null; sourceId: string | null; followUpError: string | null } | undefined
+  }
+
+  recordFailedFollowUp(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): void {
+    this.db.prepare(`UPDATE chat_topics SET task_follow_up_error = hex(randomblob(16)), task_outcome = 'failed'
+      WHERE chat_id = ? AND topic_anchor = ? AND closed_at_ms IS NULL`).run(key.chatId, key.topicAnchor)
   }
 
   recordTaskOutcome(
     key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
     outcome: TaskOutcome | null,
     source?: { messageId: string; createTimeMs: number; createTimeEstimated?: boolean },
+    sessionId?: string,
   ): void {
     const time = source && !source.createTimeEstimated && Number.isFinite(source.createTimeMs)
       ? source.createTimeMs : null
     this.db.prepare(
-      `UPDATE chat_topics SET task_outcome = ?,
-         task_source_id = COALESCE(?, task_source_id), task_source_at_ms = COALESCE(?, task_source_at_ms)
-       WHERE chat_id = ? AND topic_anchor = ?`,
-    ).run(outcome, source?.messageId ?? null, time, key.chatId, key.topicAnchor)
+      `UPDATE chat_topics SET task_outcome = $outcome,
+         task_source_id = COALESCE($source, task_source_id),
+         task_source_at_ms = CASE WHEN $source IS NULL THEN task_source_at_ms ELSE $time END,
+         latest_session_id = COALESCE($session, latest_session_id),
+         task_follow_up_error = CASE WHEN $outcome IN ('delivered', 'manual_reopen') THEN NULL ELSE task_follow_up_error END
+       WHERE chat_id = $chat AND topic_anchor = $anchor`,
+    ).run({
+      $outcome: outcome, $source: source?.messageId ?? null, $time: time, $session: sessionId ?? null,
+      $chat: key.chatId, $anchor: key.topicAnchor,
+    })
   }
 
   getTopic(rawChatId: string, rawTopicAnchor: string): ChatTopicRecord | undefined {

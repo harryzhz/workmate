@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { reconcileTopicHistory } from '../src/storage/topic-evidence.js'
+import { queryTasks } from '../src/storage/task-query.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { TopicService } from '../src/topics/topic-service.js'
 import type { ExecutionOutcome } from '../src/topics/topic-execution.js'
@@ -21,14 +23,18 @@ function fixture(reactions = false) {
   })
   const key = { chatId: 'oc_demo', topicAnchor: 'om_root', botId: bot.id }
   const read = () => store.topicRepo.getTopic(key.chatId, key.topicAnchor)
-  const start = (n: number, overrides: Partial<InboundLarkMessage> = {}) => {
-    const msg: InboundLarkMessage = {
-      botId: bot.id, larkAppId: bot.larkAppId, chatId: key.chatId, chatType: 'group', senderType: 'user',
-      senderOpenId: 'ou_test', messageId: 'om_question_' + n, rootId: key.topicAnchor, threadId: 'omt_demo',
-      msgType: 'text', text: '核对结果', rawContent: '', imageKeys: [], mentions: [], createTimeMs: 1000 + n,
-      ...overrides,
-    }
-    const execution = topics.beginExecution({ msg, startedAtMs: 1000 + n, sessionMode: 'thread' })!
+  const message = (n: number, overrides: Partial<InboundLarkMessage> = {}): InboundLarkMessage => ({
+    botId: bot.id, larkAppId: bot.larkAppId, chatId: key.chatId, chatType: 'group', senderType: 'user',
+    senderOpenId: 'ou_test', messageId: 'om_question_' + n, rootId: key.topicAnchor, threadId: 'omt_demo',
+    msgType: 'text', text: '核对结果', rawContent: '', imageKeys: [], mentions: [], createTimeMs: 1000 + n,
+    ...overrides,
+  })
+  const start = (
+    n: number, overrides: Partial<InboundLarkMessage> = {},
+    options: { recovery?: boolean; recoverySources?: () => readonly InboundLarkMessage[] } = {},
+  ) => {
+    const msg = message(n, overrides)
+    const execution = topics.beginExecution({ msg, startedAtMs: 1000 + n, sessionMode: 'thread', ...options })!
     const deliver = () => topics.recordReplyDelivery({
       msg, bot, sessionId: 'session-' + n, execution, sent: { messageId: 'om_receipt_' + n, rootId: key.topicAnchor },
     })
@@ -38,13 +44,29 @@ function fixture(reactions = false) {
     }
     return { execution, deliver, finish, msg }
   }
-  const reminder = (id: string, anchor: string) => store.upsertReminder({
+  const reminder = (id: string, anchor: string, kind?: 'delegation') => store.upsertReminder({
     id, title: '跟进', prompt: '检查交付', scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
-    status: 'scheduled', createdAtMs: Date.now(), updatedAtMs: Date.now(),
+    kind, status: kind ? 'running' : 'scheduled', createdAtMs: Date.now(), updatedAtMs: Date.now(),
     origin: { botId: bot.id, chatId: key.chatId, chatType: 'group', deliveryMode: 'thread', replyToMessageId: anchor },
   })
   onTestFinished(() => { topics.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) })
-  return { store, bot, read, key, start, topics, transport, reminder, restore: () => { restoring = true } }
+  return { store, bot, read, key, start, message, topics, transport, reminder, restore: () => { restoring = true } }
+}
+
+function expectPersistedStatus(f: ReturnType<typeof fixture>, status: 'active' | 'failed' | 'done', reason: string) {
+  const expected = { waiting: 0, active: 0, done: 0, [status]: 1 }
+  const verify = () => {
+    expect(f.read()).toMatchObject({ status, statusReason: reason })
+    expect(f.store.topicRepo.countTopicsByChat(f.key.chatId)).toEqual(expected)
+    const page = queryTasks(f.store.db, {
+      view: 'list', offset: 0, limit: 10, offsets: { waiting: 0, active: 0, done: 0 },
+    }, [], new Map(), new Map())
+    expect(page.counts).toEqual(expected)
+    expect(page.rows).toMatchObject([{ topic: { status, statusReason: reason } }])
+  }
+  verify()
+  expect(reconcileTopicHistory(f.store.db)).toBe(0)
+  verify()
 }
 
 it.each([false, true])('finishes only after the last delivery drains, independent of reaction support (%s)', async enabled => {
@@ -78,16 +100,12 @@ it('does not let a slow older answer complete a newer failed turn or revive an o
   expect(f.read()).toMatchObject({ status: 'failed', latestSessionId: 'session-2', turnCount: 2 })
 })
 
-it('holds a successful handoff until the receiving partner finishes', async () => {
+it('keeps a handoff active when only the sender outcome is known', async () => {
   const f = fixture()
   const sender = f.start(1)
   await sender.deliver()
   await sender.finish('handoff')
-  expect(f.read()).toMatchObject({ status: 'active', statusReason: 'handoff' })
-  const receiver = f.start(2, { senderType: 'bot', botId: 'peer' })
-  await receiver.deliver()
-  await receiver.finish('delivered')
-  expect(f.read()?.status).toBe('done')
+  expectPersistedStatus(f, 'active', 'handoff')
 })
 
 it.each(['failed', 'interrupted', 'unconfirmed', 'silent'] as const)('keeps a %s result searchable outside normal lanes', async outcome => {
@@ -173,19 +191,137 @@ it('updates recovered follow-ups without publishing historical changes', async (
   expect(f.transport.addReaction).not.toHaveBeenCalled()
 })
 
-it('reports a failed follow-up even after the last other reminder ends', async () => {
+it.each([
+  { during: true, other: false, resolution: 'error' },
+  { during: false, other: false, resolution: 'error' },
+  { during: true, other: 'cancel', resolution: 'error' },
+  { during: false, other: 'delete', resolution: 'error' },
+  { during: true, other: false, resolution: 'cancelled' },
+])('settles a delegation with $resolution (during delivery cleanup: $during, another job: $other)', async scenario => {
   const f = fixture()
   const first = f.start(1)
+  const job = f.reminder('job', f.key.topicAnchor, 'delegation')
+  const other = scenario.other && f.reminder('other', f.key.topicAnchor)
   await first.deliver()
-  const job = f.reminder('job', f.key.topicAnchor)
-  f.reminder('other', f.key.topicAnchor)
-  await first.finish('delivered')
-  f.store.upsertReminder({ ...job, status: 'archived', resolution: 'error', archivedAtMs: Date.now() })
-  expect(f.read()).toMatchObject({ status: 'active', statusReason: 'follow_up_failed' })
-  f.store.deleteReminder('other')
-  expect(f.read()?.status).toBe('failed')
+  if (!scenario.during) await first.finish('delivered')
+  f.store.upsertReminder({ ...job, status: 'archived', resolution: scenario.resolution, archivedAtMs: Date.now() })
+  if (scenario.during) await first.finish('delivered')
+  if (scenario.resolution === 'cancelled') {
+    expectPersistedStatus(f, 'done', 'auto_done')
+    return
+  }
+  if (other) {
+    expectPersistedStatus(f, 'active', 'follow_up_failed')
+    if (scenario.other === 'cancel') {
+      f.store.upsertReminder({ ...other, status: 'archived', resolution: 'cancelled', archivedAtMs: Date.now() })
+    } else f.store.deleteReminder(other.id)
+  }
+  expectPersistedStatus(f, 'failed', 'failed')
   const retry = f.start(2)
   await retry.deliver()
   await retry.finish('delivered')
-  expect(f.read()?.status).toBe('done')
+  expect(f.read()).toMatchObject({ turnCount: 2, latestSessionId: 'session-2' })
+  expectPersistedStatus(f, 'done', 'auto_done')
+})
+
+it('does not let a replay of the delivered source erase a later delegation failure', async () => {
+  const f = fixture()
+  const turn = f.start(1)
+  const job = f.reminder('job', f.key.topicAnchor, 'delegation')
+  await turn.deliver()
+  await turn.finish('delivered')
+  f.store.upsertReminder({ ...job, status: 'archived', resolution: 'error', archivedAtMs: Date.now() })
+  expectPersistedStatus(f, 'failed', 'failed')
+  const before = f.read()
+  const replay = f.start(2, turn.msg, { recovery: true })
+  await replay.deliver()
+  await replay.finish('delivered')
+  expect(f.read()).toEqual(before)
+  expectPersistedStatus(f, 'failed', 'failed')
+})
+
+it.each(['older-first', 'older-last', 'older-failed'])('keeps the latest source after recovery (%s)', async order => {
+  const f = fixture()
+  const current = f.start(3)
+  const recovered = f.start(1, {}, { recovery: true })
+  const finishRecovery = async () => {
+    if (order !== 'older-failed') await recovered.deliver()
+    await recovered.finish(order === 'older-failed' ? 'failed' : 'delivered')
+  }
+  if (order === 'older-first') await finishRecovery()
+  await current.deliver()
+  await current.finish('delivered')
+  if (order !== 'older-first') await finishRecovery()
+  expectPersistedStatus(f, 'done', 'auto_done')
+  expect(f.read()?.latestSessionId).toBe('session-3')
+  expect(f.store.topicRepo.taskEvidence(f.key)).toMatchObject({
+    outcome: 'delivered', sourceId: current.msg.messageId, sourceTime: current.msg.createTimeMs,
+  })
+
+  const before = f.read()
+  for (const late of [{ messageId: current.msg.messageId, createTimeMs: 1004 }, { createTimeMs: 1002 }]) {
+    const replay = f.start(4, late)
+    expect(replay.execution.isLive()).toBe(false)
+    await replay.deliver()
+    await replay.finish('interrupted')
+    expect(f.read()).toEqual(before)
+  }
+  const fresh = f.start(5)
+  expect(fresh.execution.isLive()).toBe(true)
+  await fresh.deliver()
+  await fresh.finish('delivered')
+  expect(f.read()?.latestSessionId).toBe('session-5')
+  expectPersistedStatus(f, 'done', 'auto_done')
+
+  await f.topics.markDone(f.key)
+  const closed = f.read()!
+  expect(closed.lastClosedAtMs).toBeGreaterThan(0)
+  const retry = f.start(6, { createTimeMs: closed.lastClosedAtMs! + 1 }, { recovery: true })
+  expect(retry.execution.isLive()).toBe(false)
+  await retry.finish('failed')
+  expect(f.read()).toEqual(closed)
+})
+
+it('does not pair an estimated source with the previous turn’s trusted timestamp', async () => {
+  const f = fixture()
+  const first = f.start(1)
+  await first.deliver()
+  await first.finish('delivered')
+  const next = f.start(2, { createTimeEstimated: true })
+  await next.deliver()
+  await next.finish('delivered')
+  expectPersistedStatus(f, 'done', 'auto_done')
+  expect(f.store.topicRepo.taskEvidence(f.key)).toMatchObject({ sourceId: next.msg.messageId, sourceTime: null })
+  expect(f.read()?.latestSessionId).toBe('session-2')
+})
+
+it('ties a recovered batch to its surviving source when the tail is withdrawn in flight', async () => {
+  const f = fixture()
+  const head = f.message(1)
+  const members = [head, f.message(2)]
+  const batch = f.start(2, {}, { recovery: true, recoverySources: () => members })
+  members.pop()
+  await batch.deliver()
+  await batch.finish('delivered')
+  expectPersistedStatus(f, 'done', 'auto_done')
+  expect(f.store.topicRepo.taskEvidence(f.key)).toMatchObject({ sourceId: head.messageId, sourceTime: head.createTimeMs })
+  expect(f.read()?.latestSessionId).toBe('session-2')
+})
+
+it('keeps a new failure that arrives while retrying the previous one', async () => {
+  const f = fixture()
+  const fail = (id: string) => f.store.upsertReminder({
+    ...f.reminder(id, f.key.topicAnchor, 'delegation'), status: 'archived',
+    resolution: 'error', archivedAtMs: Date.now(),
+  })
+  const first = f.start(1)
+  await first.deliver()
+  await first.finish('delivered')
+  fail('first')
+  const retry = f.start(2)
+  await retry.deliver()
+  fail('second')
+  await retry.finish('delivered')
+  expectPersistedStatus(f, 'failed', 'failed')
+  expect(f.read()).toMatchObject({ turnCount: 2, latestSessionId: 'session-2' })
 })

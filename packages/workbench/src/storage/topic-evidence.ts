@@ -1,7 +1,7 @@
 import { classifyTopic, type TaskOutcome } from '../topics/topic-lifecycle.js'
 import type { BridgeDatabase } from './database.js'
 
-interface TopicKey {
+export interface TopicKey {
   readonly chatId: string
   readonly topicAnchor: string
 }
@@ -17,6 +17,8 @@ export interface TopicWork extends TopicKey {
   readonly pending: boolean
   readonly followUp: boolean
   readonly interrupted?: true
+  readonly handoff?: true
+  readonly missingHandoff?: true
 }
 
 // SQLite extracts addressing fields only. Never bring prompts, message bodies or artifacts into JS.
@@ -112,16 +114,22 @@ const RESOLVE_WORK = `
     GROUP BY chat_id, kind, id HAVING min(topic_anchor) = max(topic_anchor)
   )`
 
-const AGGREGATE_WORK = `
+function aggregateWork(byChat: boolean, source: WorkSource) {
+  const targeted = source.turnId !== undefined || source.reminderId !== undefined || source.botId !== undefined
+  return `
   , current_work AS (
     SELECT r.kind, r.chat_id, r.anchor FROM resolved r
     CROSS JOIN chat_topics t ON t.chat_id = r.chat_id AND t.topic_anchor = r.anchor
     JOIN work w ON w.kind = r.kind AND w.id = r.id
     WHERE r.kind = 'reminder' OR t.last_closed_at_ms IS NULL OR w.source_time > t.last_closed_at_ms
+    ${targeted ? '' : `UNION ALL SELECT iif(trigger_id = '', 'unresolved', 'handoff'), chat_id, topic_anchor FROM topic_handoffs
+      WHERE received = 0 ${byChat ? 'AND chat_id = $chat AND topic_anchor = $anchor' : ''}`}
   )
   SELECT chat_id AS chatId, anchor AS topicAnchor,
+    max(kind = 'handoff') AS handoff, max(kind = 'unresolved') AS missingHandoff,
     max(kind = 'turn') AS pending, max(kind = 'reminder') AS followUp, max(kind = 'interrupted') AS interrupted
   FROM current_work`
+}
 
 // Save only unambiguous, currently open links. The migration releases them on
 // retarget, closure or deletion, independently of the lifetime of a binding.
@@ -134,16 +142,18 @@ export function rememberTopicReminders(db: BridgeDatabase, reminderId?: string):
 }
 
 export function readTopicWork(db: BridgeDatabase, topic?: TopicKey, source: WorkSource = {}): TopicWork[] {
-  const sql = `WITH work AS MATERIALIZED (${workSources(!!topic, source)}) ${RESOLVE_WORK} ${AGGREGATE_WORK}
+  const sql = `WITH work AS MATERIALIZED (${workSources(!!topic, source)}) ${RESOLVE_WORK} ${aggregateWork(!!topic, source)}
     ${topic ? 'WHERE anchor = $anchor' : ''} GROUP BY chat_id, anchor`
   const rows = db.prepare(sql).all({
     ...(topic && { $chat: topic.chatId, $anchor: topic.topicAnchor }),
     ...(source.botId !== undefined && { $bot: source.botId }),
     ...(source.reminderId !== undefined && { $reminder: source.reminderId }),
     ...(source.turnId !== undefined && { $turn: source.turnId }),
-  }) as unknown as Array<TopicKey & { pending: number; followUp: number; interrupted: number }>
-  return rows.map(({ chatId, topicAnchor, pending, followUp, interrupted }) => ({
-    chatId, topicAnchor, pending: !!pending, followUp: !!followUp, ...(interrupted && { interrupted: true as const }),
+  }) as unknown as Array<TopicKey & { pending: number; followUp: number; handoff: number; missingHandoff: number; interrupted: number }>
+  return rows.map(({ chatId, topicAnchor, pending, followUp, handoff, missingHandoff, interrupted }) => ({
+    chatId, topicAnchor, pending: !!pending, followUp: !!followUp,
+    ...(handoff && { handoff: true as const }), ...(missingHandoff && { missingHandoff: true as const }),
+    ...(interrupted && { interrupted: true as const }),
   }))
 }
 
@@ -221,11 +231,13 @@ interface HistoryRow extends TopicKey {
   readonly status: string
   readonly reason: string | null
   readonly outcome: TaskOutcome | null
+  readonly followUpError: string | null
 }
 
 const REOPEN_REASONS = new Set(['console_reopen', 'board_reopen', 'manual_reopen', 'reopened'])
 
 function previousOutcome(row: HistoryRow, work?: TopicWork): TaskOutcome | undefined {
+  if (row.followUpError) return 'failed'
   if (row.outcome === 'manual_reopen') return row.outcome
   if (row.status === 'waiting' || (row.outcome === 'running' && !work?.pending)) return 'interrupted'
   if (row.outcome) return row.outcome
@@ -248,6 +260,7 @@ function reconcileBatch(
     const outcome = receipt ? 'delivered' : prior
     const next = classifyTopic({
       outcome, waiting: false, pending: !!activity?.pending, followUp: !!activity?.followUp,
+      handoff: activity?.handoff, missingHandoff: activity?.missingHandoff,
     })
     if (row.status === next.status && row.reason === next.reason && row.outcome === (outcome ?? null)) continue
     changes.push({ id: row.id, ...next, outcome, source: receipt?.source, started: receipt?.started })
@@ -274,7 +287,7 @@ export function reconcileTopicHistory(db: BridgeDatabase): number {
     const work = new Map(records.map(row => [JSON.stringify([row.chatId, row.topicAnchor]), row]))
     const receipts = confirmedHistory(db)
     const page = db.prepare(`SELECT rowid AS id, chat_id AS chatId, topic_anchor AS topicAnchor,
-        status, status_reason AS reason, task_outcome AS outcome FROM chat_topics
+        status, status_reason AS reason, task_outcome AS outcome, task_follow_up_error AS followUpError FROM chat_topics
       WHERE rowid > ? AND (status <> 'done' OR status_reason = 'auto_done')
       ORDER BY rowid LIMIT 256`)
     let cursor = 0
