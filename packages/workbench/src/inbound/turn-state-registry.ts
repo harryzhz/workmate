@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { immediateOutcome, settleTopicTurn, type ImmediateHandoffs } from './topic-settlement.js'
 import type { PreviewRetirements } from '../live/preview-retirement.js'
 import { isPinnedPage } from '../live/turn.js'
 import {
@@ -224,6 +225,7 @@ export interface ActiveTurnRecord {
   peerCollabHopIndex?: number
   readonly originHuman?: PeerCollabOriginHuman
   topicExecution?: TopicExecution
+  immediateHandoffs?: ImmediateHandoffs
   pendingHandoff?: PendingPeerHandoff
   settled: boolean
   reactionRemoved: boolean
@@ -1428,6 +1430,7 @@ export class TurnStateRegistry {
       status: record.status,
       ...(record.inboundMsg && { inboundMsg: {
         ...record.inboundMsg,
+        ...(record.immediateHandoffs && { immediateHandoff: immediateOutcome(record) }),
         ...(record.replayMentionIds && {
           replayMentionIds: [...record.replayMentionIds],
           mentions: record.inboundMsg.mentions.filter(m => m.openId !== record.inboundMsg?.botOpenId),
@@ -1467,6 +1470,9 @@ export class TurnStateRegistry {
     finalState: 'completed' | 'failed' = 'completed',
   ): boolean {
     if (record.settled) return false
+    if (record.cancelledByDisable || record.cancelledByUser || record.cancelledByRecall) {
+      settleTopicTurn(record, 'interrupted')
+    }
     transitionTurnLifecycle(record, finalState, { settle: true })
     this.activeTurns.delete(record.id)
     if (record.pageRecalled && isPinnedPage(record.pageDelivery)) this.host.store.retirePageTurn(record.id)
@@ -1542,6 +1548,7 @@ export class TurnStateRegistry {
     if (surviving.length === 0) return { allRecalled: true, surviving: [] }
     for (const item of recalled) {
       this.settleRecalledTurn(item.activeTurn, '原消息已撤回，已从合并批次移除')
+      if (item.activeTurn.topicExecution) item.activeTurn.topicExecution.outcome = 'joined'
     }
     return { allRecalled: false, surviving }
   }

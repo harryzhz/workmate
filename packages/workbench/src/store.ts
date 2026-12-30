@@ -21,6 +21,7 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { readTopicWork, type TopicWork } from './storage/topic-evidence.js'
 import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
@@ -223,6 +224,7 @@ export class LarkBridgeStore {
   }
 
   close(): void {
+    this.topicWorkListeners.clear()
     this.previewAccess?.detach()
     this.localPeerOpenIdCache.clear()
     for (const queue of Object.values(this.recallWrites)) queue.close()
@@ -375,10 +377,13 @@ export class LarkBridgeStore {
   }
 
   deleteBot(id: string): boolean {
+    // Deleting a bot removes its work in bulk, even for topics owned by another bot.
+    const work = this.topicWorkListeners.size ? readTopicWork(this.db, undefined, { botId: id }) : []
     const deleted = this.configRepo.deleteBot(id)
     if (deleted) {
       this.localPeerOpenIdCache.deleteBot(id)
       this.previewAccess?.recheck()
+      for (const topic of work) this.notifyTopicWork(topic)
     }
     return deleted
   }
@@ -857,12 +862,42 @@ export class LarkBridgeStore {
     return this.runtimeRepo.getReminder(id)
   }
 
+  private readonly topicWorkListeners = new Set<(topic: TopicWork, failed?: boolean) => void>()
+
+  onTopicWorkChanged(listener: (topic: TopicWork, failed?: boolean) => void): () => void {
+    this.topicWorkListeners.add(listener)
+    return () => this.topicWorkListeners.delete(listener)
+  }
+
+  private notifyTopicWork(topic: TopicWork, failed?: boolean): void {
+    for (const listener of this.topicWorkListeners) listener(topic, failed)
+  }
+
+  // Capture the old link before removal. Re-evaluate only affected roots, including
+  // when a reminder is moved or a persisted queue entry is claimed.
+  private changeTopicWork<T>(
+    source: { turnId: string } | { reminderId: string }, write: () => T,
+    failed = false,
+  ): T {
+    if (!this.topicWorkListeners.size) return write()
+    const [before] = readTopicWork(this.db, undefined, source)
+    const result = write()
+    const [after] = readTopicWork(this.db, undefined, source)
+    if (before?.chatId === after?.chatId && before?.topicAnchor === after?.topicAnchor) return result
+    if (before) this.notifyTopicWork(before, failed)
+    if (after) this.notifyTopicWork(after)
+    return result
+  }
+
   upsertReminder(raw: unknown): LarkReminderItem {
-    return this.runtimeRepo.upsertReminder(raw)
+    const input = raw as Partial<LarkReminderItem> | null
+    if (!input?.id) return this.runtimeRepo.upsertReminder(raw)
+    const failed = input.status === 'archived' && input.resolution === 'error'
+    return this.changeTopicWork({ reminderId: input.id }, () => this.runtimeRepo.upsertReminder(raw), failed)
   }
 
   deleteReminder(id: string): boolean {
-    return this.runtimeRepo.deleteReminder(id)
+    return this.changeTopicWork({ reminderId: id }, () => this.runtimeRepo.deleteReminder(id))
   }
 
   listPendingTurns(scope?: Pick<LarkPendingTurn, 'botId' | 'chatId'>): LarkPendingTurn[] {
@@ -885,7 +920,7 @@ export class LarkBridgeStore {
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
     const current = this.recallWrites.previews.reconcile(turn)
     if (!current) return turn
-    const saved = this.runtimeRepo.upsertPendingTurn(current)
+    const saved = this.changeTopicWork({ turnId: turn.id }, () => this.runtimeRepo.upsertPendingTurn(current))
     this.recallWrites.previews.forget(turn.id)
     return saved
   }
@@ -923,7 +958,7 @@ export class LarkBridgeStore {
       this.recallWrites.pending_turns.flush()
       return false
     }
-    const deleted = this.runtimeRepo.deletePendingTurn(id)
+    const deleted = this.changeTopicWork({ turnId: id }, () => this.runtimeRepo.deletePendingTurn(id))
     this.recallWrites.previews.forget(id)
     return deleted
   }

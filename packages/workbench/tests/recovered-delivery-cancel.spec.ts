@@ -18,7 +18,7 @@ const bot = LarkBotConfigSchema.parse({
 const scope = { chatId: 'oc_team', rootId: 'om_root', threadId: 'omt_thread' }
 const sessionId = 'session-test'
 const msg = (messageId: string) => ({
-  ...scope, botId: bot.id, messageId, chatType: 'group', senderOpenId: 'ou_user',
+  ...scope, botId: bot.id, larkAppId: bot.larkAppId, messageId, chatType: 'group', senderOpenId: 'ou_user',
   senderType: 'user', text: '继续', imageKeys: [],
 }) as InboundLarkMessage
 
@@ -29,6 +29,7 @@ const first = { messageId: 'om_first' }
 const survivor = { ...first, pendingHandoff: handoff('有效请求') }
 
 async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean, options: {
+  initial?: 'manual' | 'automatic'
   reopened?: { readonly first: number; readonly last: number }
   peers?: readonly (Partial<LarkPendingTurn> & { messageId: string })[]
   receipts?: readonly ('ok' | 'recalled' | 'timeout')[]
@@ -93,6 +94,11 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     store.topicRepo.updateStatus(scope.chatId, scope.rootId, 'done', { closedAtMs: cutoff })
     await topics.reopenTopic({ chatId: scope.chatId, topicAnchor: scope.rootId })
   }
+  if (options.initial === 'manual') {
+    await topics.markDone({ chatId: scope.chatId, botId: bot.id, topicAnchor: scope.rootId })
+  }
+  const changes: string[] = []
+  topics.onTopicChanged(({ topic }) => changes.push(topic.status))
   addReaction.mockClear()
   const members = [...(options.peers ?? []), {
     messageId: 'om_next', ...(staged ? { pendingHandoff: handoff('最新请求') } : {}),
@@ -101,17 +107,17 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     id: 'pending-' + messageId, botId: bot.id, chatId: scope.chatId, messageId,
     routeKey: [bot.larkAppId, scope.chatId, scope.rootId].join(':'),
     trigger: 'mention', replyMode: options.replyMode ?? 'new-topic', allowSilentEmptyReply: false,
-    sessionId, startedAtMs: Date.now() - 5000 + i, status: 'interrupted',
+    sessionId, startedAtMs: Date.now() - 5000 + i, status: options.initial ? 'running' : 'interrupted',
     inboundMsg: options.reopened
       ? { ...msg(messageId), createTimeMs: cutoff + (i ? options.reopened.last : options.reopened.first) }
-      : msg(messageId),
+      : options.initial ? { ...msg(messageId), createTimeMs: Date.now() + i + 1 } : msg(messageId),
     targetTurn: 1, traceId: 'trace_' + messageId, ...overrides,
   }))
   const pipeline = new InboundPipeline(host)
   const recovery = pipeline.recoverStalePendingTurns(bot.id)
   await Promise.race([blocked.promise, recovery.then(() => { throw Error('recovery missed barrier') })])
   return {
-    store, topics, topic, sendReply, addReaction, dispatchStagedHandoff,
+    store, topics, topic, changes, sendReply, addReaction, dispatchStagedHandoff,
     recall: (messageId = 'om_next') => pipeline.handleMessageRecalled(bot.id, transport, { chatId: scope.chatId, messageId }),
     stop: () => pipeline.cancelThreadForBot({ botId: bot.id, ...scope }),
     resume: () => resume.resolve(),
@@ -125,6 +131,21 @@ async function fixture(phase: 'read' | 'send' | 'intermediate', staged: boolean,
     close: () => { topics.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) },
   }
 }
+
+it.each(['manual', 'automatic'] as const)('keeps the %s close boundary while claiming a completed pending turn', async initial => {
+  const f = await fixture('send', false, { initial })
+  try {
+    const manual = initial === 'manual'
+    const before = { status: f.topic().status, changes: [...f.changes] }
+    await f.finish()
+    expect(before.status).toBe(manual ? 'done' : 'active')
+    expect(before.changes).not.toContain('failed')
+    expect(before.changes).not.toContain('done')
+    expect(f.topic()).toMatchObject({
+      status: 'done', statusReason: manual ? 'manual_done' : 'auto_done', turnCount: manual ? 1 : 2,
+    })
+  } finally { f.close() }
+})
 
 it.each([
   { first: 1, last: -1 }, { first: -1, last: 1 }, { first: -2, last: -1 },
@@ -172,7 +193,10 @@ describe.each([false, true])('completed recovery with staged handoff = %s', stag
       expect(f.store.telemetryRepo.listBotMetricsMap().get(bot.id)?.repliedTotal).toBe(1)
       expect(f.dispatchStagedHandoff).toHaveBeenCalledTimes(staged ? 1 : 0)
       expect(f.store.listEvents(10).filter(e => e.kind === 'reply')).toHaveLength(1)
-      expect(f.topic()).toMatchObject({ turnCount: 2, status: 'active', statusReactionEmoji: staged ? 'OnIt' : 'DONE' })
+      expect(f.topic()).toMatchObject({
+        turnCount: 2, status: staged ? 'active' : 'done', statusReason: staged ? 'handoff' : 'auto_done',
+        statusReactionEmoji: staged ? 'OnIt' : 'DONE',
+      })
     } finally { f.close() }
   })
 })
@@ -371,7 +395,7 @@ describe('completed recovery during Lark SDK rate-limit backoff', () => {
       expect(requests).toEqual(before)
       expect(f.store.listEvents(20).filter(e => e.kind === 'reply' || e.kind === 'error')).toEqual([])
       expect(f.store.telemetryRepo.listBotMetricsMap().get(bot.id)?.repliedTotal ?? 0).toBe(0)
-      expect(f.topic()).toMatchObject({ turnCount: 1, status: 'active' })
+      expect(f.topic()).toMatchObject({ turnCount: 1, status: 'failed', statusReason: 'interrupted' })
       expect(f.topic().statusReactionEmoji).toBeUndefined()
       expect(f.dispatchStagedHandoff).not.toHaveBeenCalled()
     } finally { vi.useRealTimers(); f.close() }

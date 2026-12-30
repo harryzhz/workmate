@@ -90,6 +90,39 @@ describe('Tasks page', () => {
     expect(document.querySelectorAll('.fb-task-badge')).toHaveLength(0)
   })
 
+  it('links exceptions from the three lanes to a paginated list without changing scope or the badge', async () => {
+    const counts = { ...data.counts, failed: 2, unverified: 31 }
+    const calls = vi.spyOn(bridgeApi, 'tasks').mockImplementation(async query => ({
+      ...data, counts,
+      tasks: query.status ? [task(query.status, query.status === 'failed' ? '异常任务' : '证据不足')] : data.tasks,
+    }))
+    await render()
+    await click('group:room')
+    await click('helper')
+    expect(document.querySelectorAll('.fb-task-board section')).toHaveLength(3)
+    expect(document.querySelector('.fb-task-badge')?.textContent).toBe('7')
+    expect(document.querySelector('.fb-filter-tabs')?.textContent).toBe('异常2待核实31')
+    await click('待核实')
+    expect(calls.mock.lastCall?.[0]).toMatchObject({
+      view: 'list', status: 'unverified', source: 'group:room', botId: 'helper',
+    })
+    expect(titles()).toEqual(['证据不足'])
+    expect(document.querySelector('.fb-filter-tabs')?.textContent).toContain('全部50')
+    await click('下一页')
+    expect(calls.mock.lastCall?.[0].offset).toBe(30)
+    await click('异常')
+    expect(calls.mock.lastCall?.[0].status).toBe('failed')
+    expect(calls.mock.lastCall?.[0].offset).toBeUndefined()
+    expect(titles()).toEqual(['异常任务'])
+    await click('任务状态')
+    expect(calls.mock.lastCall?.[0].status).toBeUndefined()
+    await click('列表')
+    expect(calls.mock.lastCall?.[0].status).toBe('failed')
+    await click('全部')
+    expect(calls.mock.lastCall?.[0].status).toBeUndefined()
+    expect(document.querySelector('.fb-task-badge')?.textContent).toBe('7')
+  })
+
   it('discards late snapshots and refreshes a selected task even outside the current page', async () => {
     let finish!: (value: TasksPayload) => void
     const requests = vi.spyOn(bridgeApi, 'tasks').mockResolvedValue(data)

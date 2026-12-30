@@ -5,6 +5,7 @@ import {
   type ReplyFooterBotConfig,
 } from './reply-footer.js'
 import {
+  TOPIC_STATUSES,
   TOPIC_TITLE_MANUAL_MAX_CHARS,
   normalizeTopicTitle,
   sanitizeTopicTitle,
@@ -21,6 +22,8 @@ export interface TopicListCardCounts {
   readonly active: number
   readonly waiting: number
   readonly done: number
+  readonly failed?: number
+  readonly unverified?: number
 }
 
 export interface TopicListCardItem {
@@ -78,15 +81,32 @@ const STATUS_META: Readonly<
     TopicStatus,
     {
       readonly icon: string
-      readonly groupTitle: string
       readonly label: string
       readonly template: 'blue' | 'orange' | 'green'
     }
   >
 > = {
-  active: { icon: '🔵', groupTitle: '进行中', label: '进行中', template: 'blue' },
-  waiting: { icon: '🟡', groupTitle: '待确认', label: '待确认', template: 'orange' },
-  done: { icon: '✅', groupTitle: '近期完成', label: '已完成', template: 'green' },
+  active: { icon: '🔵', label: '进行中', template: 'blue' },
+  waiting: { icon: '🟡', label: '待确认', template: 'orange' },
+  done: { icon: '✅', label: '已完成', template: 'green' },
+  failed: { icon: '⚠️', label: '异常', template: 'orange' },
+  unverified: { icon: '⚪', label: '待核实', template: 'blue' },
+}
+
+export function topicStatusLabel(status: TopicStatus): string {
+  return STATUS_META[status].label
+}
+
+function statusHeading(status: TopicStatus, size: number): string {
+  const title = status === 'done' ? '近期完成' : topicStatusLabel(status)
+  return `**${title}** (${size})`
+}
+
+export function formatTopicCounts(counts: TopicListCardCounts): string {
+  return TOPIC_STATUSES
+    .filter(status => (status !== 'failed' && status !== 'unverified') || counts[status])
+    .map(status => `${topicStatusLabel(status)} ${counts[status]}`)
+    .join(' · ')
 }
 
 function escapeCardMarkdownInline(raw: string): string {
@@ -129,7 +149,7 @@ function formatTopicListLine(item: TopicListCardItem, nowMs: number): string {
 
 /**
  * Builds a Schema 2.0 interactive card for `/tasks` (and alias `/topics`),
- * grouping items into 进行中 -> 待确认 -> 近期完成 and capping at 15 entries
+ * grouping items by status and capping at 15 entries
  * so cards stay well within Feishu's 30KB payload limit.
  */
 export function buildTopicListCard(options: TopicListCardOptions): Record<string, unknown> {
@@ -138,7 +158,7 @@ export function buildTopicListCard(options: TopicListCardOptions): Record<string
   const headerTitle = options.filterLabel
     ? `本群任务清单 · ${options.filterLabel}`
     : '本群任务清单'
-  const statsLine = `<font color='grey'>进行中 ${counts.active} · 待确认 ${counts.waiting} · 已完成 ${counts.done}</font>`
+  const statsLine = `<font color='grey'>${formatTopicCounts(counts)}</font>`
 
   const elements: Record<string, unknown>[] = [
     {
@@ -158,13 +178,11 @@ export function buildTopicListCard(options: TopicListCardOptions): Record<string
       content: emptyText,
     })
   } else {
-    const order: readonly TopicStatus[] = ['active', 'waiting', 'done']
-    for (const status of order) {
+    for (const status of TOPIC_STATUSES) {
       const groupItems = capped.filter((item) => item.status === status)
       if (groupItems.length === 0) continue
-      const meta = STATUS_META[status]
       const lines = [
-        `**${meta.groupTitle}** (${groupItems.length})`,
+        statusHeading(status, groupItems.length),
         ...groupItems.map((item) => formatTopicListLine(item, nowMs)),
       ]
       elements.push({ tag: 'hr' })
@@ -179,7 +197,7 @@ export function buildTopicListCard(options: TopicListCardOptions): Record<string
       elements.push({
         tag: 'markdown',
         text_size: 'notation',
-        content: `<font color='grey'>仅展示最近 ${capped.length} 条（共 ${totalMatched} 条匹配），可用 /tasks &lt;关键词&gt; 或 /tasks active|waiting|done 精确筛选</font>`,
+        content: `<font color='grey'>仅展示最近 ${capped.length} 条（共 ${totalMatched} 条匹配），可用 /tasks &lt;关键词&gt; 或 /tasks ${TOPIC_STATUSES.join('|')} 精确筛选</font>`,
       })
     }
   }
@@ -353,7 +371,7 @@ function assembleLiveBoardCard(
     {
       tag: 'markdown',
       text_size: 'notation',
-      content: `<font color='grey'>进行中 ${counts.active} · 待确认 ${counts.waiting} · 已完成 ${counts.done} · 更新于 ${formatBoardClockTime(nowMs)}</font>`,
+      content: `<font color='grey'>${formatTopicCounts(counts)} · 更新于 ${formatBoardClockTime(nowMs)}</font>`,
     },
   ]
 
@@ -363,22 +381,16 @@ function assembleLiveBoardCard(
       content: '本群暂无话题任务记录。在群内发起话题讨论后会自动同步至此看板。',
     })
   } else {
-    const activeItems = openSlice.filter((i) => i.status === 'active')
-    const waitingItems = openSlice.filter((i) => i.status === 'waiting')
-    const groups: Array<{ readonly title: string; readonly list: readonly LiveTopicBoardCardItem[] }> = [
-      { title: '进行中', list: activeItems },
-      { title: '待确认', list: waitingItems },
-      { title: '近期完成', list: doneSlice },
-    ]
-    for (const group of groups) {
-      if (group.list.length === 0) continue
+    for (const status of TOPIC_STATUSES) {
+      const items = status === 'done' ? doneSlice : openSlice.filter(item => item.status === status)
+      if (items.length === 0) continue
       elements.push({ tag: 'hr' })
       elements.push({
         tag: 'markdown',
         text_size: 'notation',
-        content: `**${group.title}** (${group.list.length})`,
+        content: statusHeading(status, items.length),
       })
-      for (const item of group.list) {
+      for (const item of items) {
         elements.push(buildLiveBoardRowElement(chatId, item, nowMs, maxTitleChars))
       }
     }
@@ -450,7 +462,7 @@ function assembleLiveBoardCard(
 
 /**
  * Builds the single living group task board card (Schema 2.0) with strict byte-size
- * guardrails (`<= 20KB`), compact status groups (`进行中`/`待确认` <= 10, `近期完成` <= 5),
+ * guardrails (`<= 20KB`), compact status groups (up to 10 open and 5 completed items),
  * per-row quick actions (`结单`/`重开`), and a footer refresh + optional read-only web link.
  */
 export function buildLiveTopicBoardCard(

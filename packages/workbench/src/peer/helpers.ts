@@ -47,6 +47,10 @@ export class PeerCollabError extends Error {
   }
 }
 
+export function handoffFailure(error: unknown): 'unconfirmed' | 'failed' {
+  return error instanceof PeerCollabError && error.code === 'peer_handoff_unconfirmed' ? 'unconfirmed' : 'failed'
+}
+
 export function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T | undefined> {
   return waitForPeerResult(work, { timeoutMs })
 }

@@ -1,22 +1,11 @@
 import {
   buildRouteKey, isNativeThreadRouteKey,
-  type InboundLarkMessage, type LarkBotConfig, type SendLarkReplyResult,
+  type InboundLarkMessage, type LarkBotConfig,
 } from '@workmate/channel-lark'
 import { isGroupTopicEligible } from '../topics/topic-service.js'
 import type { LarkPendingTurn, LarkSessionBinding } from '../types.js'
 import type { EphemeralRouterThread } from '../triage-service.js'
 import type { TurnStateRegistry } from './turn-state-registry.js'
-
-export function confirmedReplyId(
-  target: Pick<InboundLarkMessage, 'chatId' | 'larkAppId' | 'threadId'>,
-  sent?: SendLarkReplyResult,
-): string | undefined {
-  if (!sent?.messageId?.trim() || sent.retrySkipped ||
-      (sent.chatId && sent.chatId !== target.chatId) ||
-      (sent.larkAppId && sent.larkAppId !== target.larkAppId) ||
-      (target.threadId && sent.threadId && target.threadId !== sent.threadId)) return
-  return sent.messageId
-}
 
 function isHumanGroupMessage(msg: InboundLarkMessage): boolean {
   return msg.chatType === 'group' && msg.senderType === 'user' && !msg.localBusSynthetic

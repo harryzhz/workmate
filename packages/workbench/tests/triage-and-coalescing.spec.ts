@@ -694,7 +694,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
     h.store.close()
   })
 
-  it('keeps the topic open, waits for the final receipt, and resumes on the original root', async () => {
+  it('auto-completes after final delivery and resumes on the original root without unbinding', async () => {
     const h = createHarness({ manualTurnControl: true })
     const fx = makeFakeTransport()
     const { manager, store } = h
@@ -722,7 +722,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       h.finishNextTurn('第一轮结果')
       await first
       const sessionId = h.createdSessions[0]!
-      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', latestSessionId: sessionId })
+      expect(read()).toMatchObject({ status: 'done', statusReason: 'auto_done', statusReactionEmoji: 'DONE', latestSessionId: sessionId })
       expect(rootHistory()).toEqual(['OnIt', 'DONE'])
       const receipt = Promise.withResolvers<{ messageId: string; rootId: string; threadId: string }>()
       vi.mocked(fx.transport.sendReply).mockReturnValueOnce(receipt.promise)
@@ -735,7 +735,7 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       await second
       expect(h.createdSessions).toEqual([sessionId])
       expect(rootHistory()).toEqual(['OnIt', 'DONE', 'OnIt', 'DONE'])
-      expect(read()).toMatchObject({ status: 'active', turnCount: 2, latestSessionId: sessionId })
+      expect(read()).toMatchObject({ status: 'done', statusReason: 'auto_done', turnCount: 2, latestSessionId: sessionId })
       expect(read()?.closedAtMs).toBeUndefined()
       expect(fx.removedReactions.map((r) => r.reactionId).sort()).toEqual(
         fx.addedReactions.slice(0, -1).map((r) => r.reactionId).sort(),
@@ -754,9 +754,10 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       }
       await relay('om_relay')
       expect(handoff).toHaveBeenCalledOnce()
-      expect(read()?.statusReactionEmoji).toBe('OnIt')
+      expect(read()).toMatchObject({ status: 'active', statusReason: 'handoff', statusReactionEmoji: 'OnIt' })
       handoff.mockRejectedValueOnce(new Error('dispatch failed'))
       await relay('om_failed_relay')
+      expect(read()?.status).toBe('failed')
       expect(read()?.statusReactionId).toBeUndefined()
       expect(rootHistory()).toEqual(['OnIt', 'DONE', 'OnIt', 'DONE', 'OnIt'])
 
@@ -821,8 +822,8 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       triageStream: () => makeToolCallStream({ action: 'handoff', reason: '追问' }),
     })
     const { store, manager } = h
-    const fx = makeFakeTransport()
     const scope = { chatId: 'oc_team', rootId: 'om_batch', threadId: 'omt_batch' }
+    const fx = makeFakeTransport(scope)
     const cutoff = Date.now() - 2000
     const current = first > 0 || last > 0
     const bot = store.upsertBot({
@@ -862,14 +863,14 @@ describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () =>
       expect(manager.approvals.listPending()).toHaveLength(1)
       expect(manager.questions.listPending()).toHaveLength(1)
       await vi.waitFor(() => expect(read()).toMatchObject({
-        status: current ? 'waiting' : 'active', statusReactionEmoji: current ? 'OneSecond' : 'DONE',
+        status: current ? 'waiting' : 'done', statusReactionEmoji: current ? 'OneSecond' : 'DONE',
       }))
       controller.abort()
       await Promise.all([question, approval])
       h.finishNextTurn('合批结果')
       await Promise.all(pending)
       expect(fx.sentReplies.at(-1)?.replyToMessageId).toBe('om_late')
-      expect(read()).toMatchObject({ status: 'active', turnCount: current ? 2 : 1, statusReactionEmoji: 'DONE' })
+      expect(read()).toMatchObject({ status: 'done', statusReason: 'auto_done', turnCount: current ? 2 : 1, statusReactionEmoji: 'DONE' })
       expect(store.topicRepo.getTopic(scope.chatId, 'om_late')).toBeUndefined()
     } finally {
       controller.abort()

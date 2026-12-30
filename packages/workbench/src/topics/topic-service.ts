@@ -18,16 +18,25 @@ import {
   type SendLarkReplyResult,
   type TopicStatus,
 } from '@workmate/channel-lark'
+import { isQuestionReply } from '../ask-user-resume.js'
+import { confirmedReplyId } from '../inbound/confirmed-reply.js'
 import type { TopicInteraction } from '../approval-policy.js'
 import type { ChatTopicRecord, ResolveChatTopicLookup } from '../storage/topic-repo.js'
-import { TopicExecutions, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
+import { classifyTopic, type TaskOutcome } from './topic-lifecycle.js'
+import { readTopicWork } from '../storage/topic-evidence.js'
+import { TopicExecutions, type ExecutionOutcome, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import type { LarkBridgeStore } from '../store.js'
 
 function isStaleTopicMessage(topic: ChatTopicRecord | undefined, msg: InboundLarkMessage): boolean {
   if (msg.skipTopicTracking) return true
   const cutoff = topic?.lastClosedAtMs
-  if (cutoff === undefined) return topic?.status === 'done'
+  if (cutoff === undefined) return topic?.status === 'done' && topic.statusReason !== 'auto_done'
   return Boolean(msg.createTimeEstimated) || !Number.isFinite(msg.createTimeMs) || msg.createTimeMs <= cutoff
+}
+
+function isPrivateContinuation(msg: { messageId?: string; localBusSynthetic?: boolean }): boolean {
+  return !!msg.localBusSynthetic || !!msg.messageId &&
+    (isQuestionReply(msg.messageId) || msg.messageId.startsWith('local_handoff_'))
 }
 
 function sameTopicSource(
@@ -79,6 +88,27 @@ export interface TopicExecutingTurnLike {
   readonly originHumanName?: string
 }
 
+interface TopicDelivery {
+  readonly bot: LarkBotConfig
+  readonly msg: InboundLarkMessage
+  readonly sessionMode?: GroupSessionMode
+  readonly replyMode?: GroupReplyMode
+  readonly routeKey?: string
+  readonly sessionId?: string
+  readonly sent?: SendLarkReplyResult
+  readonly userText?: string
+  readonly senderName?: string
+  readonly originHumanOpenId?: string
+  readonly originHumanName?: string
+  readonly execution?: TopicExecution
+  readonly adoptedReaction?: {
+    readonly botId: string
+    readonly messageId: string
+    readonly reactionId: string
+    readonly emojiType: string
+  }
+}
+
 export interface TopicServiceHost {
   readonly ctx: Context
   readonly store: LarkBridgeStore
@@ -91,6 +121,7 @@ export interface TopicServiceHost {
     readonly messageId: string
   }) => { readonly reactionId: string } | undefined
   readonly isDisposed?: () => boolean
+  readonly isRestoring?: () => boolean
 }
 
 export interface TopicEligibilityInput {
@@ -220,14 +251,28 @@ export class TopicService {
     readonly chatId: string
     readonly topicAnchor: string
     readonly sessionId: string
+    queued: boolean
   }>()
   private readonly recentReceipts = new Set<string>()
   private disposed = false
 
-  constructor(private readonly host: TopicServiceHost) {}
+  private readonly unsubscribeWork?: () => void
+
+  constructor(private readonly host: TopicServiceHost) {
+    this.unsubscribeWork = host.store.onTopicWorkChanged?.((key, failed) => {
+      if (this.disposed || this.host.isDisposed?.() || this.executions.has(key)) return
+      const topic = host.store.topicRepo.getTopic(key.chatId, key.topicAnchor)
+      if (!topic) return
+      const result = this.refreshStatus(topic, failed ? 'failed' : undefined)
+      if (!this.host.isRestoring?.() && result.status !== topic.status) {
+        void this.syncStatusReaction(result).catch(err => this.logReactionError(err))
+      }
+    })
+  }
 
   dispose(): void {
     this.disposed = true
+    this.unsubscribeWork?.()
     this.listeners.clear()
     this.reactionQueues.clear()
     this.executions.clear()
@@ -394,6 +439,7 @@ export class TopicService {
     readonly sessionId?: string
     readonly userText?: string
     readonly rawText?: string
+    readonly localBusSynthetic?: boolean
     readonly hasImages?: boolean
   }): string | undefined {
     if (
@@ -426,13 +472,21 @@ export class TopicService {
     if (existing?.title.trim()) {
       return existing.title.trim()
     }
+    if (isPrivateContinuation(input)) return undefined
     const derived = deriveHeuristicTopicTitle(input.userText || input.rawText, {
       ...(input.hasImages ? { hasImages: true } : {}),
     })
     return derived || undefined
   }
 
-  /** Only admitted turns reach this point. Do not create board entries on inbound. */
+  private isReplay(topic: ChatTopicRecord | undefined, msg: InboundLarkMessage): boolean {
+    if (topic?.status !== 'done' || topic.statusReason !== 'auto_done') return false
+    const last = this.host.store.topicRepo.taskEvidence(topic)
+    return last?.sourceId === msg.messageId || (last?.sourceTime != null &&
+      !msg.createTimeEstimated && msg.createTimeMs < last.sourceTime)
+  }
+
+  /** Only admitted turns reach this point. Route discovery alone creates no task. */
   beginExecution(input: {
     readonly msg: InboundLarkMessage
     readonly startedAtMs: number
@@ -441,6 +495,7 @@ export class TopicService {
     readonly routeKey?: string
     readonly sessionId?: string
     readonly recovery?: boolean
+    readonly reservation?: boolean
     readonly recoverySources?: () => readonly InboundLarkMessage[]
   }): TopicExecution | undefined {
     const { msg } = input
@@ -456,19 +511,81 @@ export class TopicService {
     const currentSource = sources && (() => sources().findLast(candidate =>
       !isStaleTopicMessage(existing, candidate) && sameTopicSource(msg, candidate, anchor, input.replyMode),
     ))
-    const cannotReopen = existing?.status === 'done' && (input.recovery || msg.senderType !== 'user')
+    const autoDone = existing?.status === 'done' && existing.statusReason === 'auto_done'
+    const cannotReopen = existing?.status === 'done' && !autoDone && (input.recovery || msg.senderType !== 'user')
+    const source = currentSource?.() ?? msg
     const stale = currentSource ? !currentSource() : isStaleTopicMessage(existing, msg)
-    if (cannotReopen || stale) {
+    if (cannotReopen || stale || this.isReplay(existing, source)) {
       // Delivery can still proceed. Never join the current execution group or publish its reaction.
       return { topic, outcome: 'stopped', isLive: () => false, finish: () => Promise.resolve() }
     }
-    const execution = this.executions.begin(topic, input.startedAtMs, async (reaction) => {
-      await this.syncStatusReaction(topic, reaction).catch((err) => this.logReactionError(err))
-    }, currentSource)
+    if (!input.reservation) this.admitTask(topic, existing, anchor, source, input.sessionId)
+    return this.executions.begin(topic, input.startedAtMs, async outcome => {
+      await this.finishTask(topic, outcome)
+    }, { currentSource, reservation: input.reservation, sourceId: source.messageId, sources })
+  }
+
+  private admitTask(
+    key: { chatId: string; topicAnchor: string }, existing: ChatTopicRecord | undefined,
+    anchor: ResolvedTopicAnchorInfo, msg: InboundLarkMessage, sessionId?: string,
+  ): void {
+    const { topicRepo: repo } = this.host.store
     if (existing) {
-      void this.activateForExecution(existing, msg.botId).catch((err) => this.logReactionError(err))
+      repo.recordTaskOutcome(key, 'running', msg)
+      if (existing.statusReason === 'running' && this.executions.has(key)) return
+      void this.activateForExecution(existing, msg.botId).catch(err => this.logReactionError(err))
+      return
     }
-    return execution
+
+    // The transport owns the initial OnIt reaction until a receipt or a question adopts it.
+    const topic = repo.upsertTopic({
+      ...anchor, ...key, ownerBotId: this.resolveNewTopicOwnerBotId(key.chatId, msg.botId),
+      title: msg.senderType === 'user' && !isPrivateContinuation(msg) ? deriveHeuristicTopicTitle(msg.text, { hasImages: !!msg.imageKeys?.length }) : '',
+      latestSessionId: sessionId, status: 'active', statusReason: 'running', incrementTurnCount: false,
+    })
+    if (!topic) return
+    repo.recordTaskOutcome(topic, 'running', msg)
+    this.emitChange({ ...key, topic, kind: 'created', timestampMs: topic.updatedAtMs })
+  }
+
+  private async finishTask(
+    key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>, outcome?: ExecutionOutcome,
+  ): Promise<void> {
+    if (this.disposed || this.host.isDisposed?.()) return
+    const repo = this.host.store.topicRepo
+    const current = repo.getTopic(key.chatId, key.topicAnchor)
+    if (!current || current.status === 'done' && current.statusReason !== 'auto_done') return
+    const independent = outcome === 'stopped' ? null : outcome === 'joined' ? undefined : outcome
+    const updated = this.refreshStatus(current, independent)
+    await this.syncStatusReaction(updated, updated.statusReason === 'manual_reopen' ? null : 'active')
+      .catch(err => this.logReactionError(err))
+  }
+
+  private refreshStatus(topic: ChatTopicRecord, outcome?: TaskOutcome | null): ChatTopicRecord {
+    if (topic.status === 'done' && topic.statusReason !== 'auto_done') return topic
+    const { topicRepo: repo, db } = this.host.store
+    const work = readTopicWork(db, topic)[0]
+    const interaction = this.interactionState(topic)
+    const next = classifyTopic({
+      outcome: outcome === undefined ? repo.taskEvidence(topic)?.outcome ?? undefined : outcome ?? undefined,
+      waiting: interaction === 'waiting', executing: this.executions.has(topic),
+      pending: interaction === 'queued' || !!work?.pending, followUp: !!work?.followUp,
+    })
+    const changed = topic.status !== next.status || topic.statusReason !== next.reason
+    const updated = db.transaction(() => {
+      if (outcome !== undefined) repo.recordTaskOutcome(topic, outcome)
+      if (!changed) return topic
+      // Only explicit closure advances the replay boundary or retires a session.
+      return repo.updateStatus(topic.chatId, topic.topicAnchor, next.status, {
+        reason: next.reason, closedAtMs: null,
+      })
+    })
+    if (!updated) throw new Error('任务状态更新未生效')
+    if (changed && !this.host.isRestoring?.()) this.emitChange({
+      kind: 'status_changed', chatId: updated.chatId, topicAnchor: updated.topicAnchor,
+      topic: updated, previousStatus: topic.status, timestampMs: updated.updatedAtMs,
+    })
+    return updated
   }
 
   private logReactionError(err: unknown): void {
@@ -490,19 +607,22 @@ export class TopicService {
     return pending.topicAnchor
   }
 
-  private hasPendingInteraction(topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): boolean {
+  private interactionState(topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): 'waiting' | 'queued' | undefined {
+    let queued = false
     for (const pending of this.pendingTopics.values()) {
-      if (pending.chatId === topic.chatId && pending.topicAnchor === topic.topicAnchor) return true
+      if (pending.chatId !== topic.chatId || pending.topicAnchor !== topic.topicAnchor) continue
+      if (!pending.queued) return 'waiting'
+      queued = true
     }
-    return false
+    return queued ? 'queued' : undefined
   }
 
   private async activateForExecution(
     existing: ChatTopicRecord, botId: string,
   ): Promise<void> {
-    const waiting = this.hasPendingInteraction(existing)
+    const waiting = this.interactionState(existing) === 'waiting'
     const next = waiting ? 'waiting' : 'active'
-    if (existing.status === next) {
+    if (existing.status === next && (waiting || existing.statusReason === 'running')) {
       await this.syncStatusReaction(existing)
       return
     }
@@ -514,7 +634,7 @@ export class TopicService {
       existing.topicAnchor,
       next,
       {
-        reason: waiting ? 'pending_interaction' : 'user_followup',
+        reason: waiting ? 'pending_interaction' : 'running',
         updatedAtMs: nowMs,
         closedAtMs: null,
       },
@@ -537,58 +657,28 @@ export class TopicService {
    * Upserts/updates the group topic ledger after a real (non-silent) Feishu reply
    * is delivered, and synchronizes the root-message status Emoji via `owner_bot_id`.
    */
-  async recordReplyDelivery(input: {
-    readonly bot: LarkBotConfig
-    readonly msg: InboundLarkMessage
-    readonly sessionMode?: GroupSessionMode
-    readonly replyMode?: GroupReplyMode
-    readonly routeKey?: string
-    readonly sessionId?: string
-    readonly sent?: SendLarkReplyResult
-    readonly userText?: string
-    readonly senderName?: string
-    readonly originHumanOpenId?: string
-    readonly originHumanName?: string
-    readonly execution?: TopicExecution
-    readonly adoptedReaction?: {
-      readonly botId: string
-      readonly messageId: string
-      readonly reactionId: string
-      readonly emojiType: string
-    }
-  }): Promise<ChatTopicRecord | undefined> {
-    const { bot, sent } = input
+  async recordReplyDelivery(input: TopicDelivery): Promise<ChatTopicRecord | undefined> {
+    const { bot } = input
     const msg = input.execution?.currentSource?.() ?? input.msg
-    if (
-      !isGroupTopicEligible({
-        chatType: msg.chatType,
-        ...(input.sessionMode ? { sessionMode: input.sessionMode } : {}),
-        ...(input.routeKey ? { routeKey: input.routeKey } : {}),
-        ...(sent?.threadId ?? msg.threadId ? { threadId: sent?.threadId ?? msg.threadId } : {}),
-        ...(sent?.rootId ?? msg.rootId ? { rootId: sent?.rootId ?? msg.rootId } : {}),
-      })
-    ) {
-      return undefined
-    }
-
+    const sent = confirmedReplyId(msg, input.sent) ? input.sent : undefined
+    if (!isGroupTopicEligible({
+      chatType: msg.chatType, sessionMode: input.sessionMode, routeKey: input.routeKey,
+      threadId: sent?.threadId ?? msg.threadId, rootId: sent?.rootId ?? msg.rootId,
+    })) return undefined
     const anchorInfo = resolveCanonicalTopicAnchor({
-      ...(sent?.rootId ? { sentRootId: sent.rootId } : {}),
-      ...(sent?.threadId ? { sentThreadId: sent.threadId } : {}),
-      ...(sent?.messageId ? { sentMessageId: sent.messageId } : {}),
-      ...(msg.rootId ? { rootId: msg.rootId } : {}),
-      ...(msg.threadId ? { threadId: msg.threadId } : {}),
-      ...(msg.replyAnchorMessageId ? { replyAnchorMessageId: msg.replyAnchorMessageId } : {}),
-      messageId: msg.messageId,
-      ...(input.replyMode ? { replyMode: input.replyMode } : {}),
-      ...(input.routeKey ? { routeKey: input.routeKey } : {}),
+      ...msg, replyMode: input.replyMode, routeKey: input.routeKey,
+      sentRootId: sent?.rootId, sentThreadId: sent?.threadId, sentMessageId: sent?.messageId,
     })
     if (!anchorInfo) return undefined
 
-    const existing = this.host.store.topicRepo.resolveTopic(msg.chatId, anchorInfo)
+    const repo = this.host.store.topicRepo
+    const existing = repo.resolveTopic(msg.chatId, anchorInfo) ??
+      (input.execution && repo.getTopic(msg.chatId, input.execution.topic.topicAnchor))
 
     // Re-resolve the receipt's canonical topic, including untracked deliveries and restarts.
     if (input.execution && !input.execution.isLive()) return existing
-    if (existing?.status === 'done' || isStaleTopicMessage(existing, msg)) return existing
+    if (isStaleTopicMessage(existing, msg) || this.isReplay(existing, msg)) return existing
+    if (existing?.status === 'done' && existing.statusReason !== 'auto_done') return existing
     if (sent?.messageId) {
       const receipt = `${bot.id}:${msg.chatId}:${sent.messageId}`
       if (this.recentReceipts.has(receipt)) return existing
@@ -599,16 +689,17 @@ export class TopicService {
       this.resolveLiveOwnerBotId(msg.chatId, existing?.ownerBotId, bot.id) ||
       this.resolveOwnerBotId(msg.chatId, bot.id)
     const heuristicTitle =
-      existing?.title.trim()
+      isPrivateContinuation(msg) || existing?.title.trim() && (!input.execution || existing.turnCount || existing.titleSource !== 'heuristic')
         ? undefined
         : deriveHeuristicTopicTitle(input.userText || msg.text, {
-            hasImages: msg.imageKeys.length > 0,
+            hasImages: (msg.imageKeys?.length ?? 0) > 0,
           })
-    const hasPendingInteraction = this.hasPendingInteraction(existing ?? {
+    const hasPendingInteraction = this.interactionState(existing ?? {
       chatId: msg.chatId, topicAnchor: anchorInfo.topicAnchor,
-    })
+    }) === 'waiting'
     const targetStatus: TopicStatus = hasPendingInteraction ? 'waiting' : 'active'
 
+    const superseded = input.execution?.claimReceipt?.() === false
     const creatorOpenId =
       msg.senderType === 'user' ? msg.senderOpenId : input.originHumanOpenId
     const creatorName =
@@ -622,14 +713,13 @@ export class TopicService {
       rootMessageId: existing?.rootMessageId ?? anchorInfo.rootMessageId,
       ...(anchorInfo.threadId ? { threadId: anchorInfo.threadId } : {}),
       ownerBotId,
-      ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
+      ...(input.sessionId && !superseded ? { latestSessionId: input.sessionId } : {}),
       ...(heuristicTitle ? { title: heuristicTitle, titleSource: 'heuristic' } : {}),
       status: targetStatus,
-      statusReason: hasPendingInteraction ? 'pending_interaction' : null,
+      statusReason: hasPendingInteraction ? 'pending_interaction' : 'running',
       ...(creatorOpenId ? { creatorOpenId } : {}),
       ...(creatorName ? { creatorName } : {}),
-      lastActorBotId: bot.id,
-      lastActorName: bot.name,
+      ...(!superseded ? { lastActorBotId: bot.id, lastActorName: bot.name } : {}),
       incrementTurnCount: true,
       nowMs,
     })
@@ -658,10 +748,12 @@ export class TopicService {
 
     // The caller still has to dispatch any staged handoff and clean up temporary
     // reactions. A tracked execution publishes its final state only when it drains.
-    if (saved.status === 'waiting') {
+    if (!input.execution && !this.executions.has(saved)) {
+      const outcome = sent?.messageId?.trim() ? 'delivered' : 'unconfirmed'
+      repo.recordTaskOutcome(saved, outcome, msg)
+      await this.finishTask(saved, outcome)
+    } else if (saved.status === 'waiting') {
       await this.syncStatusReaction(saved)
-    } else if (!input.execution && !this.executions.has(saved)) {
-      await this.syncStatusReaction(saved, sent?.messageId?.trim() ? 'done' : null)
     }
     return this.host.store.topicRepo.getTopic(saved.chatId, saved.topicAnchor) ?? saved
   }
@@ -790,7 +882,7 @@ export class TopicService {
         ...(input.sessionId ? { latestSessionId: input.sessionId } : {}),
         title: cleanTitle,
         titleSource: 'manual',
-        status: 'active',
+        status: 'unverified', statusReason: 'history',
         nowMs,
       })
     } else {
@@ -827,6 +919,8 @@ export class TopicService {
    */
   async markWaitingBySession(input: {
     readonly interactionId: string
+    readonly queued?: boolean
+    readonly queueUpdate?: boolean
     readonly restoredTarget?: TopicInteraction['restoredTarget']
     readonly sessionId: string
     readonly botId?: string
@@ -837,6 +931,17 @@ export class TopicService {
   }): Promise<ChatTopicRecord | undefined> {
     if (this.disposed || this.host.isDisposed?.()) return undefined
     if (input.chatType !== 'group' || !input.chatId.trim()) return undefined
+    const known = this.pendingTopicAnchor({ ...input, id: input.interactionId })
+    if (known) {
+      const pending = this.pendingTopics.get(input.interactionId)!
+      pending.queued = !!input.queued
+      const saved = this.host.store.topicRepo.getTopic(input.chatId, known)
+      if (!saved) return
+      const updated = this.refreshStatus(saved)
+      if (!input.restoredTarget && !this.host.isRestoring?.() && saved.status !== updated.status) await this.syncStatusReaction(updated)
+      return updated
+    }
+    if (input.queueUpdate) return undefined
     const execTurn = input.restoredTarget ? undefined : this.host.getExecutingTurnContext?.(input.sessionId)
     if (execTurn && (execTurn.chatId !== input.chatId || execTurn.chatType !== 'group' ||
       execTurn.hasLiveTopicMember?.() === false)) return undefined
@@ -851,14 +956,21 @@ export class TopicService {
       : repo.findUniqueSessionTopic(input.chatId, input.sessionId)
     const remember = (topic: ChatTopicRecord) => {
       this.pendingTopics.set(input.interactionId, {
-        chatId: topic.chatId, topicAnchor: topic.topicAnchor, sessionId: input.sessionId,
+        chatId: topic.chatId, topicAnchor: topic.topicAnchor, sessionId: input.sessionId, queued: !!input.queued,
       })
     }
-    if (!existing) {
+    if (!existing || (existing.turnCount === 0 && existing.statusReason === 'running' && execTurn)) {
       return await this.createWaitingTopicForFirstTurn(input, execTurn, turnAnchor, remember)
     }
     remember(existing)
-    if (existing.status === 'done') return existing
+    if (existing.status === 'done' && existing.statusReason !== 'auto_done') return existing
+    if (input.restoredTarget || input.queued) {
+      const state = this.interactionState(existing) === 'waiting' ? 'waiting' : 'active'
+      return repo.updateStatus(existing.chatId, existing.topicAnchor, state, {
+        reason: state === 'waiting' ? 'pending_interaction' : 'queued',
+        updatedAtMs: existing.updatedAtMs, closedAtMs: null,
+      })
+    }
     if (existing.status === 'waiting') {
       const healed = this.ensureLiveTopicOwner(existing, input.botId)
       await this.syncStatusReaction(healed)
@@ -895,6 +1007,8 @@ export class TopicService {
       readonly botId?: string
       readonly chatId: string
       readonly replyToMessageId?: string
+      readonly queued?: boolean
+      readonly restoredTarget?: TopicInteraction['restoredTarget']
       readonly reason: 'approval' | 'ask_user'
     },
     execTurn: TopicExecutingTurnLike | undefined,
@@ -952,8 +1066,8 @@ export class TopicService {
       latestSessionId: input.sessionId,
       title: '',
       titleSource: 'heuristic',
-      status: 'waiting',
-      statusReason: input.reason,
+      status: input.queued ? 'active' : 'waiting',
+      statusReason: input.queued ? 'queued' : input.reason,
       ...(creatorOpenId ? { creatorOpenId } : {}),
       ...(creatorName ? { creatorName } : {}),
       incrementTurnCount: false,
@@ -961,6 +1075,7 @@ export class TopicService {
     })
     if (!saved) return undefined
     remember(saved)
+    if (input.restoredTarget) return saved
     saved = this.ensureLiveTopicOwner(saved, botId)
 
     // Claim any same-owner in-flight received reaction on the root message before syncing
@@ -1008,51 +1123,16 @@ export class TopicService {
     readonly sessionId: string
     readonly chatId: string
     readonly chatType?: string
+    readonly interrupted?: boolean
   }): Promise<ChatTopicRecord | undefined> {
     if (this.disposed || this.host.isDisposed?.()) return undefined
     const anchor = this.pendingTopicAnchor({ ...input, id: input.interactionId })
     if (!anchor) return undefined
     this.pendingTopics.delete(input.interactionId)
     const existing = this.host.store.topicRepo.getTopic(input.chatId, anchor)
-    if (!existing || existing.status !== 'waiting' || this.hasPendingInteraction(existing)) return existing
-    return this.releaseWaitingTopic(existing)
-  }
-
-  // Only ordinary questions survive a restart. Expired approvals and discarded
-  // questions must not leave the board waiting for a card that no longer exists.
-  reconcileWaitingTopics(): void {
-    if (this.disposed || this.host.isDisposed?.()) return
-    for (const topic of this.host.store.topicRepo.listWaitingInteractions()) {
-      const sync = this.hasPendingInteraction(topic)
-        ? this.syncStatusReaction(topic)
-        : this.releaseWaitingTopic(topic)
-      void sync.catch(err => this.logReactionError(err))
-    }
-  }
-
-  private async releaseWaitingTopic(existing: ChatTopicRecord): Promise<ChatTopicRecord | undefined> {
-    const nowMs = Date.now()
-    let updated = this.host.store.topicRepo.updateStatus(
-      existing.chatId,
-      existing.topicAnchor,
-      'active',
-      {
-        reason: null,
-        updatedAtMs: nowMs,
-      },
-    )
-    if (!updated) return undefined
-    updated = this.ensureLiveTopicOwner(updated)
-    this.emitChange({
-      kind: 'status_changed',
-      chatId: updated.chatId,
-      topicAnchor: updated.topicAnchor,
-      topic: updated,
-      previousStatus: 'waiting',
-      timestampMs: nowMs,
-    })
-    // Cancelling an expired card can settle it without resuming any turn.
-    await this.syncStatusReaction(updated, this.executions.has(updated) ? 'active' : null)
+    if (!existing || existing.status === 'done') return existing
+    const updated = this.refreshStatus(existing, input.interrupted ? 'interrupted' : undefined)
+    if (!this.host.isRestoring?.() && existing.status !== updated.status) await this.syncStatusReaction(updated)
     return updated
   }
 
@@ -1142,7 +1222,7 @@ export class TopicService {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     })
     if (!existing) return undefined
-    if (existing.status !== 'done') {
+    if (existing.status === 'waiting' || existing.status === 'active') {
       const healed = this.ensureLiveTopicOwner(existing)
       // Reopening an already open topic must not restart a finished execution.
       if (healed.status === 'waiting') await this.syncStatusReaction(healed)
@@ -1150,7 +1230,7 @@ export class TopicService {
     }
 
     const nowMs = Date.now()
-    const waiting = this.hasPendingInteraction(existing)
+    const waiting = this.interactionState(existing) === 'waiting'
     let updated = this.host.store.topicRepo.updateStatus(
       existing.chatId,
       existing.topicAnchor,
@@ -1163,13 +1243,14 @@ export class TopicService {
     )
     if (!updated) return undefined
     this.executions.invalidate(existing)
+    this.host.store.topicRepo.recordTaskOutcome(existing, 'manual_reopen')
     updated = this.ensureLiveTopicOwner(updated)
     this.emitChange({
       kind: 'status_changed',
       chatId: updated.chatId,
       topicAnchor: updated.topicAnchor,
       topic: updated,
-      previousStatus: 'done',
+      previousStatus: existing.status,
       timestampMs: nowMs,
     })
     await this.syncStatusReaction(updated, null)

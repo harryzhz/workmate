@@ -4,6 +4,7 @@ import {
   LarkBotConfigSchema,
   LarkGroupConfigSchema,
   buildLiveTopicBoardCard,
+  buildTopicListCard,
   parseSlashCommand,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
@@ -14,7 +15,7 @@ import { normalizeCardAction } from '../src/lark-transport-events.js'
 
 function makeItem(
   index: number,
-  status: 'active' | 'waiting' | 'done',
+  status: LiveTopicBoardCardItem['status'],
   overrides: Partial<LiveTopicBoardCardItem> = {},
 ): LiveTopicBoardCardItem {
   return {
@@ -159,6 +160,23 @@ describe('Phase 2 topic board cards, config resolution & slash commands', () => 
     })
     expect(JSON.stringify(withoutBoardUrl)).not.toContain('打开完整看板')
     expect(JSON.stringify(withoutBoardUrl)).toContain('刷新看板')
+  })
+
+  it('keeps exceptions and uncertain history separate in task lists and Pin cards', () => {
+    const counts = { active: 0, waiting: 0, done: 0, failed: 2, unverified: 7 }
+    const items = [makeItem(1, 'failed'), makeItem(2, 'unverified')]
+    const list = buildTopicListCard({ counts, items, totalMatched: 9 })
+    const pin = buildLiveTopicBoardCard({ counts, chatId: 'oc_demo', openItems: items, doneItems: [] })
+    for (const card of [list, pin]) {
+      const serialized = JSON.stringify(card)
+      expect(serialized).toContain('进行中 0 · 待确认 0 · 已完成 0 · 异常 2 · 待核实 7')
+      expect(serialized).toContain('**异常** (1)')
+      expect(serialized).toContain('**待核实** (1)')
+      for (const item of items) expect(serialized).toContain(item.title)
+    }
+    expect(JSON.stringify(list)).toContain('failed|unverified')
+    expect(JSON.stringify(pin)).toContain('"op":"mark_done"')
+    expect(JSON.stringify(pin)).not.toContain('"op":"reopen"')
   })
 
   it('shows 40 characters and shortens the final row before dropping its actions under pressure', () => {

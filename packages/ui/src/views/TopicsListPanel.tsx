@@ -4,6 +4,7 @@ import { bridgeApi } from '../api.js'
 import { FilterTabs, OverflowMenu } from '../components/fields.js'
 import { fetchBridgeTopics, formatTime } from '../state.js'
 import type { ChatTopicView, TopicStatus } from '../types.js'
+import { TASK_FILTERS, TASK_LABELS } from './task-model.js'
 
 export type TopicStatusFilter = 'all' | TopicStatus
 
@@ -32,27 +33,18 @@ export function filterTopicItems(
   })
 }
 
-export function computeTopicStatusCounts(topics: readonly ChatTopicView[]): {
-  readonly all: number
-  readonly active: number
-  readonly waiting: number
-  readonly done: number
-} {
-  let active = 0
-  let waiting = 0
-  let done = 0
-  for (const t of topics) {
-    if (t.status === 'active') active += 1
-    else if (t.status === 'waiting') waiting += 1
-    else if (t.status === 'done') done += 1
-  }
-  return { all: topics.length, active, waiting, done }
+export function computeTopicStatusCounts(topics: readonly ChatTopicView[]) {
+  const counts = { all: topics.length, active: 0, waiting: 0, done: 0, failed: 0, unverified: 0 }
+  for (const topic of topics) counts[topic.status]++
+  return counts
 }
 
+const STATUS_TONES = {
+  active: 'info', waiting: 'warning', done: 'success', failed: 'danger', unverified: 'neutral',
+} as const
+
 export function topicStatusTag(status: TopicStatus) {
-  if (status === 'waiting') return <Tag tone="warning">待确认</Tag>
-  if (status === 'done') return <Tag tone="success">已完成</Tag>
-  return <Tag tone="info">进行中</Tag>
+  return <Tag tone={STATUS_TONES[status]}>{TASK_LABELS[status]}</Tag>
 }
 
 export function topicActionTarget(topic: ChatTopicView) {
@@ -270,9 +262,7 @@ export function TopicsListPanel({
           value={statusFilter}
           options={[
             { value: 'all', label: '全部', count: statusCounts.all },
-            { value: 'active', label: '进行中', count: statusCounts.active },
-            { value: 'waiting', label: '待确认', count: statusCounts.waiting },
-            { value: 'done', label: '已完成', count: statusCounts.done },
+            ...TASK_FILTERS.map(value => ({ value, label: TASK_LABELS[value], count: statusCounts[value] })),
           ]}
           onChange={setStatusFilter}
         />

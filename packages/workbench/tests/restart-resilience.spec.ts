@@ -1537,7 +1537,7 @@ describe('Restart resilience, triage context persistence/backfill & graceful dra
     expect(host.submittedWorkerPrompts).toHaveLength(0)
     // Only the delivered final reply is DONE. All three temporary reactions are retired.
     expect(store.topicRepo.getTopic('oc_team_res', 'om_already_done')).toMatchObject({
-      status: 'active', statusReactionEmoji: 'DONE', statusReactionId: 'react_1',
+      status: 'done', statusReason: 'auto_done', statusReactionEmoji: 'DONE', statusReactionId: 'react_1',
     })
     expect(removedReactions).toHaveLength(3)
     expect(removedReactions).toEqual(

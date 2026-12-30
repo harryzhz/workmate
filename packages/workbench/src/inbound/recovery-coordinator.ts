@@ -39,7 +39,9 @@ import {
   createRecoveredReplyTargets,
   deliverRecoveredCompletedTurn,
   runLiveTurnReattach,
+  sameRecoveredReplyScope,
 } from './recovery-live-reattach.js'
+import { persistedHandoff } from './topic-settlement.js'
 import { isHumanThreadMention, replayMentionIds, restoreThreadSupplement } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import type { TurnRoutingCoordinator } from './routing-coordinator.js'
@@ -441,30 +443,46 @@ export class TurnRecoveryCoordinator {
 
     // /stop, recall and thread reassignment can delete rows during inspection.
     // Claim each survivor and register its in-flight cancellation without yielding.
-    const claimed = survivingMembers.filter(member =>
-      this.stillPending(recoverySource(member, bot, inspection.pageDetected)) &&
-      this.host.store.deletePendingTurn(member.id))
-    if (!claimed.length) return true
-    const tracked = claimed.map(member => this.trackRecoveredDelivery(member, inspection.pageDetected, bot))
-    const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed(), inspection.pageDetected)
+    const ready = survivingMembers.filter(member =>
+      this.stillPending(recoverySource(member, bot, inspection.pageDetected)))
+    const last = ready.at(-1)
+    if (!last) return true
+    // Claiming the persisted row precedes a potentially slow CoT close. Keep
+    // this topic busy until the actual delivery execution has taken over.
+    const reservation = last.inboundMsg && this.host.topics?.beginExecution({
+      msg: last.inboundMsg, routeKey: last.routeKey, replyMode: last.replyMode,
+      startedAtMs: last.startedAtMs, sessionId: last.sessionId, recovery: true, reservation: true,
+      recoverySources: () => ready.flatMap(member => member.inboundMsg ? [member.inboundMsg] : []),
+    })
     try {
-      await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
-      const lead = claimed.at(-1)!
-      await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
-        bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets,
-        pageDetected: inspection.pageDetected,
-        replyText: inspection.replyText,
-        missedIntermediates: inspection.missedIntermediates,
-        silencedByTool: inspection.silencedByTool,
-        ...(inspection.silenceReason ? { silenceReason: inspection.silenceReason } : {}),
-        fromHotReload: lead.interruptKind === 'hot_reload',
-      })
-      if (lead.interruptKind === 'hot_reload' && targets.survivors().length > 0) {
-        this.recordHotReloadDelta({ completedDuringSwapCount: 1 })
+      const claimed = ready.filter(member => this.host.store.deletePendingTurn(member.id))
+      if (!claimed.length) return true
+      const tracked = claimed.map(member => this.trackRecoveredDelivery(member, inspection.pageDetected, bot))
+      const targets = createRecoveredReplyTargets(item, tracked, () => this.host.isDisposed(), inspection.pageDetected)
+      try {
+        await Promise.all(claimed.map(member => closePendingTurnOrphanCot(transport, member, 'done')))
+        const lead = claimed.at(-1)!
+        await deliverRecoveredCompletedTurn(this.host, this.hydrator, {
+          bot, transport, turn: lead, peerTurns: claimed.slice(0, -1), groupConfig, targets,
+          pageDetected: inspection.pageDetected,
+          replyText: inspection.replyText,
+          missedIntermediates: inspection.missedIntermediates,
+          silencedByTool: inspection.silencedByTool,
+          ...(inspection.silenceReason ? { silenceReason: inspection.silenceReason } : {}),
+          fromHotReload: lead.interruptKind === 'hot_reload',
+        })
+        if (lead.interruptKind === 'hot_reload' && targets.survivors().length > 0) {
+          this.recordHotReloadDelta({ completedDuringSwapCount: 1 })
+        }
+      } finally {
+        targets.dispose()
+        for (const entry of tracked) entry.release()
       }
     } finally {
-      targets.dispose()
-      for (const entry of tracked) entry.release()
+      if (reservation) {
+        reservation.outcome = reservation.hasSuccessor?.() ? 'joined' : 'interrupted'
+        await reservation.finish()
+      }
     }
     return true
   }
@@ -672,7 +690,7 @@ export class TurnRecoveryCoordinator {
       this.recoveringTurnIds.add(followup.id)
       const execution = followup.inboundMsg && this.host.topics?.beginExecution({
         msg: followup.inboundMsg, routeKey: followup.routeKey, replyMode: followup.replyMode,
-        startedAtMs: followup.startedAtMs, sessionId: followup.sessionId, recovery: true,
+        startedAtMs: followup.startedAtMs, sessionId: followup.sessionId, recovery: true, reservation: true,
       })
       if (execution) queuedTopics.set(followup.id, execution)
     }
@@ -684,7 +702,10 @@ export class TurnRecoveryCoordinator {
       const reservation = queuedTopics.get(id)
       if (reservation) {
         queuedTopics.delete(id)
-        const task = reservation.finish().finally(() => this.recoveryTasks.delete(task))
+        reservation.outcome = reservation.hasSuccessor?.() ? 'joined' : 'interrupted'
+        const task = reservation.finish().catch(error => {
+          this.host.ctx.logger.warn(`[workmate][topics] queued recovery settlement failed: ${String(error)}`)
+        }).finally(() => this.recoveryTasks.delete(task))
         this.recoveryTasks.add(task)
       }
       if (this.recoveringTurnIds.delete(id)) {
@@ -1016,9 +1037,14 @@ export class TurnRecoveryCoordinator {
     } = input
     const original = item.inboundMsg
     if (!original || isQuestionReply(item.id)) return false
-    const replayMsg = this.host.store.pendingPageSourceRecalled?.(item.id)
-      ? { ...original, pageSourceRecalled: true as const }
-      : original
+    // A shutdown between two member snapshots can leave the only dispatch
+    // receipt on a peer row that replay is about to remove.
+    const immediateHandoff = persistedHandoff([item, ...peerItems.filter(peer => sameRecoveredReplyScope(item, peer))])
+    const replayMsg = {
+      ...original,
+      ...(immediateHandoff && { immediateHandoff }),
+      ...(this.host.store.pendingPageSourceRecalled?.(item.id) && { pageSourceRecalled: true as const }),
+    }
     const knownChatName =
       item.chatName ||
       (replayMsg.chatType === 'group'

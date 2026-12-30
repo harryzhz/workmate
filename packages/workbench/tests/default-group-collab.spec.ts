@@ -289,7 +289,7 @@ describe('Plan B1: default group multi-agent collaboration (auto-local trust, ca
         })),
         registerEphemeralExecutingContext: vi.fn(() => () => {}),
         getSessionCancelSignal: vi.fn(() => undefined),
-        markImmediateHandoff: vi.fn(),
+        beginImmediateHandoff: vi.fn(() => vi.fn()),
         isSessionInFinalCollabRound: vi.fn(() => false),
         stagePendingHandoff: vi.fn(() => ({ matched: false, finalRoundBlocked: false })),
       }
@@ -360,10 +360,20 @@ describe('Plan B1: default group multi-agent collaboration (auto-local trust, ca
         enforceCliScope: true,
       })
       expect(dispatched.dispatched).toBe(true)
-      expect(inbound.markImmediateHandoff).toHaveBeenCalledExactlyOnceWith('sess_a')
+      expect(inbound.beginImmediateHandoff).toHaveBeenCalledTimes(2)
+      expect(inbound.beginImmediateHandoff.mock.results[0]!.value).toHaveBeenCalledExactlyOnceWith('failed')
+      expect(inbound.beginImmediateHandoff.mock.results[1]!.value).toHaveBeenCalledExactlyOnceWith('handoff')
       expect(sentMessages).toHaveLength(1)
       expect(sentMessages[0]?.content).toContain('<at user_id=\\"ou_beta_in_alpha\\">Beta</at>')
       expect(sentMessages[0]?.content).not.toContain('local:bot-b')
+
+      for (const receipt of [{}, { messageId: 'om_elsewhere', threadId: 'omt_other' }]) {
+        vi.mocked(transportA.sendProactiveMessage).mockResolvedValueOnce(receipt)
+        await expect(collabService.stageOrDispatchHandoff({
+          sessionId: 'sess_a', to: 'Beta', summary: '请接力核查', immediate: true, enforceCliScope: true,
+        })).rejects.toMatchObject({ code: 'peer_handoff_unconfirmed', status: 502 })
+        expect(inbound.beginImmediateHandoff.mock.results.at(-1)!.value).toHaveBeenCalledExactlyOnceWith('unconfirmed')
+      }
 
       // 5. adoptGroupAsTeam works directly on an auto-local group without manual rawGroup.collab.peers
       const teamService = new CollabTeamService({

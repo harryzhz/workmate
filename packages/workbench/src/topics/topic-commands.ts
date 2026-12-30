@@ -1,14 +1,17 @@
 import {
   FEISHU_CARD_FALLBACK_TEXT,
+  TOPIC_STATUSES,
   buildFeishuThreadAppLink,
   buildTopicListCard,
   buildTopicSummaryCard,
   deriveHeuristicTopicTitle,
   extractPureUserIntent,
   extractRouteScope,
+  formatTopicCounts,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
   stripCapabilityLinks,
+  topicStatusLabel,
   type GroupReplyMode,
   type GroupSessionMode,
   type LarkHistoryMessage,
@@ -155,15 +158,8 @@ function parseTasksFilter(rawArgs: string): ParsedTasksFilter {
   if (lower === 'all' || arg === '全部') {
     return { filterLabel: '全部' }
   }
-  if (lower === 'active' || arg === '进行中') {
-    return { status: 'active', filterLabel: '进行中' }
-  }
-  if (lower === 'waiting' || arg === '待确认') {
-    return { status: 'waiting', filterLabel: '待确认' }
-  }
-  if (lower === 'done' || arg === '已完成') {
-    return { status: 'done', filterLabel: '已完成' }
-  }
+  const status = TOPIC_STATUSES.find(key => key === lower || topicStatusLabel(key) === arg)
+  if (status) return { status, filterLabel: topicStatusLabel(status) }
   return { query: arg, filterLabel: `筛选：${arg.slice(0, 20)}` }
 }
 
@@ -380,35 +376,16 @@ async function handleTasksCommand(
           query: filter.query,
         })
       : filter.status
-        ? counts[filter.status]
+        ? counts[filter.status] ?? 0
         : topics.length
   } else {
-    // Prioritize open items (active -> waiting) before filling remaining slots with recent done topics.
-    const activeItems = host.store.topicRepo.listTopicsByChat(chatId, {
-      status: 'active',
-      limit: MAX_TASKS_DISPLAY,
-    })
-    const remainingAfterActive = Math.max(0, MAX_TASKS_DISPLAY - activeItems.length)
-    const waitingItems =
-      remainingAfterActive > 0
-        ? host.store.topicRepo.listTopicsByChat(chatId, {
-            status: 'waiting',
-            limit: remainingAfterActive,
-          })
-        : []
-    const remainingAfterOpen = Math.max(
-      0,
-      MAX_TASKS_DISPLAY - activeItems.length - waitingItems.length,
-    )
-    const doneItems =
-      remainingAfterOpen > 0
-        ? host.store.topicRepo.listTopicsByChat(chatId, {
-            status: 'done',
-            limit: remainingAfterOpen,
-          })
-        : []
-    topics = [...activeItems, ...waitingItems, ...doneItems]
-    totalMatched = counts.active + counts.waiting + counts.done
+    topics = []
+    for (const status of TOPIC_STATUSES) {
+      const limit = MAX_TASKS_DISPLAY - topics.length
+      if (!limit) break
+      if (counts[status]) topics.push(...host.store.topicRepo.listTopicsByChat(chatId, { status, limit }))
+    }
+    totalMatched = Object.values(counts).reduce((sum, n) => sum + n, 0)
   }
 
   const effectiveGroup =
@@ -449,10 +426,10 @@ async function handleTasksCommand(
     totalMatched,
   })
   const fallbackLines = [
-    `本群任务清单（进行中 ${counts.active} · 待确认 ${counts.waiting} · 已完成 ${counts.done}）`,
+    `本群任务清单（${formatTopicCounts(counts)}）`,
     ...(cardItems.length === 0
       ? ['暂无匹配的话题任务。']
-      : cardItems.map((i) => `- [${i.status}] ${i.title}`)),
+      : cardItems.map((i) => `- [${topicStatusLabel(i.status)}] ${i.title}`)),
   ]
   await sendCardOrFallback(input, card, fallbackLines.join('\n'))
 }
@@ -634,12 +611,13 @@ function buildDeterministicSummary(
         : '（暂无明确进展记录）'
 
   const status = topic?.status ?? 'active'
-  const nextSteps =
-    status === 'done'
-      ? '当前话题已标记完成，暂无待办项。'
-      : status === 'waiting'
-        ? '当前存在待人工审批或确认的交互项，等待群成员处理后继续推进。'
-        : '话题仍在推进中，可继续在话题内补充需求或完成后发送 `/done` 结单。'
+  const nextSteps = {
+    done: '本轮已完成，可在原话题继续追问。',
+    waiting: '当前存在待人工审批或确认的交互项，等待群成员处理后继续推进。',
+    active: '话题仍在推进中，可继续在话题内补充需求或完成后发送 `/done` 结单。',
+    failed: '本轮出现异常，请查看原话题后继续处理。',
+    unverified: '缺少可靠的完成记录，请查看原话题核实。',
+  }[status]
 
   return { goal, progress, nextSteps, fallbackMode: true }
 }

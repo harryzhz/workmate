@@ -3,6 +3,7 @@ import {
   decideLarkRouting,
   hasConfiguredTierRouting,
   isLarkMessageRecalledError,
+  isLarkApiRejection,
   normalizeReplyText,
   replaceMentionKeysWithNames,
   resolveEffectiveRouterConfig,
@@ -35,7 +36,8 @@ import { TRIAGE_AGENT_KEY } from '../storage/observability-repo.js'
 import type { LlmTriageService } from '../triage-service.js'
 import type { LarkPendingTurn, LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import { confirmedReplyId, threadParticipation } from './thread-participation.js'
+import { confirmedReplyId } from './confirmed-reply.js'
+import { threadParticipation } from './thread-participation.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   disabledCancelSummary,
@@ -870,6 +872,47 @@ export class TurnRoutingCoordinator {
     })
   }
 
+  private async sendTriageAnswer(input: EvaluateAndHandleTriageInput, text: string) {
+    const { bot, transport, msg, decision, startedMs, cancelSignal } = input
+    const execution = msg.chatType === 'group' && decision.sessionMode === 'thread'
+      ? this.host.topics?.beginExecution({
+          msg, startedAtMs: startedMs, sessionMode: decision.sessionMode,
+          replyMode: decision.replyMode, routeKey: decision.routeKey,
+        })
+      : undefined
+    try {
+      const sent = await transport.sendReply({
+        chatId: msg.chatId, replyToMessageId: msg.messageId, replyMode: decision.replyMode, text,
+      })
+      if (!execution?.isLive()) return sent
+      if (cancelSignal?.aborted || this.host.isDisposed() || this.registry.isThreadRetired(cancelSignal) ||
+          this.registry.isMessageRecalled(bot.id, msg.messageId, Date.now(), msg.chatId) ||
+          this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)) {
+        execution.outcome = 'interrupted'
+      } else if (!confirmedReplyId(msg, sent)) {
+        execution.outcome = 'unconfirmed'
+      } else {
+        // A triage session is not a worker session and must not replace its binding.
+        execution.outcome = 'delivered'
+        await this.host.topics?.recordReplyDelivery({
+          bot, msg, sent, execution, sessionMode: decision.sessionMode, replyMode: decision.replyMode,
+          routeKey: decision.routeKey, userText: decision.userText, senderName: input.senderName,
+        }).catch(error => {
+          this.host.ctx.logger.warn(`[workmate][topics] quick reply recording failed: ${String(error)}`)
+        })
+      }
+      return sent
+    } catch (error) {
+      if (execution) {
+        execution.outcome = isLarkMessageRecalledError(error) || cancelSignal?.aborted
+          ? 'interrupted' : isLarkApiRejection(error) ? 'failed' : 'unconfirmed'
+      }
+      throw error
+    } finally {
+      await execution?.finish()
+    }
+  }
+
   private async deliverTriageQuickReply(
     input: EvaluateAndHandleTriageInput,
     result: TriageEvaluationOutput,
@@ -880,17 +923,12 @@ export class TurnRoutingCoordinator {
     })
     if (!replyText) return false
 
-    const { bot, transport, msg, decision, senderName, resolvedChatName, chatScopeKey, traceId, startedMs } =
+    const { bot, msg, decision, senderName, resolvedChatName, chatScopeKey, traceId, startedMs } =
       input
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
     let sent: SendLarkReplyResult | undefined
     try {
-      sent = await transport.sendReply({
-        chatId: msg.chatId,
-        replyToMessageId: msg.messageId,
-        replyMode: decision.replyMode,
-        text: replyText,
-      })
+      sent = await this.sendTriageAnswer(input, replyText)
     } catch (err) {
       if (!isLarkMessageRecalledError(err)) throw err
       this.registry.markMessageRecalled(bot.id, msg.messageId)

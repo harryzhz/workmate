@@ -400,6 +400,45 @@ describe('TurnRoutingCoordinator.evaluateAndHandleTriage behavior contracts', ()
     )
   })
 
+  it.each(['delivered', 'missing', 'cancelled', 'timeout', 'chat', 'p2p', 'silent'] as const)(
+    'tracks only admitted group thread quick replies (%s)', async kind => {
+      const signal = new AbortController()
+      const h = createHarness({
+        evaluate: vi.fn(async () => ({
+          verdict: kind === 'silent' ? { action: 'silent', reason: '无需回答' }
+            : { action: 'quick_reply', reason: '直接回答', replyText: '已确认' },
+          triageSessionId: 'triage_private', durationMs: 1,
+        })),
+        sendReply: vi.fn(async () => {
+          if (kind === 'timeout') throw Error('timeout')
+          if (kind === 'cancelled') signal.abort()
+          return kind === 'missing' ? {} : { messageId: 'om_ack' }
+        }),
+      })
+      const execution = { isLive: () => true, finish: vi.fn(async () => {}), outcome: 'stopped' }
+      const beginExecution = vi.fn(() => execution)
+      const recordReplyDelivery = vi.fn(async () => undefined)
+      Object.assign(h.host, { topics: { beginExecution, recordReplyDelivery } })
+      const handling = h.coordinator.evaluateAndHandleTriage({
+        bot: makeBot(), transport: h.transport, msg: makeMsg({ chatType: kind === 'p2p' ? 'p2p' : 'group' }),
+        decision: makeDecision({ sessionMode: kind === 'chat' ? 'chat' : 'thread' }), routerConfig: makeRouterConfig(),
+        mediaCache: new InboundMediaCache(), chatScopeKey: 'chat:bot_1:oc_team', traceId: 'trace_quick',
+        startedMs: Date.now(), cancelSignal: signal.signal,
+      })
+      if (kind === 'timeout') await expect(handling).rejects.toThrow('timeout')
+      else await handling
+      if (kind === 'silent' || kind === 'chat' || kind === 'p2p') {
+        expect(beginExecution).not.toHaveBeenCalled()
+        return
+      }
+      expect(beginExecution).toHaveBeenCalledOnce()
+      expect(execution.finish).toHaveBeenCalledOnce()
+      expect(execution.outcome).toBe(kind === 'delivered' ? 'delivered' : kind === 'cancelled' ? 'interrupted' : 'unconfirmed')
+      expect(recordReplyDelivery).toHaveBeenCalledTimes(kind === 'delivered' ? 1 : 0)
+      if (kind === 'delivered') expect(recordReplyDelivery.mock.calls[0]![0]).not.toHaveProperty('sessionId')
+    },
+  )
+
   it('handles quick_reply delivery, 230006 recall tolerance, and empty-normalized fallthrough to handoff', async () => {
     // 1. Successful quick_reply in thread mode
     const okHarness = createHarness({

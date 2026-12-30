@@ -13,6 +13,7 @@ import {
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
 import { createTraceId } from '../inbound/turn-state-registry.js'
+import { confirmedReplyId } from '../inbound/confirmed-reply.js'
 import type { ScheduleNotifier } from '../schedule-notifier.js'
 import type { LarkBridgeStore } from '../store.js'
 import type {
@@ -23,6 +24,7 @@ import type {
 import {
   MAX_PEER_ARTIFACTS,
   PeerCollabError,
+  handoffFailure,
   isPlaceholderLocalOpenId,
   normalizePeerArtifacts,
   resolveTargetCollabPeer,
@@ -359,6 +361,8 @@ export async function stageOrDispatchHandoff(
     throw new PeerCollabError('bot_not_found', `未找到数字伙伴 "${scope.botId}"`, 404)
   }
   const transport = deps.connections.transportFor(selfBot)
+  const finish = input.immediate && scope.canonicalSessionId
+    ? deps.getInbound().beginImmediateHandoff(scope.canonicalSessionId) : undefined
   const sentIds = await dispatchFeishuHandoff(deps, {
     bot: selfBot,
     transport,
@@ -372,11 +376,11 @@ export async function stageOrDispatchHandoff(
     ...(scope.routeKey ? { routeKey: scope.routeKey } : {}),
     pending,
     hopIndex: 0,
+  }).catch(error => {
+    finish?.(handoffFailure(error))
+    throw error
   })
-
-  if (input.immediate && scope.canonicalSessionId) {
-    deps.getInbound().markImmediateHandoff(scope.canonicalSessionId)
-  }
+  finish?.('handoff')
   return {
     staged: false,
     dispatched: true,
@@ -746,7 +750,14 @@ async function dispatchFeishuHandoff(
       msgType: 'text',
       content: JSON.stringify({ text }),
     })
-    if (sent.messageId) messageIds.push(sent.messageId)
+    const messageId = confirmedReplyId({
+      chatId, larkAppId: bot.larkAppId,
+      threadId: input.threadAnchor?.startsWith('omt_') ? input.threadAnchor : undefined,
+    }, sent)
+    if (!messageId) {
+      throw new PeerCollabError('peer_handoff_unconfirmed', '缺少与目标话题匹配的交棒回执，无法确认送达', 502)
+    }
+    messageIds.push(messageId)
 
     const { effectiveThreadId, effectiveThreadAnchor } = resolveEffectiveFeishuThread(
       deps.store,
@@ -762,7 +773,7 @@ async function dispatchFeishuHandoff(
       artifacts: effectiveArtifacts,
       ...(effectiveThreadAnchor ? { threadAnchor: effectiveThreadAnchor } : {}),
       ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
-      ...(sent.messageId ? { triggerMessageId: sent.messageId } : {}),
+      triggerMessageId: messageId,
     })
     deps.store.recordEvent({
       botId: bot.id,

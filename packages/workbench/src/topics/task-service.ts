@@ -25,7 +25,7 @@ function collectInteractions(host: TaskHost, items: readonly Pending[]) {
     const anchor = host.topics.pendingTopicAnchor(item)
     const id = ('questions' in item ? 'question:' : 'approval:') + item.id
     requests.push({
-      id, anchor, chatId: item.chatId, botId: item.botId,
+      id, anchor, queued: 'queued' in item && item.queued, chatId: item.chatId, botId: item.botId,
       source: item.chatType === 'group' ? 'group:' + item.chatId : 'p2p',
       updatedAtMs: item.createdAtMs,
       title: interactionTitle(item),
@@ -65,7 +65,7 @@ function taskNames(host: TaskHost, items: readonly Pending[]) {
 
 export function taskBadge(host: TaskHost) {
   return waitingTaskCount(host.store.db, pendingItems(host).map(item => ({
-    chatId: item.chatId, anchor: host.topics.pendingTopicAnchor(item),
+    chatId: item.chatId, queued: 'queued' in item && item.queued, anchor: host.topics.pendingTopicAnchor(item),
   })))
 }
 
@@ -86,7 +86,7 @@ export function taskPage(host: TaskHost, query: TaskQuery) {
     })
     return {
       id, title, updatedAtMs, source, botId, botName, chatName,
-      status: topic?.status ?? 'waiting', turnCount: topic?.turnCount ?? 0,
+      status: topic?.status ?? (items.some(item => 'queued' in item && item.queued) ? 'active' : 'waiting'), turnCount: topic?.turnCount ?? 0,
       questions: items.filter(item => 'questions' in item),
       approvals: items.filter(item => 'toolName' in item),
       ...(topic ? { topic: {

@@ -378,7 +378,11 @@ export class InboundTurnExecutor {
         ...(debounced ? { debounced } : {}),
         ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
       })
+    } catch (error) {
+      if (execution?.outcome === 'stopped') execution.outcome = error instanceof TurnAbortedError ? 'interrupted' : 'failed'
+      throw error
     } finally {
+      if (execution?.outcome === 'stopped' && msgCancelController.signal.aborted) execution.outcome = 'interrupted'
       untrackInflight()
       await execution?.finish()
     }
@@ -768,6 +772,7 @@ export class InboundTurnExecutor {
     if (err instanceof ThreadRetiredError) {
       for (const item of state.batchItems) {
         if (!this.registry.claimActiveTurn(item.activeTurn)) continue
+        if (item.activeTurn.topicExecution) item.activeTurn.topicExecution.outcome = 'interrupted'
         this.host.store.recordEvent({
           botId: options.bot.id, chatId: item.msg.chatId, traceId: item.traceId,
           routeKey: item.decision.routeKey, kind: 'lifecycle', summary: err.message,

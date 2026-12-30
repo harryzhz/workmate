@@ -27,7 +27,7 @@ import {
 } from '@workmate/channel-lark'
 import type { BotConnectionPool } from './bot-connection-pool.js'
 import { classifyExecutingTurnActor } from './identity/turn-actor.js'
-import { confirmedReplyId } from './inbound/thread-participation.js'
+import { confirmedReplyId } from './inbound/confirmed-reply.js'
 import type { InboundPipeline } from './inbound-pipeline.js'
 import type { ProactiveReminderService } from './reminder-service.js'
 import type {

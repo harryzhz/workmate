@@ -1,12 +1,6 @@
-import { buildFeishuThreadAppLink, type TopicStatus } from '@workmate/channel-lark'
+import { buildFeishuThreadAppLink, isTopicStatus } from '@workmate/channel-lark'
 import { resolveCliCallerScope } from './cli-scope.js'
 import { bodyRecord, ok, type LarkRouteDefinition } from './router.js'
-
-function parseTopicStatus(raw: string | null | undefined): TopicStatus | undefined {
-  const clean = raw?.trim().toLowerCase()
-  if (clean === 'active' || clean === 'waiting' || clean === 'done') return clean
-  return undefined
-}
 
 export const topicRoutes: readonly LarkRouteDefinition[] = [
   {
@@ -16,7 +10,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
     handler: ({ manager, url, request, auth }) => {
       const requestedChatId = url.searchParams.get('chatId')?.trim() || undefined
       const requestedBotId = url.searchParams.get('botId')?.trim() || undefined
-      const status = parseTopicStatus(url.searchParams.get('status'))
+      const status = url.searchParams.get('status')?.trim().toLowerCase()
       const q = (url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim() || undefined
       const rawLimit = url.searchParams.get('limit')
       const parsedLimit = rawLimit && rawLimit.trim() ? Number(rawLimit) : undefined
@@ -53,7 +47,7 @@ export const topicRoutes: readonly LarkRouteDefinition[] = [
       const records = manager.store.topicRepo.listTopics({
         ...(chatId ? { chatId } : {}),
         ...(botId ? { botId } : {}),
-        ...(status ? { status } : {}),
+        ...(isTopicStatus(status) ? { status } : {}),
         ...(q ? { query: q } : {}),
         limit,
       })

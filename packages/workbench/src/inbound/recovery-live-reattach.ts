@@ -5,6 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   buildReplyCard,
   buildReplyPost,
+  isLarkApiRejection,
   isLarkMessageRecalledError,
   isSilentReplySentinel,
   normalizeReplyText,
@@ -23,11 +24,15 @@ import { buildRuntimeConcurrencyKey, type ConcurrencyLease } from '../runtime-co
 import type { AcquiredAgent, AgentDecision } from '../session-coordinator.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { reattachTurnAndCollectReply, type ReattachTurnResult } from '../turn-runner.js'
-import type { TopicExecution } from '../topics/topic-execution.js'
+import { handoffFailure } from '../peer/helpers.js'
+import { persistedHandoff, settleTopicBatch } from './topic-settlement.js'
+import { FinalReplyError } from './reply-failure.js'
+import type { ExecutionOutcome, TopicExecution } from '../topics/topic-execution.js'
 import { resolveCanonicalTopicAnchor } from '../topics/topic-service.js'
 import type { LarkPendingTurn } from '../types.js'
 import { resolveBatchOriginHuman, type BatchOriginHumanResolution } from './origin-human.js'
-import { confirmedReplyId, isHumanThreadMention, replayMentionIds } from './thread-participation.js'
+import { confirmedReplyId } from './confirmed-reply.js'
+import { isHumanThreadMention, replayMentionIds } from './thread-participation.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import {
   UNEXPECTED_SILENT_SENTINEL_FALLBACK,
@@ -517,12 +522,13 @@ async function handleReattachNotFound(
     })
     if (replaying) {
       for (const { activeTurn } of batchItems) {
-        if (activeTurn.topicExecution) activeTurn.topicExecution.outcome = 'handoff'
+        if (activeTurn.topicExecution) activeTurn.topicExecution.outcome = 'joined'
       }
       return
     }
   }
 
+  settleTopicBatch(batchItems, 'interrupted')
   for (const member of members) {
     host.store.deletePendingTurn(member.id)
   }
@@ -866,7 +872,7 @@ function buildRecoveredReplyPayload(input: {
 }
 
 // A shared session turn alone does not prove that two messages share a reply destination.
-function sameRecoveredReplyScope(lead: LarkPendingTurn, member: LarkPendingTurn): boolean {
+export function sameRecoveredReplyScope(lead: LarkPendingTurn, member: LarkPendingTurn): boolean {
   if (lead === member) return true
   if (
     lead.botId !== member.botId || lead.chatId !== member.chatId ||
@@ -971,6 +977,9 @@ async function sendRecoveredPart(input: RecoveredReplyInput, markdown: string, i
           return turn.messageId
         },
       })
+      if (turn.inboundMsg && !confirmedReplyId(turn.inboundMsg, receipt)) {
+        return { error: new FinalReplyError('unknown') }
+      }
       return { receipt }
     } catch (error) {
       if (!targets.survivors().length) return undefined
@@ -1188,7 +1197,7 @@ async function dispatchRecoveredStagedHandoff(input: {
   readonly peerTurns: readonly LarkPendingTurn[]
   readonly text: string
   readonly sentReply: SendLarkReplyResult | undefined
-}): Promise<'handoff' | 'stopped' | undefined> {
+}): Promise<'handoff' | 'failed' | 'unconfirmed' | undefined> {
   const { host, bot, transport, turn, peerTurns, text, sentReply } = input
   let stagedHandoff = turn.pendingHandoff
   let stagedHopIndex = turn.peerCollabHopIndex ?? 0
@@ -1199,7 +1208,7 @@ async function dispatchRecoveredStagedHandoff(input: {
     }
   }
   if (!stagedHandoff) return undefined
-  if (!bot || !turn.inboundMsg || !turn.sessionId || !host.peerCollab) return 'stopped'
+  if (!bot || !turn.inboundMsg || !turn.sessionId || !host.peerCollab) return 'failed'
 
   const recoveredBatchOrigin = resolvePersistedBatchOrigin(host, bot.id, [...peerTurns, turn])
   const handoffOriginHuman = recoveredBatchOrigin.conflict ? undefined : recoveredBatchOrigin.originHuman
@@ -1223,7 +1232,7 @@ async function dispatchRecoveredStagedHandoff(input: {
     host.ctx.logger.warn(
       `[workmate][bot=${bot.id}][msg=${turn.messageId}] recovered completed turn staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
     )
-    return 'stopped'
+    return handoffFailure(err)
   }
 }
 
@@ -1302,12 +1311,15 @@ export async function deliverRecoveredCompletedTurn(
     const outcome = await settleRecoveredTurn(host, hydrator, {
       ...input, turn, peerTurns: members.slice(0, -1), targets,
     }, execution)
-    if (execution) execution.outcome = outcome
+    if (execution) execution.outcome = outcome === 'handoff' ? outcome : persistedHandoff(survivors()) ?? outcome
+  } catch (error) {
+    if (execution) execution.outcome = persistedHandoff(survivors()) ?? 'failed'
+    throw error
   } finally {
     try {
       await cleanupRecoveredReactions(host, input)
     } finally {
-      if (execution && !survivors().length) execution.outcome = 'stopped'
+      if (execution && !survivors().length) execution.outcome = 'interrupted'
       await execution?.finish()
     }
   }
@@ -1318,7 +1330,7 @@ async function settleRecoveredTurn(
   hydrator: InboundPayloadHydrator,
   input: DeliverRecoveredCompletedTurnInput & { targets: RecoveredReplyTargets },
   execution: TopicExecution | undefined,
-): Promise<'handoff' | 'delivered' | 'stopped'> {
+): Promise<ExecutionOutcome> {
   const {
     bot, transport, turn, peerTurns = [], groupConfig, replyText, missedIntermediates = [],
     silencedByTool, silenceReason, fromHotReload = false, targets,
@@ -1344,7 +1356,7 @@ async function settleRecoveredTurn(
       ...(silenceReason ? { silenceReason } : {}),
       fromHotReload,
     })
-    return 'stopped'
+    return 'silent'
   }
 
   const effectiveGroupConfig = turn.inboundMsg?.chatType === 'group' ? groupConfig : undefined
@@ -1363,6 +1375,7 @@ async function settleRecoveredTurn(
             : {}),
           ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
           rawText: turn.inboundMsg.text,
+          localBusSynthetic: turn.inboundMsg.localBusSynthetic,
           hasImages: turn.inboundMsg.imageKeys.length > 0,
         })
       : undefined
@@ -1371,26 +1384,27 @@ async function settleRecoveredTurn(
   const delivered = targets.protectedReply || input.pageDetected
     ? await recoverPageReply(turn, reply, hydrator)
     : await deliverRecoveredTurnReplies(reply)
-  if (!delivered) return 'stopped'
+  if (!delivered) return 'interrupted'
   // A late success from the platform must not revive a stopped or recalled turn.
   const recipient = targets.survivors().at(-1)
-  if (!recipient) return 'stopped'
+  if (!recipient) return 'interrupted'
   const settled = recordRecoveredDeliveryOutcome({
     host, turn: recipient, plan, delivered, recoveredSender: senderFor(recipient), fromHotReload,
   })
-  if (!settled) return 'stopped'
+  if (!settled) return isLarkApiRejection(delivered.sendError) ? 'failed' : 'unconfirmed'
 
   await recordRecoveredTopicDelivery({
     execution, host, bot, turn: recipient, effectiveGroupConfig, sentReply: delivered.sentReply,
   })
   const remaining = targets.survivors()
   const lead = remaining.at(-1)
-  if (!lead) return 'stopped'
+  if (!lead) return 'interrupted'
   const handoff = await dispatchRecoveredStagedHandoff({
     host, bot, transport, turn: lead, peerTurns: remaining.slice(0, -1),
     text: delivered.text, sentReply: delivered.sentReply,
   })
   if (handoff) return handoff
-  return delivered.finalSent && plan.normalized && delivered.sentReply?.messageId?.trim()
-    ? 'delivered' : 'stopped'
+  if (delivered.sendError) return 'unconfirmed'
+  if (!plan.normalized || !delivered.finalSent) return 'silent'
+  return lead.inboundMsg && confirmedReplyId(lead.inboundMsg, delivered.sentReply) ? 'delivered' : 'unconfirmed'
 }

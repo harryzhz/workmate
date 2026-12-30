@@ -166,7 +166,7 @@ describe('Migration 030 & TopicRepo', () => {
     const store = new LarkBridgeStore(dir)
     try {
       const stats = store.getStorageStats()
-      expect(stats.schemaVersion).toBe(44)
+      expect(stats.schemaVersion).toBe(46)
       expect(stats.tableCounts.chat_topics).toBe(0)
       const indexes = store.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'chat_topics'")
@@ -300,7 +300,8 @@ function ownerFixture() {
   }
   const create = () => new TopicService({ ctx: createMockContext(), store, getTransport: id => transports.get(id) })
   let topics = create()
-  const msg = (bot: LarkBotConfig) => makeGroupMsg({ botId: bot.id, rootId: 'om_root_1', threadId: 'omt_thread' })
+  let source = 0
+  const msg = (bot: LarkBotConfig) => makeGroupMsg({ botId: bot.id, messageId: 'om_input_' + ++source, rootId: 'om_root_1', threadId: 'omt_thread' })
   const route = botRoutes.find(r => r.method === 'DELETE' && r.pattern === '/bots/:botId')!
   return {
     store, first, next, old, current, transports,
@@ -417,7 +418,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
     const unsub = service.onTopicChanged((e) => events.push(e))
 
     try {
-      // 1. First reply delivery -> heuristic title + DONE without closing the board entry
+      // 1. First reply delivery -> heuristic title + auto completion without closing the session
       const first = await service.recordReplyDelivery({
         bot,
         msg: makeGroupMsg(),
@@ -430,7 +431,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       })
       expect(first?.title).toBe('登录态超时问题')
       expect(first?.titleSource).toBe('heuristic')
-      expect(first?.status).toBe('active')
+      expect(first?.status).toBe('done')
       expect(mock.added.map((a) => a.emoji)).toEqual(['DONE'])
 
       // 2. LLM title upgrades heuristic
@@ -457,7 +458,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       expect(afterLateLlm?.titleSource).toBe('manual')
 
       // 5. Approval/ask-user -> waiting (OneSecond), concurrent settle -> active (OnIt)
-      service.beginExecution({ msg: makeGroupMsg(), startedAtMs: Date.now(), sessionMode: 'thread' })
+      service.beginExecution({ msg: makeGroupMsg({ messageId: 'om_followup', rootId: 'om_root_1' }), startedAtMs: Date.now(), sessionMode: 'thread' })
       const approval = { interactionId: 'approval', sessionId: 'sess_1', chatId: 'oc_team', chatType: 'group' }
       await service.markWaitingBySession({ ...approval, reason: 'approval' })
       await service.markWaitingBySession({
@@ -665,6 +666,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await deliver('om_first_receipt')
       await deliver('om_first_receipt')
       expect(read()?.turnCount).toBe(1)
+      msg = { ...msg, messageId: 'om_concurrent' }
       const older = start(1)
       const newer = start(2)
       await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
@@ -683,6 +685,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await vi.waitFor(() => expect(read()?.statusReactionEmoji).toBe('OnIt'))
       await slow.finish()
       expect(read()?.statusReactionEmoji).toBe('DONE')
+      msg = { ...msg, messageId: 'om_next_round' }
       const active = start(5)
       const interaction = { interactionId: 'approval', sessionId: 'sess_lead', chatId: msg.chatId, chatType: 'group', replyToMessageId: msg.rootId }
       await service.markWaitingBySession({ ...interaction, reason: 'approval' })
@@ -718,7 +721,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await deliver('om_reopened_receipt', next)
       next.outcome = 'delivered'
       await next.finish()
-      expect(read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', latestSessionId: 'sess_worker' })
+      expect(read()).toMatchObject({ status: 'done', statusReactionEmoji: 'DONE', latestSessionId: 'sess_worker' })
     } finally {
       service.dispose()
       store.close()
@@ -746,7 +749,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       await f.deliver(f.next, 'om_new', execution)
       execution.outcome = 'delivered'
       await execution.finish()
-      expect(f.read()).toMatchObject({ status: 'active', statusReactionEmoji: 'DONE', statusReactionBotId: f.next.id })
+      expect(f.read()).toMatchObject({ status: 'done', statusReactionEmoji: 'DONE', statusReactionBotId: f.next.id })
       expect(f.current.removed).toEqual([{ messageId: 'om_root_1', reactionId: f.current.added[0]!.reactionId }])
     } finally { f.close() }
   })
@@ -801,6 +804,7 @@ describe('TopicService lifecycle, precedence, multi-bot ownership & concurrency'
       const topic = await service.recordReplyDelivery({
         bot, msg: makeGroupMsg(), sessionMode: 'thread', sent: { messageId: 'om_ack' },
       })
+      store.topicRepo.updateStatus(topic!.chatId, topic!.topicAnchor, 'active', { reason: 'manual_reopen' })
       vi.mocked(mock.transport.removeReaction).mockRejectedValueOnce(new Error('timeout'))
       await service.syncStatusReaction(topic!)
       expect(mock.added.map((r) => r.emoji)).toEqual(['DONE'])
@@ -1050,7 +1054,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         chatType: 'group',
         chatId: 'oc_team',
         messageId: 'om_cmd_3',
-        command: { name: 'topics', args: 'active' },
+        command: { name: 'topics', args: 'done' },
         routeKey: `${bot.larkAppId}:oc_team:om_cmd_3`,
         workingDir: '/Users/demo/project',
         workspaceName: 'demo',
@@ -1062,10 +1066,10 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         },
       })
       expect(cards).toHaveLength(2)
-      expect(JSON.stringify(cards[1])).toContain('本群任务清单 · 进行中')
+      expect(JSON.stringify(cards[1])).toContain('本群任务清单 · 已完成')
       expect(JSON.stringify(cards[1])).toContain('接口延迟优化')
 
-      // /new archives binding WITHOUT marking topic DONE
+      // /new archives the binding without changing the automatic completion
       await handleSlashCommand(host, {
         bot,
         chatType: 'group',
@@ -1081,7 +1085,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
           replies.push(t)
         },
       })
-      expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.status).toBe('active')
+      expect(store.topicRepo.getTopic('oc_team', 'om_root_1')?.statusReason).toBe('auto_done')
 
       // /done closes the topic while preserving the delivered reply's DONE
       await handleSlashCommand(host, {
@@ -1441,7 +1445,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
       expect(inFlightReactionRemoved).toBe(true)
       expect(waiting?.status).toBe('waiting')
       expect(waiting?.turnCount).toBe(0)
-      expect(waiting?.title).toBe('')
+      expect(waiting?.title).toBe('排查登录态超时问题')
       expect(mock.removed).toEqual([{ messageId: 'om_turn1_root', reactionId: 'rx_inflight_onit' }])
       expect(mock.added.map((a) => a.emoji)).toEqual(['OneSecond'])
 
@@ -1691,7 +1695,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
         return
       }
       expect(saved).toMatchObject({
-        turnCount: 1, latestSessionId: 'sess_rec_1', status: 'active',
+        turnCount: 1, latestSessionId: 'sess_rec_1', status: 'done',
         statusReactionId: mock.added.at(-1)?.reactionId, statusReactionEmoji: 'DONE',
       })
       const resumed = mode === 'fresh'
@@ -1855,8 +1859,9 @@ describe('topic status across executions and interactions', () => {
         })
         await execution.finish()
       }
+      expect(f.read().status).toBe('active')
       await fresh.finish()
-      expect(f.read()).toMatchObject({ status: 'active', turnCount: closed.turnCount, latestSessionId: 'shared' })
+      expect(f.read()).toMatchObject({ status: 'unverified', turnCount: closed.turnCount, latestSessionId: 'shared' })
       expect(f.read().closedAtMs).toBeUndefined()
     } finally { f.dispose() }
   })
@@ -1885,7 +1890,7 @@ describe('topic status across executions and interactions', () => {
         await execution.finish()
       }
       const before = f.read()
-      expect(before).toMatchObject({ status: 'active', latestSessionId: 'new-1', turnCount: 2 })
+      expect(before).toMatchObject({ status: 'done', latestSessionId: 'new-1', turnCount: 2 })
       for (const [i, execution] of [old, replay, undefined].entries()) {
         await f.topics.recordReplyDelivery({
           bot: f.bot, msg: { ...f.msg, createTimeMs: cutoff - 1 }, execution,
@@ -1926,10 +1931,10 @@ describe('topic status across executions and interactions', () => {
       })
       expect(f.read()).toMatchObject({ status: 'waiting', latestSessionId: 'third' })
       await f.topics.markActiveAfterInteractionBySession(question)
-      expect(f.read().status).toBe('active')
+      expect(f.read().status).toBe('done')
       expect(f.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('waiting')
       await f.topics.markActiveAfterInteractionBySession(other)
-      expect(f.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('active')
+      expect(f.store.topicRepo.getTopic(other.chatId, other.replyToMessageId)?.status).toBe('unverified')
     } finally { f.dispose() }
   })
 

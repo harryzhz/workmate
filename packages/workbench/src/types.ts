@@ -162,6 +162,8 @@ export interface LarkPendingTurn {
   readonly startedAtMs: number
   readonly status?: PendingTurnStatus
   readonly inboundMsg?: InboundLarkMessage & {
+    /** Receipt for a dispatch already attempted outside the turn-end queue. Do not resend. */
+    readonly immediateHandoff?: 'handoff' | 'failed' | 'unconfirmed'
     /** The submitted prompt combined multiple inputs, even if only this record survives. */
     readonly mergedInput?: true
     /** A replayed supplement keeps its own admission even when all original mentions are withdrawn. */

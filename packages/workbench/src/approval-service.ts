@@ -619,6 +619,7 @@ export class FeishuApprovalService {
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
         interactionId: approvalId,
+        interrupted: settlement.status === 'timed_out' || settlement.status === 'cancelled',
         sessionId: record.view.sessionId,
         botId: record.bot.id,
         chatId: record.view.chatId,

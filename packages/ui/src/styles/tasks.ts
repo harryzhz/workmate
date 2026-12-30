@@ -42,6 +42,21 @@ export const TASKS_CSS = `
   font-weight: 550;
 }
 .fb-task-state { white-space: nowrap; }
+.fb-task-state:is([data-state='failed'], [data-state='unverified'])::before {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  margin-inline: 1px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  box-sizing: border-box;
+}
+.fb-task-state[data-state='failed']::before { content: '!'; color: var(--dsw-alias-state-error-primary); }
+.fb-task-state[data-state='unverified']::before { content: '?'; color: var(--task-muted); }
 .fb-task-state[data-state='waiting'] svg { color: var(--dsw-alias-state-warn-label); }
 .fb-task-state[data-state='done'] svg { color: var(--dsw-alias-state-success-primary); }
 .fb-task-active {
@@ -138,6 +153,13 @@ export const TASKS_CSS = `
   .fb-tasks .fb-filter-tab { padding-inline: 7px; }
 }
 @container tasks (max-width: 520px) {
+  .fb-tasks .fb-view-bar-right[data-list] { width: 100%; }
+  .fb-tasks .fb-view-bar-right[data-list] .fb-filter-tabs {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(auto-fit, minmax(min(98px, 100%), 1fr));
+  }
+  .fb-tasks .fb-filter-tab { justify-content: center; font-size: 13px; padding-inline: 4px; }
   .fb-tasks .fb-toolbar .fb-search { flex-basis: 100%; }
   .fb-tasks .fb-select-anchor { flex: 1; }
   .fb-tasks .fb-toolbar .fb-select { width: 100%; min-width: 0; max-width: 100%; padding-inline: 10px; gap: 4px; }

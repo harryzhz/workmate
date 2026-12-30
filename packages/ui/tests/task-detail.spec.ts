@@ -227,6 +227,23 @@ describe('task details', () => {
     expect(props.onRefresh).toHaveBeenCalledTimes(3)
   })
 
+  it.each([
+    ['unverified', 'history', '待核实', '缺少可靠的完成记录'],
+    ['failed', 'interrupted', '异常', '执行中断'],
+    ['failed', 'private-error', '异常', '未能正常完成'],
+    ['active', 'manual_reopen', '进行中', '手动重开'],
+    ['done', 'auto_done', '已完成', '本轮已自动完成，仍可在原话题追问'],
+    ['done', 'console_done', '已完成', '已手动结单'],
+    ['done', 'command_close', '已完成', '已手动关闭会话'],
+    ['active', 'follow_up_failed', '进行中', '待跟进，上轮异常'],
+  ] as const)('explains %s from %s while keeping manual actions available', async (status, statusReason, label, hint) => {
+    await render({ ...task, status, topic: { ...topic, status, statusReason }, approvals: [], questions: [] })
+    expect(document.body.textContent).toContain(label)
+    expect(document.body.textContent).toContain(hint)
+    expect(document.body.textContent).not.toContain('private-error')
+    expect(buttons(status === 'done' ? '重新打开' : '标记已完成')).toHaveLength(1)
+  })
+
   it('keeps diagnostics, repair and KPIs in overview without either confirmation control', async () => {
     const cockpit = {
       summary: { inbound24h: 3, replied24h: 3, activeBindings: 1, totalBots: 1, onlineBots: 1 },

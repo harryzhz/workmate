@@ -1,3 +1,4 @@
+import { reconcileTopicHistory } from './storage/topic-evidence.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LarkPlatformManager,
@@ -348,6 +349,7 @@ export class LarkBridgeManager {
       getTransport: (botId) => this.connections.getTransport(botId),
       getCleanupTransport: (bot) => this.connections.transportFor(bot),
       getExecutingTurnContext: (sessionId) => this.inbound?.getExecutingTurnContext(sessionId),
+      isRestoring: () => this.drain.phase === 'starting',
       claimActiveTurnReaction: (input) => this.inbound?.claimActiveTurnReaction(input),
       isDisposed: () => this.disposed,
     })
@@ -896,6 +898,7 @@ export class LarkBridgeManager {
     this.disposers.push(this.workspaces.install())
     this.disposers.push(this.observability.install())
     this.disposers.push(this.externalLinks.install())
+    reconcileTopicHistory(this.store.db)
     this.approvals.start()
     this.questions.start()
     this.schedules.start()
@@ -913,7 +916,6 @@ export class LarkBridgeManager {
       this.reminders.start(this.config.idleSweepIntervalMs > 0 ? 30_000 : 0)
     }
     await this.questions.reconcileDispatched()
-    this.topics.reconcileWaitingTopics()
     this.drain.setPhase('running')
     this.maintainChatTabs()
 

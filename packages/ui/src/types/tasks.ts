@@ -1,4 +1,4 @@
-import type { ChatTopicView, PendingToolApprovalView, PendingUserQuestionView, TopicStatus } from './core.js'
+import type { ChatTopicView, PendingToolApprovalView, PendingUserQuestionView, TopicCounts, TopicStatus } from './core.js'
 
 export interface TaskView {
   readonly id: string
@@ -32,7 +32,7 @@ export interface TaskQuery {
 export interface TasksPayload {
   readonly tasks: TaskView[]
   readonly selectedTask?: TaskView
-  readonly counts: Record<TopicStatus, number>
+  readonly counts: TopicCounts
   readonly waitingTotal: number
   readonly sources: { value: string; label: string }[]
   readonly bots: { id: string; name: string }[]
