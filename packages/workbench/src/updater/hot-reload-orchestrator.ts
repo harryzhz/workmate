@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { BridgeLifecycleStatus } from '../types.js'
 import {
   formatHotReloadSuccessMessage,
   getHotReloadRecoveryReport,
@@ -73,7 +74,6 @@ interface PipelineRuntime {
   readonly computeVerifiedTarballIntegrity: (tarballUrl: string) => Promise<string | undefined>
   current: PluginUpdateOperation
   drainedByUs: boolean
-  bridgeHotReloaded: boolean
   markedHotReloadSwap: boolean
   releaseClientModulesHold?: () => Promise<void>
   updateOp: (patch: Partial<PluginUpdateOperation>) => void
@@ -163,6 +163,7 @@ function createOperationPublisher(statusFile: string): (next: PluginUpdateOperat
       next.status === 'succeeded' || next.status === 'failed' || next.status === 'rolled_back'
     if (finished) {
       state.active = undefined
+      state.bridgeSwap = undefined
       state.drainAbort = undefined
       state.drainForceRequested = false
       state.last = next
@@ -227,7 +228,7 @@ export async function planUpdateTargets(
       ...(options.version ? { version: options.version } : {}),
     })
     const newer = isNewerVersion(installed.installedVersion, release.version)
-    const allowSameVersion = Boolean(options.allowMigrateLocal) || (Boolean(options.force) && targetSelector !== 'all')
+    const allowSameVersion = Boolean(options.allowMigrateLocal) || (options.force === true && targetSelector !== 'all')
     if (!newer && !allowSameVersion) continue
     planned.push({
       spec,
@@ -297,25 +298,55 @@ async function verifyPlannedTargets(
   }
 }
 
+function updateDrainReason(runtime: PipelineRuntime): string {
+  return `${runtime.force ? 'plugin_hot_update_force' : 'plugin_hot_update'}:${runtime.operationId}`
+}
+
+function checkSwapAdmission(
+  runtime: PipelineRuntime,
+  stage: 'before' | 'paused',
+  status: BridgeLifecycleStatus,
+): void {
+  const paused = stage === 'paused'
+  if (
+    !status || status.draining !== paused || status.phase !== (paused ? 'draining' : 'running') ||
+    (paused && status.drainReason !== updateDrainReason(runtime))
+  ) {
+    throw new Error('服务正在维护或热更新排空已取消，请稍后重试')
+  }
+
+  const dispatch = runtime.lifecycle.getDreamingDispatchStatus()
+  const active = status.activeDreamingCount
+  if (
+    !Number.isSafeInteger(active) || active < 0 || !Array.isArray(status.activeTurns) ||
+    !dispatch || dispatch.paused !== paused || typeof dispatch.queued !== 'boolean'
+  ) {
+    throw new Error('无法确认记忆整理和接入状态，请稍后重试')
+  }
+  if (!runtime.force && (active > 0 || dispatch.queued)) {
+    throw new Error('记忆整理正在运行或已排队，请等整理完成后重试')
+  }
+}
+
 async function prepareDrainAndPreservation(
   runtime: PipelineRuntime,
   planned: readonly PlannedUpdateTarget[],
 ): Promise<{ readonly includesBridge: boolean; readonly preservedTurns: number }> {
   const includesBridge = planned.some((p) => p.spec.id === 'workmate')
+  if (includesBridge) checkSwapAdmission(runtime, 'before', runtime.lifecycle.getLifecycleStatus())
+  // Keep intake open during profile I/O. Recheck and pause without yielding in between.
+  await prepareProfileForSwap(runtime)
+  let preservedTurns = 0
   if (includesBridge) {
-    // Briefly pause new inbound intake during self-swap so incoming Feishu events
-    // wait for the reloaded WS client rather than getting dropped mid-unload, while
-    // keeping already-running host agents alive for seamless post-reload reattach.
-    const drainReason = runtime.force
-      ? `plugin_hot_update_force:${runtime.operationId}`
-      : `plugin_hot_update:${runtime.operationId}`
-    await runtime.lifecycle.beginDrain({ reason: drainReason }).catch(() => {})
+    checkSwapAdmission(runtime, 'before', runtime.lifecycle.getLifecycleStatus())
+    // beginDrain can fail after partially pausing intake. Cleanup is scoped to this operation.
     runtime.drainedByUs = true
-  }
-
-  const postDrainStatus = runtime.lifecycle.getLifecycleStatus()
-  const preservedTurns = includesBridge ? postDrainStatus.activeTurns.length : 0
-  if (includesBridge) {
+    const paused = await runtime.lifecycle.beginDrain({
+      reason: updateDrainReason(runtime),
+      updateId: runtime.operationId,
+    })
+    checkSwapAdmission(runtime, 'paused', paused)
+    preservedTurns = paused.activeTurns.length
     runtime.updateOp({
       seamlessBridgeSwap: true,
       ...(preservedTurns > 0 ? { preservedTurns } : {}),
@@ -381,9 +412,6 @@ async function handleRemoveFailure(
     if (stillInstalled && typeof runtime.pm.setBundleEnabled === 'function') {
       const enableRes = await runtime.pm.setBundleEnabled(target.installedKey, true).catch(() => undefined)
       restored = !isFailedOrCancelledChange(enableRes)
-      if (target.spec.id === 'workmate' && enableRes?.application === 'applied') {
-        runtime.bridgeHotReloaded = true
-      }
     }
     if (!restored && !stillInstalled && target.previousSpec) {
       const previousSpec = target.previousSpec
@@ -393,28 +421,10 @@ async function handleRemoveFailure(
         true,
       )
       restored = !isFailedOrCancelledChange(reinstallRes)
-      if (target.spec.id === 'workmate' && reinstallRes?.application === 'applied') {
-        runtime.bridgeHotReloaded = true
-      }
     }
   }
 
-  runtime.finishSwapMarker(!restored)
-  await runtime.resumeDrainIfNeeded()
-  runtime.updateItem(index, {
-    status: restored ? 'rolled_back' : 'failed',
-    error: errMsg,
-    rolledBack: restored,
-  })
-  runtime.updateOp({
-    status: restored ? 'rolled_back' : 'failed',
-    failureCode: 'install_failed',
-    error: errMsg,
-    message: restored ? `${errMsg}（已自动恢复原版本并重新启用）` : errMsg,
-    finishedAtMs: Date.now(),
-    hotReloaded: false,
-    restartRequired: false,
-  })
+  await settleFailedSwap(runtime, index, restored, errMsg, '已自动恢复原版本并重新启用')
 }
 
 async function handleInstallFailure(
@@ -449,23 +459,35 @@ async function handleInstallFailure(
       true,
     )
     rolledBack = !isFailedOrCancelledChange(restoreRes)
-    if (target.spec.id === 'workmate' && restoreRes?.application === 'applied') {
-      runtime.bridgeHotReloaded = true
-    }
   }
 
-  runtime.finishSwapMarker(!rolledBack)
-  await runtime.resumeDrainIfNeeded()
-  runtime.updateItem(index, {
-    status: rolledBack ? 'rolled_back' : 'failed',
-    error: errMsg,
-    rolledBack,
-  })
+  await settleFailedSwap(runtime, index, rolledBack, errMsg, '已自动回滚到原版本')
+}
+
+async function settleFailedSwap(
+  runtime: PipelineRuntime,
+  index: number,
+  packageRestored: boolean,
+  failure: string,
+  recoveryMessage: string,
+): Promise<void> {
+  runtime.finishSwapMarker(!packageRestored)
+  let error = failure
+  let recovered = packageRestored
+  try {
+    // The host can report "applied" without replacing the already-enabled bridge.
+    await runtime.resumeDrainIfNeeded()
+  } catch (err) {
+    recovered = false
+    error += `。恢复接入失败：${err instanceof Error ? err.message : String(err)}`
+  }
+  const status = recovered ? 'rolled_back' : 'failed'
+  runtime.updateItem(index, { status, error, rolledBack: recovered })
   runtime.updateOp({
-    status: rolledBack ? 'rolled_back' : 'failed',
+    status,
     failureCode: 'install_failed',
-    error: errMsg,
-    message: rolledBack ? `${errMsg}（已自动回滚到原版本）` : errMsg,
+    error,
+    message: recovered ? `${error}（${recoveryMessage}）` : error,
     finishedAtMs: Date.now(),
     hotReloaded: false,
     restartRequired: false,
@@ -483,7 +505,7 @@ function armTargetSwapGuards(
   const lockfileBackup = readLockfileBackup(lockfilePath)
 
   if (target.spec.id === 'workmate') {
-    runtime.lifecycle.prepareHotReloadSwap?.(runtime.operationId)
+    runtime.lifecycle.prepareHotReloadSwap(runtime.operationId)
     runtime.markedHotReloadSwap = true
     runtime.releaseClientModulesHold = holdClientModulesDuringSwap(runtime.rootCtx, [
       target.installedKey,
@@ -499,6 +521,9 @@ async function swapSingleTarget(
   index: number,
   preservedTurns: number,
 ): Promise<TargetSwapOutcome> {
+  if (target.spec.id === 'workmate') {
+    checkSwapAdmission(runtime, 'paused', runtime.lifecycle.getLifecycleStatus())
+  }
   runtime.updateItem(index, { status: 'running' })
   const preserveSuffix =
     target.spec.id === 'workmate' && preservedTurns > 0
@@ -544,11 +569,7 @@ async function swapSingleTarget(
 
   const hotReloaded = installRes.application === 'applied'
   const restartRequired = installRes.application === 'restart-required'
-  if (target.spec.id === 'workmate' && hotReloaded) {
-    runtime.bridgeHotReloaded = true
-  } else if (target.spec.id === 'workmate') {
-    runtime.finishSwapMarker(false)
-  }
+  if (target.spec.id === 'workmate') runtime.finishSwapMarker(false)
 
   runtime.updateItem(index, {
     status: 'succeeded',
@@ -597,7 +618,6 @@ async function runDetachedUpdatePipeline(
 
     await verifyPlannedTargets(runtime, planned)
     const { includesBridge, preservedTurns } = await prepareDrainAndPreservation(runtime, planned)
-    await prepareProfileForSwap(runtime)
 
     let anyRestartRequired = false
     let allHotReloaded = true
@@ -621,10 +641,14 @@ async function runDetachedUpdatePipeline(
       throw stage3Err
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    let message = err instanceof Error ? err.message : String(err)
     const failureCode: PluginUpdateFailureCode =
       err instanceof TaggedUpdateError ? err.failureCode : 'unknown'
-    await runtime.resumeDrainIfNeeded()
+    try {
+      await runtime.resumeDrainIfNeeded()
+    } catch (resumeError) {
+      message += `。恢复接入失败：${resumeError instanceof Error ? resumeError.message : String(resumeError)}`
+    }
     runtime.updateOp({
       status: 'failed',
       failureCode,
@@ -662,7 +686,6 @@ function createPipelineRuntime(
     computeVerifiedTarballIntegrity: deps.computeVerifiedTarballIntegrity,
     current: initialOp,
     drainedByUs: false,
-    bridgeHotReloaded: false,
     markedHotReloadSwap: false,
     updateOp(patch) {
       runtime.current = publishOp({
@@ -678,9 +701,9 @@ function createPipelineRuntime(
       runtime.updateOp({ items: nextItems })
     },
     async resumeDrainIfNeeded() {
-      if (runtime.drainedByUs && !runtime.bridgeHotReloaded) {
+      if (runtime.drainedByUs) {
         runtime.drainedByUs = false
-        await runtime.lifecycle.cancelDrain().catch(() => {})
+        await runtime.lifecycle.cancelDrain(runtime.operationId)
       }
     },
     finishSwapMarker(disposeDetached) {
@@ -705,6 +728,7 @@ export async function orchestratePluginUpdate(
   }
   state.starting = true
 
+  const force = options.force === true
   let pm: HostPluginManagerLike
   let planned: readonly PlannedUpdateTarget[]
   let initialOp: PluginUpdateOperation
@@ -714,14 +738,14 @@ export async function orchestratePluginUpdate(
     const plan = await planUpdateTargets(deps, options)
     pm = plan.pm
     planned = plan.planned
-    initialOp = createInitialUpdateOperation(planned, plan.targetSelector, Boolean(options.force))
+    initialOp = createInitialUpdateOperation(planned, plan.targetSelector, force)
     publishOp = createOperationPublisher(deps.statusFile)
     publishOp(initialOp)
   } finally {
     state.starting = false
   }
 
-  const runtime = createPipelineRuntime(deps, pm, initialOp, publishOp, Boolean(options.force))
+  const runtime = createPipelineRuntime(deps, pm, initialOp, publishOp, force)
   void runDetachedUpdatePipeline(runtime, planned)
   return initialOp
 }

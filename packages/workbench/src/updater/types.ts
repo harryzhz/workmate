@@ -3,7 +3,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { atomicWriteTextFile } from '../atomic-fs.js'
-import type { HotReloadRecoveryReport } from '../hot-reload-handoff.js'
+import type { DreamingService } from '../dreaming-service.js'
+import type { BridgeSwapMarker, HotReloadRecoveryReport } from '../hot-reload-handoff.js'
 import type { BridgeLifecycleStatus } from '../types.js'
 
 export type ManagedPluginId = 'workmate'
@@ -197,10 +198,11 @@ export interface HostHmrLike {
 
 export interface PluginUpdateLifecycleHost {
   getLifecycleStatus(): BridgeLifecycleStatus
-  beginDrain(options?: { readonly reason?: string }): Promise<BridgeLifecycleStatus>
+  readonly getDreamingDispatchStatus: DreamingService['getDispatchStatus']
+  beginDrain(options?: { readonly reason?: string; readonly updateId?: string }): Promise<BridgeLifecycleStatus>
   waitForDrain(timeoutMs?: number, signal?: AbortSignal): Promise<BridgeLifecycleStatus>
-  cancelDrain(): Promise<BridgeLifecycleStatus>
-  prepareHotReloadSwap?(operationId: string): void
+  cancelDrain(updateId?: string): Promise<BridgeLifecycleStatus>
+  prepareHotReloadSwap(operationId: string): void
   finishHotReloadSwap?(operationId: string, options?: { readonly disposeDetached?: boolean }): void
   countActiveExternalAgents?(): number
   recordUpdateEvent?(summary: string, isError?: boolean): void
@@ -221,6 +223,8 @@ export interface PluginUpdateServiceOptions {
 export interface GlobalUpdateState {
   starting?: boolean
   active?: PluginUpdateOperation
+  /** Shared across module reloads, never written to the operation status file. */
+  bridgeSwap?: BridgeSwapMarker
   last?: PluginUpdateOperation
   drainAbort?: AbortController
   drainForceRequested?: boolean
@@ -284,6 +288,7 @@ export function resetGlobalUpdateState(): void {
   const state = getGlobalUpdateState()
   state.starting = false
   state.active = undefined
+  state.bridgeSwap = undefined
   state.last = undefined
   state.drainAbort = undefined
   state.drainForceRequested = false

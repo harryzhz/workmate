@@ -150,14 +150,19 @@ export class BotConnectionPool {
 
   constructor(private readonly host: BotConnectionPoolHost) {}
 
-  async startAllEnabled(): Promise<void> {
+  async startAllEnabled(mode: 'startup' | 'resume' = 'startup'): Promise<void> {
+    const failures: unknown[] = []
     for (const bot of this.host.store.listBots()) {
       if (!bot.enabled) continue
       await this.startBot(bot).catch((err) => {
         const message = err instanceof Error ? err.message : String(err)
         this.host.ctx.logger.error(`[workmate] failed to start bot "${bot.name}": ${message}`)
+        failures.push(err)
         this.host.store.recordEvent({ botId: bot.id, kind: 'error', summary: `启动失败：${message}` })
       })
+    }
+    if (mode === 'resume' && failures.length) {
+      throw new AggregateError(failures, `有 ${failures.length} 个连接恢复失败`)
     }
   }
 
@@ -184,21 +189,24 @@ export class BotConnectionPool {
    * entries and REST clients so in-flight turns can finish replying during drain.
    */
   async pauseAllInbound(): Promise<void> {
-    await Promise.all(
-      [...this.transports.values()].map((entry) => {
+    // A late pause must not close a transport after recovery has already started.
+    const results = await Promise.allSettled(
+      [...this.transports.values()].map(async (entry) => {
         this.chatDiscoveries.delete(entry)
         const { transport } = entry
-        return (typeof transport.pauseInbound === 'function'
-          ? transport.pauseInbound()
-          : transport.stop()
-        ).catch(() => {})
+        if (typeof transport.pauseInbound === 'function') await transport.pauseInbound()
+        else await transport.stop()
       }),
     )
+    const failed = results.filter((result) => result.status === 'rejected')
+    if (failed.length) {
+      throw new AggregateError(failed.map((result) => result.reason), `有 ${failed.length} 个连接暂停失败`)
+    }
   }
 
   /** Resumes inbound WSClient delivery for enabled bots after a cancelled drain. */
   async resumeAllInbound(): Promise<void> {
-    await this.startAllEnabled()
+    await this.startAllEnabled('resume')
   }
 
   getTransport(botId: string): LarkBotTransport | undefined {

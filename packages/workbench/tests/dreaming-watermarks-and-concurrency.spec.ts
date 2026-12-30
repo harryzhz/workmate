@@ -923,6 +923,20 @@ describe('PR-2A: Auto-Dream incremental watermarks, dual-path head+tail sampling
       const admitter: ConnectionAdmitter = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
       const handler = createLarkHttpHandler(fakeCtx, admitter, manager)
 
+      dreaming.pauseDispatch()
+      for (const wait of [false, true]) {
+        const paused = await invokeHandler(handler, {
+          method: 'POST',
+          url: '/api/workmate/bots/bot-async/dream',
+          body: { force: true, wait },
+        })
+        expect(paused.status).toBe(503)
+        expect(paused.json).toMatchObject({ ok: false, error: 'dreaming_service_unavailable' })
+      }
+      expect(dreaming.getActiveCount()).toBe(0)
+      expect(store.getDreamState('bot-async')).toBeUndefined()
+      dreaming.resumeDispatch()
+
       // 1. Default POST /bots/:id/dream -> 202 Accepted + running dreamState
       const startRes = await invokeHandler(handler, {
         method: 'POST',

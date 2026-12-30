@@ -1,6 +1,7 @@
 import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
+import { getGlobalUpdateState } from './updater/types.js'
 
 const GLOBAL_HANDOFF_KEY = Symbol.for('workmate.hot-reload-handoff')
 const CORDIS_ROOT_SYMBOL = Symbol.for('cordis.root')
@@ -34,7 +35,8 @@ function resolveHostRootContext(ctx: Context): HostRootContextLike | undefined {
   return undefined
 }
 
-interface SwapMarker {
+export interface BridgeSwapMarker {
+  readonly dataDirKey: string
   readonly operationId: string
   readonly startedAtMs: number
   readonly expiresAtMs: number
@@ -77,7 +79,7 @@ export interface HotReloadRecoveryDelta {
 }
 
 interface GlobalHotReloadHandoffState {
-  readonly activeSwaps: Map<string, SwapMarker>
+  readonly activeSwaps: Map<string, BridgeSwapMarker>
   readonly detachedHandles: Map<string, DetachedHandleEntry>
   readonly recoveryReports: Map<string, HotReloadRecoveryReport>
 }
@@ -152,25 +154,72 @@ export function markBridgeHotReloadSwap(
   operationId: string,
   ttlMs = DEFAULT_SWAP_TTL_MS,
 ): void {
-  const key = normalizeDataDirKey(dataDir)
+  registerSwap(dataDir, operationId, ttlMs)
+}
+
+function registerSwap(dataDir: string, operationId: string, ttlMs: number): BridgeSwapMarker {
   const now = Date.now()
-  getGlobalHandoffState().activeSwaps.set(key, {
+  const marker = {
+    dataDirKey: normalizeDataDirKey(dataDir),
     operationId,
     startedAtMs: now,
     expiresAtMs: now + Math.max(10_000, ttlMs),
-  })
+  }
+  getGlobalHandoffState().activeSwaps.set(marker.dataDirKey, marker)
+  return marker
 }
 
-export function isBridgeHotReloadSwapping(dataDir: string, nowMs = Date.now()): boolean {
+function isActiveUpdate(marker?: BridgeSwapMarker): boolean {
+  if (!marker?.operationId) return false
+  const { active, bridgeSwap } = getGlobalUpdateState()
+  return active?.operationId === marker.operationId && (!bridgeSwap || bridgeSwap === marker)
+}
+
+function activeBridgeSwap(key: string): BridgeSwapMarker | undefined {
+  const owned = getGlobalUpdateState().bridgeSwap
+  return owned?.dataDirKey === key && isActiveUpdate(owned) ? owned : undefined
+}
+
+function getBridgeHotReloadSwap(dataDir: string, nowMs = Date.now()): BridgeSwapMarker | undefined {
   const key = normalizeDataDirKey(dataDir)
   const state = getGlobalHandoffState()
   const marker = state.activeSwaps.get(key)
-  if (!marker) return false
-  if (nowMs >= marker.expiresAtMs) {
-    state.activeSwaps.delete(key)
-    return false
+  // The TTL only discards orphan markers. A slow install can still roll back.
+  if (marker && (nowMs < marker.expiresAtMs || isActiveUpdate(marker))) return marker
+  if (marker) state.activeSwaps.delete(key)
+
+  // An older bundle can consume the handoff before the host loads the rollback instance.
+  return activeBridgeSwap(key)
+}
+
+export function isBridgeHotReloadSwapping(dataDir: string, nowMs = Date.now()): boolean {
+  return getBridgeHotReloadSwap(dataDir, nowMs) !== undefined
+}
+
+/** Each instance may consume only the handoff it received at construction. */
+export function createBridgeSwapGuard(dataDir: string) {
+  const key = normalizeDataDirKey(dataDir)
+  // A rollback belongs to the active update, even if a later handoff replaced its marker.
+  const incoming = activeBridgeSwap(key) ?? getBridgeHotReloadSwap(dataDir)
+  return {
+    isSwapping: () => isBridgeHotReloadSwapping(dataDir) || isActiveUpdate(incoming),
+    beginUpdate(operationId: string): void {
+      getGlobalUpdateState().bridgeSwap = registerSwap(dataDir, operationId, DEFAULT_SWAP_TTL_MS)
+    },
+    finishUpdate(operationId: string): boolean {
+      const owned = activeBridgeSwap(key)
+      if (!owned || owned.operationId !== operationId || getBridgeHotReloadSwap(dataDir) !== owned) return false
+      clearBridgeHotReloadSwap(dataDir, operationId)
+      return true
+    },
+    async finishStartup(): Promise<void> {
+      // A later swap owns both the marker and any handles awaiting reattachment.
+      if (!incoming || getBridgeHotReloadSwap(dataDir) !== incoming) return
+      // A candidate finishing startup does not settle the host's entire bundle update.
+      if (incoming !== activeBridgeSwap(key)) clearBridgeHotReloadSwap(dataDir, incoming.operationId)
+      await sweepUnclaimedDetachedHandles(dataDir)
+    },
   }
-  return true
 }
 
 export function clearBridgeHotReloadSwap(dataDir: string, operationId?: string): void {

@@ -296,6 +296,7 @@ export {
 } from './cli-support.js'
 export {
   DreamingAlreadyRunningError,
+  DreamingUnavailableError,
   DreamingService,
   clearRepoDiffCache,
   type DreamCancelResult,

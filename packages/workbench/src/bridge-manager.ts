@@ -47,10 +47,8 @@ import { LarkDirectoryEnricher } from './directory-enrichment.js'
 import { DreamingService } from './dreaming-service.js'
 import { ExternalSessionLinkTracker } from './external-session-links.js'
 import {
-  clearBridgeHotReloadSwap,
+  createBridgeSwapGuard,
   getHotReloadRecoveryReport,
-  isBridgeHotReloadSwapping,
-  markBridgeHotReloadSwap,
   sweepUnclaimedDetachedHandles,
 } from './hot-reload-handoff.js'
 import { MemberIdentityService } from './identity/identity-service.js'
@@ -60,6 +58,7 @@ import { normalizeOriginHuman } from './inbound/origin-human.js'
 import { InstanceLock } from './instance-lock.js'
 import {
   BridgeDrainController,
+  runDrainActions,
   withShutdownBudget,
 } from './lifecycle/bridge-drain-controller.js'
 import { MemoryService } from './memory-service.js'
@@ -178,6 +177,7 @@ export class LarkBridgeManager {
   private readonly webOrigin: WebOriginResolver
   private readonly externalLinks: ExternalSessionLinkTracker
   private readonly drain: BridgeDrainController
+  private readonly swap: ReturnType<typeof createBridgeSwapGuard>
   private readonly shutdownController = new AbortController()
   private readonly disposers: Array<() => void> = []
   private idleTimer: ReturnType<typeof setInterval> | null = null
@@ -229,17 +229,17 @@ export class LarkBridgeManager {
         typeof this.store.countPendingTurns === 'function'
           ? this.store.countPendingTurns()
           : this.store.listPendingTurns().length,
-      pauseWorkloads: async () => {
-        this.reminders.pauseDispatch()
-        this.dreaming.pauseDispatch()
-        this.inbound.flushListenerDebounce()
-        await this.connections.pauseAllInbound()
-      },
-      resumeWorkloads: async () => {
-        this.reminders.resumeDispatch()
-        this.dreaming.resumeDispatch()
-        await this.connections.resumeAllInbound()
-      },
+      pauseWorkloads: () => runDrainActions([
+        () => this.dreaming.pauseDispatch(),
+        () => this.reminders.pauseDispatch(),
+        () => this.inbound.flushListenerDebounce(),
+        () => this.connections.pauseAllInbound(),
+      ], '多个入口暂停失败'),
+      resumeWorkloads: () => runDrainActions([
+        () => this.dreaming.resumeDispatch(),
+        () => this.reminders.resumeDispatch(),
+        () => this.connections.resumeAllInbound(),
+      ], '多个入口恢复失败'),
       recordLifecycleEvent: (summary) => {
         this.store.recordEvent({ botId: 'system', kind: 'lifecycle', summary })
       },
@@ -587,8 +587,10 @@ export class LarkBridgeManager {
       sendScheduleMessage: (input) => this.facade.sendScheduleMessage(input),
     })
 
+    this.swap = createBridgeSwapGuard(config.dataDir)
     this.dreaming = new DreamingService({
       ctx,
+      isDispatchBlocked: () => this.disposed || this.swap.isSwapping(),
       dataDir: config.dataDir,
       store,
       memory: this.memory,
@@ -716,17 +718,19 @@ export class LarkBridgeManager {
       dataDir: config.dataDir,
       lifecycle: {
         getLifecycleStatus: () => this.getLifecycleStatus(),
-        beginDrain: (opts) => this.beginDrain(opts),
+        getDreamingDispatchStatus: () => this.dreaming.getDispatchStatus(),
+        beginDrain: (opts) => this.drain.beginDrain(opts),
         waitForDrain: (timeoutMs, signal) => this.waitForDrain(timeoutMs, signal),
-        cancelDrain: () => this.cancelDrain(),
+        cancelDrain: (updateId) => this.drain.cancelDrain(updateId),
         prepareHotReloadSwap: (operationId) => {
-          markBridgeHotReloadSwap(config.dataDir, operationId)
+          this.drain.commitHotReloadSwap(operationId)
+          this.swap.beginUpdate(operationId)
         },
         finishHotReloadSwap: (operationId, opts) => {
-          clearBridgeHotReloadSwap(config.dataDir, operationId)
-          if (opts?.disposeDetached) {
-            void sweepUnclaimedDetachedHandles(config.dataDir, { forceAll: true }).catch(() => {})
-          }
+          if (!this.swap.finishUpdate(operationId) || !opts?.disposeDetached) return
+          void sweepUnclaimedDetachedHandles(config.dataDir, { forceAll: true }).catch((err) => {
+            this.ctx.logger.warn(`[workmate] failed to release detached agents: ${err instanceof Error ? err.message : String(err)}`)
+          })
         },
         countActiveExternalAgents: () => {
           try {
@@ -912,13 +916,15 @@ export class LarkBridgeManager {
         `[workmate] stale pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
       )
     })
+    if (this.disposed) return
     this.questions.resumeQueued()
     const hotReloadReport = getHotReloadRecoveryReport(this.config.dataDir, this.drain.startedAtMs - 180_000)
     if (hotReloadReport) {
       this.pluginUpdater.applyRecoveryReport(hotReloadReport)
     }
-    clearBridgeHotReloadSwap(this.config.dataDir)
-    void sweepUnclaimedDetachedHandles(this.config.dataDir).catch(() => {})
+    void this.swap.finishStartup().catch((err) => {
+      this.ctx.logger.warn(`[workmate] failed to release unclaimed agents: ${err instanceof Error ? err.message : String(err)}`)
+    })
 
     void this.schedules.refreshScheduleContextCache().catch((err) => {
       if (this.disposed || this.store.isOpen === false) return
@@ -1015,7 +1021,7 @@ export class LarkBridgeManager {
     this.drain.setPhase('stopping')
     this.disposed = true
     this.identity.dispose()
-    const preserveLiveAgents = isBridgeHotReloadSwapping(this.config.dataDir)
+    const preserveLiveAgents = this.swap.isSwapping()
     // 1. Snapshot recoverable in-flight turns to SQLite BEFORE aborting handles so
     //    no turn is prematurely failed or stripped of its Feishu reaction. During a
     //    `workmate` hot-reload swap, active host agents are kept alive for

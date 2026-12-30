@@ -66,6 +66,12 @@ interface QueuedDreamEntry {
   readonly explicitNow?: Date
 }
 
+export class DreamingUnavailableError extends Error {
+  constructor() {
+    super('记忆整理入口已暂停，请在恢复接入后重试')
+  }
+}
+
 export class DreamingAlreadyRunningError extends Error {
   readonly code = 'dreaming_already_running'
 
@@ -103,6 +109,7 @@ export interface DreamingHost {
   readonly runtimeLimiter?: RuntimeConcurrencyLimiter
   readonly shutdownSignal?: AbortSignal
   readonly onActivityChange?: () => void
+  readonly isDispatchBlocked?: () => boolean
   runTurn(
     agent: Agent,
     content: ContentBlock[],
@@ -139,6 +146,25 @@ export class DreamingService {
 
   getActiveCount(): number {
     return this.runningBots.size
+  }
+
+  /** Queue membership matters for replacement, but does not count as in-flight work during maintenance. */
+  getDispatchStatus(): { readonly paused: boolean; readonly queued: boolean } {
+    this.scope.throwIfShuttingDown('记忆整理服务正在关闭，无法确认队列状态')
+    const paused = this.isDispatchPaused()
+    const now = new Date()
+    for (const [botId, entry] of this.queuedBots) {
+      if (this.eligibleQueuedBot(botId, entry, now)) return { paused, queued: true }
+    }
+    return { paused, queued: false }
+  }
+
+  private isDispatchPaused(): boolean {
+    return this.dispatchPaused || this.host.isDispatchBlocked?.() === true
+  }
+
+  private assertDispatchOpen(): void {
+    if (this.isDispatchPaused() || this.scope.isShuttingDown()) throw new DreamingUnavailableError()
   }
 
   isBotRunning(botId: string): boolean {
@@ -188,7 +214,7 @@ export class DreamingService {
   }
 
   async tick(explicitNow?: Date): Promise<void> {
-    if (this.scope.isShuttingDown() || this.dispatchPaused) {
+    if (this.scope.isShuttingDown() || this.isDispatchPaused()) {
       return
     }
     // Always scan & enqueue due bots first (non-blocking) so staggered schedules
@@ -231,7 +257,15 @@ export class DreamingService {
     }
   }
 
-  private dequeueNextBot():
+  private eligibleQueuedBot(botId: string, entry: QueuedDreamEntry, now: Date): LarkBotConfig | undefined {
+    if (formatDateKey(now) !== entry.dateKey) return
+    const bot = this.host.store.getBot(botId)
+    if (!bot?.enabled || !bot.experimental.dreaming.enabled || this.runningBots.has(botId)) return
+    if (this.host.store.getDreamState(botId)?.lastCheckedDateKey === entry.dateKey) return
+    return bot
+  }
+
+  private peekNextBot():
     | { readonly botId: string; readonly entry: QueuedDreamEntry }
     | undefined {
     let pickedId: string | undefined
@@ -243,28 +277,23 @@ export class DreamingService {
       }
     }
     if (!pickedId || !pickedEntry) return undefined
-    this.queuedBots.delete(pickedId)
     return { botId: pickedId, entry: pickedEntry }
   }
 
   private async drainQueue(): Promise<void> {
     this.tickInFlight = true
     try {
-      while (!this.scope.isShuttingDown() && !this.dispatchPaused) {
+      while (!this.scope.isShuttingDown() && !this.isDispatchPaused()) {
         if (this.runningBots.size >= MAX_CONCURRENT_DREAMS) break
-        const next = this.dequeueNextBot()
+        const next = this.peekNextBot()
         if (!next) break
 
         const { botId, entry } = next
-        const runNow = entry.explicitNow ?? new Date()
-        if (formatDateKey(runNow) !== entry.dateKey) continue
-
-        const bot = this.host.store.getBot(botId)
-        if (!bot || !bot.enabled || !bot.experimental.dreaming.enabled) continue
-        if (this.runningBots.has(botId)) continue
-
-        const latestState = this.host.store.getDreamState(botId)
-        if (latestState?.lastCheckedDateKey === entry.dateKey) continue
+        const bot = this.eligibleQueuedBot(botId, entry, entry.explicitNow ?? new Date())
+        if (!bot) {
+          this.queuedBots.delete(botId)
+          continue
+        }
 
         try {
           await this.runForBot(botId, {
@@ -276,6 +305,8 @@ export class DreamingService {
           this.host.ctx.logger.error(
             `[workmate] dreaming tick failed for "${bot.name}": ${err instanceof Error ? err.message : String(err)}`,
           )
+          // Admission failed before taking the entry. Let the next tick retry without spinning.
+          if (this.queuedBots.has(botId)) return
         }
       }
     } finally {
@@ -284,17 +315,7 @@ export class DreamingService {
   }
 
   startForBot(botId: string, options: DreamRunOptions = {}): DreamStartResult {
-    if (this.scope.isShuttingDown()) {
-      return {
-        accepted: false,
-        alreadyRunning: false,
-        dreamState: {
-          botId,
-          status: 'idle',
-          processedSessionIds: [],
-        },
-      }
-    }
+    this.assertDispatchOpen()
     const bot = this.host.store.getBot(botId)
     if (!bot) throw new Error(`未找到智能体 "${botId}"`)
     if (this.runningBots.has(botId)) {
@@ -319,12 +340,19 @@ export class DreamingService {
     }
 
     const abortController = this.acquireBotLock(botId)
-    const runningState = this.host.store.upsertDreamState({
-      ...omitDreamLastSessionId(prev),
-      status: 'running',
-      lastCheckedDateKey: dateKey,
-      lastSummary: '正在盘点增量会话与代码库并整理记忆…',
-    })
+    let runningState: LarkDreamRunState
+    try {
+      runningState = this.host.store.upsertDreamState({
+        ...omitDreamLastSessionId(prev),
+        status: 'running',
+        lastCheckedDateKey: dateKey,
+        lastSummary: '正在盘点增量会话与代码库并整理记忆…',
+      })
+    } catch (err) {
+      this.releaseBotLock(botId, abortController)
+      throw err
+    }
+    this.queuedBots.delete(botId)
 
     const runPromise = this.executeLockedRunForBot(bot, prev, abortController, options, {
       markedRunningEarly: true,
@@ -396,22 +424,13 @@ export class DreamingService {
     botId: string,
     options: DreamRunOptions = {},
   ): Promise<LarkDreamRunState> {
-    if (this.scope.isShuttingDown()) {
-      return {
-        botId,
-        status: 'idle',
-        processedSessionIds: [],
-      }
-    }
+    this.assertDispatchOpen()
     const bot = this.host.store.getBot(botId)
     if (!bot) throw new Error(`未找到智能体 "${botId}"`)
     if (this.runningBots.has(botId)) {
       throw new DreamingAlreadyRunningError(bot.name)
     }
 
-    // Acquire lock synchronously BEFORE any `await` (including transcript preparation)
-    // to eliminate TOCTOU duplicate-run races.
-    const abortController = this.acquireBotLock(botId)
     const now = options.now ?? new Date()
     const dateKey = formatDateKey(now)
     const prev = this.host.store.getDreamState(botId) ?? {
@@ -420,6 +439,10 @@ export class DreamingService {
       processedSessionIds: [],
     }
 
+    // Acquire lock synchronously BEFORE any `await` (including transcript preparation)
+    // to eliminate TOCTOU duplicate-run races.
+    const abortController = this.acquireBotLock(botId)
+    this.queuedBots.delete(botId)
     const runPromise = this.executeLockedRunForBot(bot, prev, abortController, options, {
       markedRunningEarly: false,
       now,
@@ -433,10 +456,15 @@ export class DreamingService {
 
   private acquireBotLock(botId: string): AbortController {
     const abortController = new AbortController()
-    this.queuedBots.delete(botId)
     this.runningBots.add(botId)
     this.botAbortControllers.set(botId, abortController)
-    this.host.onActivityChange?.()
+    try {
+      this.host.onActivityChange?.()
+    } catch (err) {
+      this.runningBots.delete(botId)
+      this.botAbortControllers.delete(botId)
+      throw err
+    }
     return abortController
   }
 
