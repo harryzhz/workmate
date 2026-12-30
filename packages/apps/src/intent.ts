@@ -48,18 +48,35 @@ const review = /确认|过目|先看|看看|看下|看一|审一下|预览|试�
 const explore = /教我|带我|让我|展示|互动一下|动手|试用|试试|预览|拖一拖|点一点|\b(?:let me|try|preview|explore|play with)\b/iu
 
 function isDiscussionOrLookup(text: string) {
-  if (/^(?:如何|怎么|怎样|为何|为什么|什么是|用户说|他说|她说|示例|引用|我想知道|讲一下|说说|介绍一下)|什么意思|是什么|有何区别|是否应该|是否需要|建议吗|讨论|分析一下|聊聊|指令|命令|报错|不生效|打不开|没生成|失败原因|没反应|查日志|加载失败|有(?:没有|什么)问题|需求评审|实现原理|设计(?:思路|建议|原则|流程|规范)/u.test(text) ||
+  if (/^(?:请|先|帮我|给我|麻烦你?){0,3}(?:讲讲|讲一下|解释|说明一下|介绍一下|说说)/u.test(text) ||
+      /(?:示例|例子|原型|入口)(?:在(?:哪|什么地方)|怎么找)|(?:有什么(?:用|好处)|怎么翻译)[？?。！!]*$/u.test(text)) return true
+  if (/^(?:如何|怎么|怎样|为何|为什么|什么是|用户说|他说|她说|示例|引用|我想知道)|什么意思|是什么|有何区别|是否应该|是否需要|建议吗|讨论|分析一下|聊聊|指令|命令|报错|不生效|打不开|没生成|失败原因|没反应|查日志|加载失败|有(?:没有|什么)问题|需求评审|实现原理|设计(?:思路|建议|原则|流程|规范)/u.test(text) ||
       /^(?:(?:please|can you|could you) )?(?:what is|what are|why|how (?:do|does|to|can i)|review|explain|discuss)\b|\b(?:not working|doesn't work|commands?)\b/i.test(text)) return true
   // “How do I build a demo?” asks for instructions. “What happens if I change
   // the discount? Make it adjustable” asks to explore the underlying quantity.
   if (/(?:如何|怎么|怎样|为何|为什么)(?:能|可以|没|不|要|去|才能)?(?:做|生成|设计|开发|制作|实现|触发|打开)|\bhow to (?:make|create|design|build|open)\b/iu.test(text)) return true
-  const existing = /已有|现有|刚才|之前|上次|昨天|昨晚|今天|现在|目前|当前|已生成|已做|做好的|原来的|\b(?:existing|current|previous|yesterday|today|already)\b/iu
+  const existing = /已有|现有|刚才|之前|上次|昨天|昨晚|今天|(?:上|这|本|前)(?:个)?(?:周|星期|月|季度)|现在|目前|当前|已生成|已做|做好的|原来的|\b(?:existing|current|previous|yesterday|today|already)\b/iu
   const lookup = /查看|打开|查询|看看|看下|看一|查下|多少|几条|列出|预览|展示|\b(?:show|open|list|preview|find|how many)\b/iu
   return existing.test(text) && lookup.test(text) && !create.test(text.replace(/(?:生成|做|设计)(?:好|过)?的/g, ''))
 }
 
+// A short request can name only a gesture and its feedback, a hands-on
+// exercise, or the control and its visual target. Do not mine these from prose.
+function shortTrial(text: string) {
+  const phrase = text.replace(/^(?:请|先|让我|我想|给我){0,3}/u, '').replace(/[。！!？?]+$/u, '')
+  if (/^(?:拖动?|拖拽|滑动|拉动|调节)[\p{L}\d]{1,12}[，, ]?(?:看看?|观察)[\p{L}\d]{1,12}(?:(?:怎么|如何)变化?|的变化)$/u.test(phrase)) return true
+  if (/^(?:动手|上手|亲自)试(?:一下|试)?[\p{L}\d]{2,24}$/u.test(phrase)) {
+    return !/脚本|命令|运行|执行|开发|代码|仓库|项目|环境|配置|提交|删除|发布|安装|怎么|如何|为什么|什么|哪里|的原理$|吗$|呢$/u.test(phrase)
+  }
+  const feature = control.exec(phrase)
+  if (feature?.index === 0 && /^的?[\p{L}\d]{0,10}(?:图表?|看板|漏斗|列表|表格|日历|时间线|地图)$/u.test(phrase.slice(feature[0].length))) return true
+  const widget = artifact.exec(phrase)
+  return widget?.index === 0 && /^上?直接(?:混色|调色|调参|试算|点选|拖动|切换|下钻)$/u.test(phrase.slice(widget[0].length))
+}
+
 function wantsPrototype(text: string) {
   if (isDiscussionOrLookup(text)) return false
+  if (shortTrial(text)) return true
   if (/^(?:交互演示|交互探索|原型|可交互演示|interactive demo|prototype)[：:]\s*\S/iu.test(text)) return true
   // A hands-on trial can be a direct request without a named UI or artifact.
   if (/点点看|点着试|(?:让我|我想|我要|先)(?:直接|自己)?(?:拖拽|拖动|点一点)|\b(?:mock up|let me click through)\b/iu.test(text)) return true
