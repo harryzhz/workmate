@@ -55,6 +55,53 @@ export function topicStatusTag(status: TopicStatus) {
   return <Tag tone="info">进行中</Tag>
 }
 
+export function topicActionTarget(topic: ChatTopicView) {
+  return { chatId: topic.chatId, topicAnchor: topic.topicAnchor, botId: topic.ownerBotId }
+}
+
+export function TopicTitleEditor({
+  editingTitle,
+  isBusy,
+  onEditingTitleChange,
+  onSubmitRename,
+  onCancelRename,
+}: {
+  readonly editingTitle: string
+  readonly isBusy: boolean
+  readonly onEditingTitleChange: (title: string) => void
+  readonly onSubmitRename: () => void
+  readonly onCancelRename: () => void
+}) {
+  return (
+    <div className="fb-topic-rename-row">
+      <input
+        aria-label="话题标题"
+        className="fb-topic-rename-input"
+        value={editingTitle}
+        autoFocus
+        disabled={isBusy}
+        onChange={(e) => onEditingTitleChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            onSubmitRename()
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            onCancelRename()
+          }
+        }}
+      />
+      <Button size="sm" variant="outline" disabled={isBusy} onClick={onSubmitRename}>
+        保存
+      </Button>
+      <Button size="sm" variant="ghost" disabled={isBusy} onClick={onCancelRename}>
+        取消
+      </Button>
+    </div>
+  )
+}
+
 function TopicListRow({
   topic,
   isEditing,
@@ -89,30 +136,13 @@ function TopicListRow({
     <div className="fb-item">
       <div className="fb-item-main">
         {isEditing ? (
-          <div className="fb-topic-rename-row">
-            <input
-              className="fb-topic-rename-input"
-              value={editingTitle}
-              autoFocus
-              disabled={isBusy}
-              onChange={(e) => onEditingTitleChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  onSubmitRename()
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  onCancelRename()
-                }
-              }}
-            />
-            <Button size="sm" variant="outline" disabled={isBusy} onClick={onSubmitRename}>
-              保存
-            </Button>
-            <Button size="sm" variant="ghost" disabled={isBusy} onClick={onCancelRename}>
-              取消
-            </Button>
-          </div>
+          <TopicTitleEditor
+            editingTitle={editingTitle}
+            isBusy={isBusy}
+            onEditingTitleChange={onEditingTitleChange}
+            onSubmitRename={onSubmitRename}
+            onCancelRename={onCancelRename}
+          />
         ) : (
           <div className="fb-item-title">
             <span title={topic.title || '未命名话题'}>{topic.title || '未命名话题'}</span>
@@ -206,12 +236,7 @@ export function TopicsListPanel({
     }
     setBusyKey(key)
     try {
-      await bridgeApi.renameTopic({
-        chatId: topic.chatId,
-        topicAnchor: topic.topicAnchor,
-        title: clean,
-        botId: topic.ownerBotId,
-      })
+      await bridgeApi.renameTopic({ ...topicActionTarget(topic), title: clean })
       setEditingKey(null)
       await fetchBridgeTopics(true)
       onToast?.('已更新话题标题', true)
@@ -227,12 +252,7 @@ export function TopicsListPanel({
     const nextStatus = topic.status === 'done' ? 'active' : 'done'
     setBusyKey(key)
     try {
-      await bridgeApi.setTopicStatus({
-        chatId: topic.chatId,
-        topicAnchor: topic.topicAnchor,
-        status: nextStatus,
-        botId: topic.ownerBotId,
-      })
+      await bridgeApi.setTopicStatus({ ...topicActionTarget(topic), status: nextStatus })
       await fetchBridgeTopics(true)
       onToast?.(nextStatus === 'done' ? '已标记话题为已完成' : '已重新开启话题', true)
     } catch (err) {

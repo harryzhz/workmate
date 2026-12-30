@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 
 import {
   Button,
   IconAlarmClockOutlineRegular,
+  IconChecklistOutlineRegular,
   IconDatabaseOutlineRegular,
   IconGaugeOutlineRegular,
   IconNewChatOutlineRegular,
@@ -33,6 +34,7 @@ import {
 } from './components/PluginUpdateDialog.js'
 import { ReminderEditDialog } from './components/ReminderEditDialog.js'
 import { ScheduleEditorDialog, type ScheduleEditorRequest } from './components/ScheduleEditorDialog.js'
+import { TaskBadge } from './components/TaskBadge.js'
 import { TeamConfigDialog, type TeamConfigDialogTarget } from './components/TeamConfigDialog.js'
 import {
   installDshHostCompat,
@@ -53,6 +55,8 @@ import {
   fetchBridgeCollabTeams,
   fetchBridgeDreamSessions,
   fetchBridgeGroups,
+  fetchBridgePluginUpdates,
+  fetchBridgeRuntimes,
   fetchBridgeSchedulesAndReminders,
   useBridgeData,
 } from './state.js'
@@ -69,18 +73,21 @@ import { GroupsView } from './views/GroupsView.js'
 import { MemoryView, prefetchMemories } from './views/MemoryView.js'
 import { ObservabilityView } from './views/ObservabilityView.js'
 import { SchedulesView, type AutomationKind } from './views/SchedulesView.js'
+import { TasksView } from './views/TasksView.js'
 import { SessionsView, type SessionsNavIntent } from './views/SessionsView.js'
 
 export const COCKPIT_PANEL_ID = 'workmate-cockpit'
 export const WORKBENCH_PANEL_ID = 'workmate-workbench'
 export const AUTOMATION_PANEL_ID = 'schedules'
 export const MEMORY_PANEL_ID = 'workmate-memory'
+export const TASKS_PANEL_ID = 'workmate-tasks'
 
 export type WorkmatePanelId =
   | typeof COCKPIT_PANEL_ID
   | typeof WORKBENCH_PANEL_ID
   | typeof AUTOMATION_PANEL_ID
   | typeof MEMORY_PANEL_ID
+  | typeof TASKS_PANEL_ID
 
 type WorkbenchTab = 'bots' | 'groups' | 'sessions'
 
@@ -132,6 +139,7 @@ const VALID_PANELS = new Set<WorkmatePanelId>([
   WORKBENCH_PANEL_ID,
   AUTOMATION_PANEL_ID,
   MEMORY_PANEL_ID,
+  TASKS_PANEL_ID,
 ])
 
 function normalizeRestoredTab(raw: string | undefined): WorkbenchTab | undefined {
@@ -144,12 +152,13 @@ function normalizeRestoredPanel(raw: string | undefined, tab?: string): Workmate
   if (tab === 'cockpit') return COCKPIT_PANEL_ID
   if (tab === 'schedules') return AUTOMATION_PANEL_ID
   if (tab === 'memory') return MEMORY_PANEL_ID
+  if (tab === 'tasks') return TASKS_PANEL_ID
   if (tab && VALID_WORKBENCH_TABS.has(tab as WorkbenchTab)) return WORKBENCH_PANEL_ID
   return WORKBENCH_PANEL_ID
 }
 
 function usePendingSelfReloadNotice(
-  data: ReturnType<typeof useBridgeData>,
+  refresh: () => Promise<void>,
   setToast: (toast: { text: string; ok: boolean } | null) => void,
 ) {
   useEffect(() => {
@@ -177,9 +186,9 @@ function usePendingSelfReloadNotice(
             if (!activeStates.has(op.status)) {
               setToast({ text: op.message, ok: op.status === 'succeeded' })
               await Promise.all([
-                data.refresh(),
-                data.refreshRuntimes(),
-                data.refreshPluginUpdates({ check: true }),
+                refresh(),
+                fetchBridgeRuntimes(true),
+                fetchBridgePluginUpdates({ check: true }),
               ])
               return
             }
@@ -191,7 +200,7 @@ function usePendingSelfReloadNotice(
       }
       if (!cancelled && lastOp?.message) {
         setToast({ text: lastOp.message, ok: lastOp.status === 'succeeded' })
-        await data.refreshPluginUpdates({ check: true })
+        await fetchBridgePluginUpdates({ check: true })
       }
     })()
     return () => {
@@ -244,7 +253,7 @@ function WorkmateCockpitPage() {
     return () => window.clearTimeout(timer)
   }, [data.cockpit, data.bots])
 
-  usePendingSelfReloadNotice(data, setToast)
+  usePendingSelfReloadNotice(data.refresh, setToast)
 
   return (
     <div className="fb-page">
@@ -328,7 +337,7 @@ function WorkmateWorkbenchPage() {
     return () => window.clearTimeout(timer)
   }, [data.auth, data.bots])
 
-  usePendingSelfReloadNotice(data, setToast)
+  usePendingSelfReloadNotice(data.refresh, setToast)
 
   const act = async (task: () => Promise<unknown>, success?: string) => {
     try {
@@ -878,7 +887,7 @@ function WorkmateAutomationPage() {
     }
   }, [])
 
-  usePendingSelfReloadNotice(data, setToast)
+  usePendingSelfReloadNotice(data.refresh, setToast)
 
   const act = async (task: () => Promise<unknown>, success?: string) => {
     try {
@@ -1036,6 +1045,32 @@ function WorkmateAutomationPage() {
   )
 }
 
+function WorkmateTasksPage() {
+  const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null)
+  const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    currentMountedPanel = TASKS_PANEL_ID
+    return () => {
+      if (currentMountedPanel === TASKS_PANEL_ID) currentMountedPanel = undefined
+    }
+  }, [])
+  usePendingSelfReloadNotice(async () => setRevision((value) => value + 1), setToast)
+  return (
+    <div className="fb-page">
+      <div className="fb-container">
+        <TasksView
+          revision={revision}
+          onOpenSession={(id) => handleOpenSessionWithToast(id, setToast)}
+          onToast={(text, ok = true) => setToast({ text, ok })}
+        />
+      </div>
+      {toast && (
+        <Toast key={toast.text} text={toast.text} tone={toast.ok ? 'success' : undefined} onDone={() => setToast(null)} />
+      )}
+    </div>
+  )
+}
+
 function WorkmateMemoryPage() {
   const data = useBridgeData({ scope: 'memory' })
   const [memoryDialog, setMemoryDialog] = useState<MemoryDialogRequest | null>(null)
@@ -1052,7 +1087,7 @@ function WorkmateMemoryPage() {
     }
   }, [])
 
-  usePendingSelfReloadNotice(data, setToast)
+  usePendingSelfReloadNotice(data.refresh, setToast)
 
   return (
     <div className="fb-page">
@@ -1521,7 +1556,8 @@ export function apply(ctx: ClientContext): void {
   //   2. 观测枢 (order -20, 概览 / 洞察 / 监控)
   //   3. 自动化 (id: 'schedules', order 10, priority -1 shadowing DSH built-in schedule panel)
   //   4. 记忆库 (order 20, placed below 自动化)
-  //   5. 插件 (repositioned to order 30, below 记忆库)
+  //   5. 任务 (order 25)
+  //   6. 插件 (repositioned to order 30)
   ctx.slots.inject('main', () =>
     ctx.slots.register({ name: 'main', key: WORKBENCH_PANEL_ID }, WorkmateWorkbenchPage),
   )
@@ -1560,6 +1596,19 @@ export function apply(ctx: ClientContext): void {
       { name: 'sidebar.panellist', id: MEMORY_PANEL_ID, order: 20, label: '记忆库' },
       MemorySidebarIcon,
     ),
+  )
+
+  ctx.slots.inject('main', () =>
+    ctx.slots.register({ name: 'main', key: TASKS_PANEL_ID }, WorkmateTasksPage),
+  )
+  ctx.slots.inject('sidebar.panellist', () =>
+    ctx.slots.register(
+      { name: 'sidebar.panellist', id: TASKS_PANEL_ID, order: 25, label: '任务' },
+      IconChecklistOutlineRegular,
+    ),
+  )
+  ctx.slots.inject('sidebar.panellist.trailing', () =>
+    ctx.slots.register({ name: 'sidebar.panellist.trailing', id: TASKS_PANEL_ID }, TaskBadge),
   )
 
   // Preserve current panel & active workbench tab when this client bundle is replaced in-place by HMR.

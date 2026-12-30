@@ -12,10 +12,12 @@ const healthHandler: LarkRouteDefinition['handler'] = ({ manager, auth }) => {
   })
 }
 
-const cockpitHandler: LarkRouteDefinition['handler'] = ({ manager }) => {
+const cockpitHandler: LarkRouteDefinition['handler'] = ({ manager, url }) => {
   const statuses = manager.listBotStatuses()
   const cockpit = manager.store.buildCockpit(statuses, (sid) => manager.sessionWebUrl(sid))
   const alerts = manager.getDiagnostics?.().alerts ?? []
+  // The workbench handles confirmations in Tasks. Preserve the existing CLI response.
+  if (url.searchParams.get('includePending') === '0') return ok({ ok: true, ...cockpit, alerts })
   const pendingApprovals = manager.approvals?.listPending?.() ?? []
   const pendingQuestions = manager.questions?.listPending?.() ?? []
   return ok({ ok: true, ...cockpit, alerts, pendingApprovals, pendingQuestions })

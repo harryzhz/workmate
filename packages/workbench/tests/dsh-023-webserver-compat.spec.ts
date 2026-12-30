@@ -321,12 +321,13 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
 
     try {
       // 1. Routes must explicitly declare auth: 'anonymous' for DSH 0.2.3-alpha.2+
-      expect(host.webServer.register).toHaveBeenCalledTimes(3)
+      expect(host.webServer.register).toHaveBeenCalledTimes(4)
       expect(host.routes[0]?.path).toBe('/api/workmate')
       expect(host.routes[0]?.auth).toBe('anonymous')
       expect(host.routes[1]?.path).toBe('/workmate/chat-board')
       expect(host.routes[1]?.auth).toBe('anonymous')
-      expect(host.routes[2]).toMatchObject({ path: '/workmate-live', kind: 'exact', auth: 'anonymous' })
+      expect(host.routes[2]).toMatchObject({ path: '/workmate/tasks', kind: 'exact', auth: 'anonymous' })
+      expect(host.routes[3]).toMatchObject({ path: '/workmate-live', kind: 'exact', auth: 'anonymous' })
       const shell = await host.dispatchHttp({ url: '/workmate-live', headers: { host: '127.0.0.1:54321' } })
       expect(shell.status).toBe(200)
       expect(shell.body).toContain('<title>WorkMate 交互页</title>')
@@ -467,6 +468,29 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
       expect(sameOriginPost.headers.location).toBe('/?token=alpha2-secret-token')
     } finally {
       await host.dispose()
+    }
+  })
+
+  it('does not publish a guessed URL to a group tab before the Web listener binds', async () => {
+    const dir = makeTempDir()
+    const store = new LarkBridgeStore(dir)
+    const origin = 'https://tasks.example.com'
+    const host = createSimulatedDsh023Host({ origin })
+    const manager = new LarkBridgeManager(host.ctx, {
+      dataDir: dir, publicBaseUrl: '', idleSweepIntervalMs: 0, maxAuditEvents: 50,
+      autoInstallCliAndSkill: false, enableInstanceLock: false,
+    }, store)
+    try {
+      // Even an advertised URL from the host must wait for a bound listener.
+      expect(manager.getAdvertisedWebOrigin()).toBe(origin)
+      const unbound = await manager.topicBoard.syncChatTab('oc_demo', 'bot-demo')
+      expect(unbound).toMatchObject({ ok: false, code: 'loopback_origin' })
+      manager.bindLiveWebOrigin(origin, host.connection, host.webServer)
+      const bound = await manager.topicBoard.syncChatTab('oc_demo', 'bot-demo')
+      expect(bound).toMatchObject({ ok: false, code: 'transport_offline' })
+    } finally {
+      await manager.stop()
+      store.close()
     }
   })
 

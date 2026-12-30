@@ -3,6 +3,7 @@ import {
   buildFeishuThreadAppLink,
   buildLiveTopicBoardCard,
   describeLarkApiError,
+  isGroupEnabled,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
   resolveEffectiveTopicChatTabEnabled,
@@ -24,7 +25,7 @@ import type { ChatTopicBoardRecord, TopicBoardPinnedMode } from '../storage/topi
 import type { ChatTopicRecord } from '../storage/topic-repo.js'
 import type { LarkBridgeStore } from '../store.js'
 import { inspectChatTopicSurfaceState } from './topic-surface-state.js'
-import { BOARD_TICKET_DOMAIN } from './topic-board-viewer.js'
+import { BOARD_TICKET_DOMAIN, WORKMATE_CHAT_BOARD_PATH, WORKMATE_CHAT_TASKS_PATH } from './topic-board-viewer.js'
 import type { TopicChangeEvent, TopicService } from './topic-service.js'
 
 export const DEFAULT_BOARD_DEBOUNCE_MS = 2_000
@@ -142,17 +143,13 @@ function parseTopicBoardActionValue(value: Record<string, unknown>): ParsedBoard
   }
 }
 
-function tabMatchesChatBoard(tab: LarkChatTab, chatId: string): boolean {
+function tabMatchesChatBoard(tab: LarkChatTab, chatId: string, origin: string, storedUrl?: string): boolean {
   if (tab.tabType !== 'url' || !tab.url) return false
-  try {
-    const parsed = new URL(tab.url)
-    return parsed.pathname.endsWith('/workmate/chat-board') && parsed.searchParams.get('chat') === chatId
-  } catch {
-    return (
-      tab.url.includes('/workmate/chat-board') &&
-      (tab.url.includes(`chat=${encodeURIComponent(chatId)}`) || tab.url.includes(`chat=${chatId}`))
-    )
-  }
+  const parsed = URL.parse(tab.url)
+  return Boolean(parsed && !parsed.username && !parsed.password &&
+    (parsed.origin === URL.parse(origin)?.origin || (storedUrl && parsed.origin === URL.parse(storedUrl)?.origin)) &&
+    (parsed.pathname === WORKMATE_CHAT_BOARD_PATH || parsed.pathname === WORKMATE_CHAT_TASKS_PATH) &&
+    parsed.searchParams.get('chat') === chatId)
 }
 
 /**
@@ -172,6 +169,8 @@ export class TopicBoardService {
   >()
   private readonly unsubscribeTopicChanges: () => void
   private disposed = false
+  private tabCheckInFlight = false
+  private nextTabCheckAtMs = 0
 
   constructor(private readonly host: TopicBoardServiceHost) {
     this.unsubscribeTopicChanges = this.host.topics.onTopicChanged((event) => {
@@ -565,7 +564,7 @@ export class TopicBoardService {
     if (!result.ok) return result
     const interrupted = this.interruptedWrite(writer)
     if (interrupted) return interrupted
-    await this.maybeRefreshExpiringChatTab(chatId, ownerBot, ownerGroup, result.board, nowMs)
+    await this.maybeRefreshChatTab(chatId, ownerBot, result.board, nowMs)
     return this.interruptedWrite(writer) ?? result
   }
 
@@ -602,6 +601,7 @@ export class TopicBoardService {
       return false
     }
     if (
+      existingParsed.username || existingParsed.password ||
       existingParsed.origin !== targetParsed.origin ||
       existingParsed.pathname !== targetParsed.pathname ||
       existingParsed.searchParams.get('chat') !== chatId
@@ -616,23 +616,65 @@ export class TopicBoardService {
     return this.verifyExistingBoardTicket(chatId, ticket, nowMs)
   }
 
-  private async maybeRefreshExpiringChatTab(
+  private taskTabUrl(origin: string, chatId: string): string | undefined {
+    // Pin cards keep their existing URL. Only tabs move to the task page.
+    const boardUrl = this.host.buildPublicBoardUrl(origin, chatId)
+    if (!boardUrl) return undefined
+    const url = new URL(boardUrl)
+    url.pathname = WORKMATE_CHAT_TASKS_PATH
+    return url.href
+  }
+
+  private tabEnabled(bot: LarkBotConfig, chatId: string): boolean {
+    const group = this.loadEffectiveGroup(bot.id, chatId)
+    return bot.enabled && this.host.store.isBotInChat(bot.id, chatId) &&
+      isGroupEnabled(bot, group) && resolveEffectiveTopicChatTabEnabled(bot, group)
+  }
+
+  /** Check persisted tabs independently of Pin card activity, including tab-only groups. */
+  async maintainChatTabs(reason: 'periodic' | 'ready' = 'periodic'): Promise<void> {
+    if (this.isInactive() || this.tabCheckInFlight) return
+    if (reason === 'periodic' && this.nowMs() < this.nextTabCheckAtMs) return
+    const origin = this.host.getAdvertisedWebOrigin().trim()
+    if (!origin || isLoopbackOrigin(origin)) return
+    this.tabCheckInFlight = true
+    try {
+      const { store } = this.host
+      for (const board of store.topicBoardRepo.listBoards()) {
+        if (this.isInactive()) return
+        if (!board.chatTabId && !board.chatTabUrl) continue
+        const { chatId, botId } = board
+        await this.enqueueChatTask(chatId, botId, async ownerId => {
+          if (this.isInactive()) return
+          const bot = store.getBot(ownerId)
+          if (bot && this.host.getTransport(ownerId)) {
+            await this.maybeRefreshChatTab(chatId, bot, store.topicBoardRepo.getBoard(chatId), this.nowMs())
+          }
+        })
+      }
+    } finally {
+      this.nextTabCheckAtMs = this.nowMs() + 12 * 60 * 60_000
+      this.tabCheckInFlight = false
+    }
+  }
+
+  private async maybeRefreshChatTab(
     chatId: string,
     ownerBot: LarkBotConfig,
-    ownerGroup: LarkGroupConfig | undefined,
     board: ChatTopicBoardRecord | undefined,
     nowMs: number,
   ): Promise<void> {
     if (!board?.chatTabId && !board?.chatTabUrl) return
-    if (!resolveEffectiveTopicChatTabEnabled(ownerBot, ownerGroup)) return
+    if (!this.tabEnabled(ownerBot, chatId)) return
     const origin = this.host.getAdvertisedWebOrigin().trim()
     if (!origin || isLoopbackOrigin(origin)) return
-    const freshTarget = this.host.buildPublicBoardUrl(origin, chatId)
+    const freshTarget = this.taskTabUrl(origin, chatId)
     if (!freshTarget) return
     if (this.isBoardTabUrlFresh(board.chatTabUrl, freshTarget, chatId, nowMs)) return
     try {
-      // Runs inside the per-chat serialized queue of `performSyncBoard` (never re-enqueues).
-      await this.performSyncChatTab(chatId, ownerBot.id)
+      // Already in this chat's queue. A removed tab must never be recreated by maintenance.
+      const result = await this.performSyncChatTab(chatId, ownerBot.id, 'existing')
+      if (!result.ok) this.host.ctx.logger?.warn?.('[workmate][topic-board] 群任务标签页更新失败，请检查群配置')
     } catch (err) {
       // Non-critical background tab renewal: never fail the primary board card sync.
       this.host.ctx.logger?.warn?.(
@@ -858,7 +900,7 @@ export class TopicBoardService {
 
   /**
    * Idempotently creates or updates the group's Feishu Chat Tab pointing to
-   * `/workmate/chat-board?chat=<chatId>&ticket=<hmac>`. Refuses loopback origins.
+   * `/workmate/tasks?chat=<chatId>&ticket=<hmac>`. Refuses loopback origins.
    */
   syncChatTab(rawChatId: string, fallbackBotId: string): Promise<TopicChatTabSyncResult> {
     const chatId = rawChatId.trim()
@@ -869,6 +911,7 @@ export class TopicBoardService {
   private async performSyncChatTab(
     chatId: string,
     fallbackBotId: string,
+    mode: 'sync' | 'existing' = 'sync',
   ): Promise<TopicChatTabSyncResult> {
     const ownerBotId = this.resolveTopicOwnerBotId(chatId, fallbackBotId)
     const nowMs = this.nowMs()
@@ -880,7 +923,7 @@ export class TopicBoardService {
       return { ok: false, code: 'loopback_origin', error }
     }
 
-    const url = this.host.buildPublicBoardUrl(origin, chatId)
+    const url = this.taskTabUrl(origin, chatId)
     if (!url) {
       const error = '无法生成只读任务看板链接，请检查服务访问地址配置。'
       this.host.store.topicBoardRepo.saveTabResult({ chatId, botId: ownerBotId, lastError: error, updatedAtMs: nowMs })
@@ -900,14 +943,15 @@ export class TopicBoardService {
       const tabs = await transport.listChatTabs(chatId)
       const blocked = this.interruptedWrite(writer)
       if (blocked) return blocked
-      const matched =
-        (existingBoard?.chatTabId
-          ? tabs.find((t) => t.tabId === existingBoard.chatTabId)
-          : undefined) ?? tabs.find((t) => tabMatchesChatBoard(t, chatId))
+      const matches = (tab: LarkChatTab) => tabMatchesChatBoard(tab, chatId, origin, existingBoard?.chatTabUrl)
+      const matched = tabs.find(t => t.tabId === existingBoard?.chatTabId && matches(t)) ?? tabs.find(matches)
+      if (mode === 'existing') {
+        const bot = this.host.store.getBot(ownerBotId)
+        if (!matched || !bot || !this.tabEnabled(bot, chatId)) return { ok: true, action: 'unchanged' }
+      }
 
       if (
         matched &&
-        matched.tabName === DEFAULT_CHAT_TAB_NAME &&
         this.isBoardTabUrlFresh(matched.url, url, chatId, nowMs)
       ) {
         const preservedUrl = matched.url || url
@@ -931,7 +975,7 @@ export class TopicBoardService {
       if (matched) {
         const updatedTab = await transport.updateChatTab(chatId, {
           tabId: matched.tabId,
-          tabName: DEFAULT_CHAT_TAB_NAME,
+          tabName: matched.tabName || DEFAULT_CHAT_TAB_NAME,
           url,
         })
         const finalTabId = updatedTab?.tabId ?? matched.tabId
@@ -998,7 +1042,8 @@ export class TopicBoardService {
           let tabId = existing?.chatTabId
           if (!tabId) {
             const tabs = await transport.listChatTabs(chatId)
-            tabId = tabs.find((t) => tabMatchesChatBoard(t, chatId))?.tabId
+            const origin = this.host.getAdvertisedWebOrigin()
+            tabId = tabs.find(t => tabMatchesChatBoard(t, chatId, origin, existing?.chatTabUrl))?.tabId
           }
           if (tabId) {
             const writer = { chatId, botId: previous && existing ? existing.botId : ownerBotId, transport }

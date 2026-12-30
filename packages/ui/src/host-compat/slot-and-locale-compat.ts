@@ -101,8 +101,8 @@ export function installScheduleLocaleCompat(ctx: DshHostCompatContextLike): void
 }
 
 /**
- * Keep built-in "插件" (`id: 'plugins'`, default `order: 0`) positioned below "记忆库" (`order: 20`).
- * Target top-level sidebar order: 控制台 (-30) -> 观测枢 (-20) -> 自动化 (10) -> 记忆库 (20) -> 插件 (30).
+ * Keep built-in "插件" (`id: 'plugins'`, default `order: 0`) positioned below "任务" (`order: 25`).
+ * Target top-level sidebar order: 控制台 (-30) -> 观测枢 (-20) -> 自动化 (10) -> 记忆库 (20) -> 任务 (25) -> 插件 (30).
  */
 export function repositionPluginsSidebarEntry(ctx: DshHostCompatContextLike): boolean {
   try {

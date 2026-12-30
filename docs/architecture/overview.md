@@ -24,7 +24,7 @@ flowchart LR
 | --- | --- |
 | `packages/channels/lark` | 纯 TS 飞书多智能体长连接、SDK 脱敏日志与错误码翻译（`lark-logger`）、开放平台与 OAuth 认证、群路由、`<system_reminder>` / `<user_message>` 合成、监听规则、代答协作、卡片与实验性 Dreaming / 主动工作协议层（**零 DSH 依赖**） |
 | `packages/workbench` | 薄 DSH Host 插件：模块化编排（`LarkBridgeManager` 协调 `BotConnectionPool` / `SessionCoordinator` & `SessionActor` / `InboundPipeline` / `AgentToolFacade` / `FeishuApprovalService` / `FeishuAskUserService` / `SessionTitleGuard` / `InstanceLock` / `SplitBrainDetector` / `Diagnostics`）、基于 Node/Electron 原生 `node:sqlite` WAL 的分层仓储与自动迁移引擎（`storage/*`）、Dreaming 离线记忆整理、一次性智能提醒、飞书交互式高危操作审批与 AskUser 提问闭环、本地目录浏览、运行时目录聚合、工作区与过期会话归档、定时任务群通知、斜杠命令及 Web / Desktop RPC / CLI 鉴权 API |
-| `packages/ui` | DSH Client 插件：基于 `@deepseek-ai/dsh-client-ui-primitives` 原生组件构建的概览、智能体、群聊、自动化（定时任务 + 提醒事项）与会话管理界面及悬浮配置窗 |
+| `packages/ui` | DSH Client 插件：基于 `@deepseek-ai/dsh-client-ui-primitives` 原生组件构建的概览、智能体、群聊、自动化（定时任务 + 提醒事项）、任务与会话管理界面及悬浮配置窗 |
 | `packages/cli` | 统一对外 CLI（`workmate`）：服务生命周期管理（`start/stop/restart/status/logs/open`）、旧版数据迁移与切换（`migrate/cutover`）、全量控制台管理命令（`bot`/`group`/`team`/`auth`/`identity`/`runtime`/`session`/`template`/`prompt`/`fs`/`ops` 及完整 `memory`/`schedule`/`reminder`/`approval`/`ask`/`lifecycle`/`plugin` 子命令）与全部数字伙伴协作/运维命令 |
 | 根包 `@harryzhz/workmate` | `package.json` + `cordis.patch.yml` + `scripts/prepare-root.mjs`，面向 DSH Desktop / Web「添加插件」发布的零侵入独立双端 Bundle（整合 Host + Client UI + `workmate` CLI + Skill，支持 GitHub 仓库直装 / Release `.tgz` / 本地目录安装） |
 | `skills/workmate` | 配套 `workmate` Agent 技能（`SKILL.md`），自动同步至 `~/.agents/skills/workmate/` 并按已启用外部运行时声明的 `skillDirs` 同步至专属目录（如 Claude Code 的 `~/.claude/skills/workmate` / `$CLAUDE_CONFIG_DIR/skills/workmate`） |
@@ -58,6 +58,9 @@ flowchart LR
   - 面向 `@deepseek-ai/dsh@0.2.2-rc.5` 与 `0.2.3-alpha.2+` 的自定义 HTTP 路由（`/api/workmate/*`）在注册时显式声明 `auth: 'anonymous'`（保留外层 Host/Origin 防重绑定校验，避免 `0.2.3-alpha.2+` 默认 `required` 策略拦截 CLI Bearer / Operator Token），并在插件内显式执行受限 CLI / Operator Bearer Token 或 `ctx.connection.admit(req)` 的 fail-closed 鉴权；跨站顶层导航（`/open`、`/console-login` 的 `GET/HEAD`）同步挂载于 `webserver/request`，认证入口 URL 兼容 `connection.authenticatedUrl` 与 `webserver/entry-url` 事件。
   - Web 与 Electron Desktop 客户端统一走 `ctx.connection.fetch.register('/api/workmate-rpc')` + `ctx.connection.rpc.call('/api', 'workmate-rpc', ...)` 载体无关通道（兼容 Desktop `file://` 渲染进程与 `__DSH_TRANSPORT__`）。
   - 桌面端会话打开通道（`/api/workmate/desktop/*`）严格限定 Owner 会话访问，一次性登录链接签发接口（`/api/workmate/console-login/issue`）限定 Owner 会话或纯宿主机 `operator-token`；其余控制台与运维管理接口（含 `/fs/dirs`、`/observability/checkpoint`、`/lifecycle/*`、`/plugins/update*`、`/approvals/:id/decide`、`/questions/:id/answer`、`/reminders/:id/approve`）采用分层 fail-closed 策略（`console_admin` / `console_admin_destructive` / `console_admin_or_operator` / `console_admin_destructive_or_operator`）：Owner 会话与纯宿主机 `0o600` `operator-token` 终端直接放行；Agent 会话内仅当数字伙伴启用 `adminCliControlEnabled`（新建默认开启，支持 `/admin-cli` 开关及关闭态单字段 Bootstrap 确认开启）且当轮全部发起人为 `adminUsers` 人类直接交互（不含 `peer-collab`/`peer-ask`/`listener`/`substitute`）时放行，高危破坏性操作、权限/管理员变更及可执行身份插件变更强制经飞书交互审批卡片确认，审批裁决附防自批与受保护审批单护栏。
+- **工作台任务与群只读页**：
+  - `GET /tasks` 和 `GET /tasks/badge` 仅向已授权的 Owner 提供。话题状态沿用原台账，按交互标识关联原群与话题。没有可靠关联的提问和审批按各自标识独立显示。处理操作复用原有提问、审批和话题接口。观测枢使用 `/cockpit?includePending=0`，CLI 保留原响应。
+  - 群顶栏 `/workmate/tasks` 与既有 `/workmate/chat-board` 复用群范围签名、有效期和只读数据接口，每次取数都复核开关与群范围。搜索仅匹配在群页可见的标题和伙伴名。两条路径均不请求工作台任务接口。
 - **Electron Desktop 适配**：
   - `cli-endpoint.json` 由 `bridge-manager.ts` 在 `webServer` 就绪后以 `webServer.getOrigin()` 动态回填，以适配 OS 随机端口。
   - `cli-support.ts` 生成的 `workmate` 包装脚本自动注入 `ELECTRON_RUN_AS_NODE=1` 并支持 Windows `.cmd`。

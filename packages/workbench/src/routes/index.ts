@@ -13,6 +13,7 @@ import { peerRoutes } from './peer.js'
 import { LarkDeclarativeRouter, type LarkRouteDefinition } from './router.js'
 import { runtimeAndFsRoutes } from './runtime-and-fs.js'
 import { sessionRoutes } from './sessions.js'
+import { taskRoutes } from './tasks.js'
 import { topicRoutes } from './topics.js'
 
 export {
@@ -60,6 +61,7 @@ export const ALL_LARK_ROUTES: readonly LarkRouteDefinition[] = [
   ...groupRoutes,
   ...sessionRoutes,
   ...topicRoutes,
+  ...taskRoutes,
   ...automationRoutes,
   ...runtimeAndFsRoutes,
 ]
