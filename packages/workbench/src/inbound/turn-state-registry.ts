@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { immediateOutcome, settleTopicTurn, type ImmediateHandoffs } from './topic-settlement.js'
 import type { PreviewRetirements } from '../apps/preview-retirement.js'
 import { isPinnedApps } from '../apps/turn.js'
 import {
@@ -225,6 +226,7 @@ export interface ActiveTurnRecord {
   peerCollabHopIndex?: number
   readonly originHuman?: PeerCollabOriginHuman
   topicExecution?: TopicExecution
+  immediateHandoffs?: ImmediateHandoffs
   pendingHandoff?: PendingPeerHandoff
   settled: boolean
   reactionRemoved: boolean
@@ -283,6 +285,7 @@ export interface InboundPipelineHost {
 }
 
 export interface RecoveryRunContext {
+  readonly admissions?: readonly import('../storage/topic-admissions.js').TopicAdmission[]
   readonly replayMentionIds?: Set<string>
   readonly mergedInput?: true
   readonly appsDelivery?: import('../apps/turn.js').AppsTurn
@@ -1097,7 +1100,7 @@ export class TurnStateRegistry {
       const scope = this.getDisabledScope(pending.botId, chatType, pending.chatId)
       if (!scope) continue
       cancelled += 1
-      this.host.store.deletePendingTurn(pending.id)
+      this.host.store.deletePendingTurn(pending.id, 'interrupted')
       if (pending.reactionId && transport) {
         void transport.removeReaction(pending.messageId, pending.reactionId).catch(() => {})
       }
@@ -1430,6 +1433,7 @@ export class TurnStateRegistry {
       status: record.status,
       ...(record.inboundMsg && { inboundMsg: {
         ...record.inboundMsg,
+        ...(record.immediateHandoffs && { immediateHandoff: immediateOutcome(record) }),
         ...(record.replayMentionIds && {
           replayMentionIds: [...record.replayMentionIds],
           mentions: record.inboundMsg.mentions.filter(m => m.openId !== record.inboundMsg?.botOpenId),
@@ -1469,6 +1473,9 @@ export class TurnStateRegistry {
     finalState: 'completed' | 'failed' = 'completed',
   ): boolean {
     if (record.settled) return false
+    if (record.cancelledByDisable || record.cancelledByUser || record.cancelledByRecall) {
+      settleTopicTurn(record, 'interrupted')
+    }
     transitionTurnLifecycle(record, finalState, { settle: true })
     this.activeTurns.delete(record.id)
     if (record.appsRecalled && isPinnedApps(record.appsDelivery)) this.host.store.retireAppsTurn(record.id)
@@ -1544,6 +1551,7 @@ export class TurnStateRegistry {
     if (surviving.length === 0) return { allRecalled: true, surviving: [] }
     for (const item of recalled) {
       this.settleRecalledTurn(item.activeTurn, '原消息已撤回，已从合并批次移除')
+      if (item.activeTurn.topicExecution) item.activeTurn.topicExecution.outcome = 'joined'
     }
     return { allRecalled: false, surviving }
   }

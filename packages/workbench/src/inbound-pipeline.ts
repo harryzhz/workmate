@@ -32,6 +32,7 @@ import { TurnRecoveryCoordinator } from './inbound/recovery-coordinator.js'
 import { TurnReplyDelivery } from './inbound/reply-delivery.js'
 import { TurnRoutingCoordinator } from './inbound/routing-coordinator.js'
 import { cancelTurnsByUserRequest } from './inbound/turn-cancel.js'
+import { beginImmediateHandoff } from './inbound/topic-settlement.js'
 import { InboundTurnExecutor } from './inbound/turn-executor.js'
 import {
   TurnStateRegistry,
@@ -237,10 +238,8 @@ export class InboundPipeline {
     return this.registry.stagePendingHandoff(sessionId, handoff)
   }
 
-  markImmediateHandoff(sessionId: string): void {
-    for (const turn of this.registry.resolveExecutingActiveTurns(sessionId)) {
-      if (turn.topicExecution) turn.topicExecution.outcome = 'handoff'
-    }
+  beginImmediateHandoff(sessionId: string) {
+    return beginImmediateHandoff(this.registry, sessionId)
   }
 
   isSessionInFinalCollabRound(sessionId: string): boolean {
@@ -304,7 +303,31 @@ export class InboundPipeline {
     msg: InboundLarkMessage,
     options?: { readonly localHandoffOriginHuman?: PeerCollabOriginHuman },
   ): Promise<void> {
-    if (this.host.isDisposed() || this.host.isDraining?.()) return
+    if (this.host.isDisposed()) return
+    // Reserve the source topic before local admission starts. An ignored or
+    // rejected synthetic input would otherwise leave its sender waiting forever.
+    const reservation = msg.localBusSynthetic && (msg.rootId || msg.threadId)
+      ? this.host.topics?.beginExecution({
+          msg, startedAtMs: msg.createTimeMs ?? Date.now(), sessionMode: 'thread', reservation: true,
+        })
+      : undefined
+    try {
+      await this.processInbound(botId, transport, msg, options)
+    } finally {
+      if (reservation) {
+        reservation.outcome = reservation.hasSuccessor?.() ? 'joined' : 'failed'
+        await reservation.finish()
+      }
+    }
+  }
+
+  private async processInbound(
+    botId: string,
+    transport: LarkBotTransport,
+    msg: InboundLarkMessage,
+    options?: { readonly localHandoffOriginHuman?: PeerCollabOriginHuman },
+  ): Promise<void> {
+    if (this.host.isDraining?.()) return
     if (!this.host.connections.isActiveTransport(botId, transport)) return
     const bot = this.host.store.getBot(botId)
     if (!bot) return
@@ -377,6 +400,9 @@ export class InboundPipeline {
       )
 
       if (decision.action === 'ignore') {
+        if (decision.reason === 'peer_collab_hop_limit') {
+          this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision.reason)
+        }
         this.handleIgnoredInboundDecision(bot, transport, msg, decision.reason, groupConfig, traceId)
         return
       }
@@ -389,6 +415,7 @@ export class InboundPipeline {
       }
 
       if (decision.trigger === 'peer-collab' && collabSnapshot?.historyIncomplete) {
+        this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision)
         this.handleIgnoredInboundDecision(
           bot,
           transport,
@@ -810,6 +837,7 @@ export class InboundPipeline {
         msg.imageKeys.length === 0 &&
         isPurePoliteClosingText(decision.userText)
       if (canFastSkipPolite) {
+        this.routing.endPeerHandoff(bot, transport, msg, groupConfig, decision)
         const senderMeta = this.hydrator.resolveTelemetrySender(bot.id, transport, msg)
         this.host.store.recordMetric({
           botId: bot.id,

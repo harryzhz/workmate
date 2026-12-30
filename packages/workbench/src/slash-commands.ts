@@ -4,6 +4,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import {
+  TOPIC_STATUSES,
   describeLarkApiError,
   resolveEffectiveAgentRuntime,
   resolveEffectiveCotConfig,
@@ -125,7 +126,7 @@ const GROUP_HELP_TEXT = [
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话（群话题同步标为已完成）',
   '/title [新标题] - 查看或修改当前群话题短标题',
-  '/tasks（或 /topics） [关键词|active|waiting|done|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页',
+  `/tasks（或 /topics） [关键词|${TOPIC_STATUSES.join('|')}|all|pin|unpin|tab|untab] - 查看任务清单，或开关群顶动态看板与群顶栏标签页`,
   '/tasks pin（或 /board） - 将动态任务看板加入群 Pin，重复执行可刷新原卡并恢复 Pin',
   '/tasks unpin - 停止更新并取消看板消息 Pin，群置顶需管理员核对后手动取消',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',

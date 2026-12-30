@@ -46,7 +46,7 @@ function fixture() {
   const now = Date.now()
   const question: PendingUserQuestionView = {
     id: 'q1', botId: bot.id, botName: bot.name, chatId, chatType: 'group', sessionId: 'first',
-    mode: 'continued', queued: true, expiresAtMs: now - 1, createdAtMs: now - 10_000,
+    mode: 'continued', expiresAtMs: now - 1, createdAtMs: now - 10_000,
     questions: [{ id: 'choice', question: '请选择范围' }],
   }
   const approval: PendingToolApprovalView = {
@@ -92,9 +92,47 @@ describe('Owner task hub', () => {
     f.approvals.pop()
     await f.topics.markActiveAfterInteractionBySession(approve)
     expect(await f.page(selection)).toMatchObject({
-      tasks: [], counts: { waiting: 0, active: 2, done: 0 }, waitingTotal: 0,
-      selectedTask: { id: waiting.id, status: 'active', questions: [], approvals: [] },
+      tasks: [], counts: { waiting: 0, active: 1, done: 0, unverified: 1 }, waitingTotal: 0,
+      selectedTask: { id: waiting.id, status: 'unverified', questions: [], approvals: [] },
     })
+  })
+
+  it('moves queued answers out of the badge and restores a rejected submission on the same task', async () => {
+    const f = fixture()
+    const ask = { ...f.question, interactionId: f.question.id, reason: 'ask_user' as const, replyToMessageId: f.target.topicAnchor }
+    f.store.topicRepo.upsertTopic(f.target)
+    for (const queued of [false, true, false]) {
+      f.questions.splice(0, f.questions.length, { ...f.question, queued }, { ...f.question, chatType: 'p2p', id: 'private', queued })
+      await f.topics.markWaitingBySession({ ...ask, queued })
+      const page = await f.page()
+      expect(page.tasks).toHaveLength(2)
+      expect(page.tasks.every(row => row.status === (queued ? 'active' : 'waiting'))).toBe(true)
+      expect(page.waitingTotal).toBe(queued ? 0 : 2)
+      expect(await f.request('/tasks/badge')).toEqual({ ok: true, waiting: page.waitingTotal })
+    }
+  })
+
+  it('preserves exceptions and missing history in list counts, paging and selection without an extra board lane', async () => {
+    const f = fixture()
+    for (const status of ['failed', 'unverified', 'done', 'waiting', 'active'] as const) {
+      for (let index = 0; index < 4; ++index) f.store.topicRepo.upsertTopic({
+        ...f.target, topicAnchor: status + index, threadId: undefined, status, title: status + index,
+        nowMs: f.now + index,
+      })
+    }
+    const board = await f.page()
+    expect(board.tasks).toHaveLength(12)
+    expect(board.counts).toEqual({ active: 4, done: 4, waiting: 4, unverified: 4, failed: 4 })
+    for (const status of ['failed', 'unverified']) {
+      const first = await f.page('view=list&limit=2&status=' + status)
+      const id = first.tasks[0]!.id
+      const second = await f.page('view=list&limit=2&offset=2&status=' + status + '&selectedId=' + encodeURIComponent(id))
+      expect(second.selectedTask).toMatchObject({ id, status })
+      expect(second.counts).toEqual(board.counts)
+      const rows = [...first.tasks, ...second.tasks]
+      expect(new Set(rows.map(t => t.id))).toHaveLength(4)
+      expect(rows.every(t => t.status === status)).toBe(true)
+    }
   })
 
   it('never infers links from titles or sessions and preserves private, orphaned and missing-topic requests', async () => {

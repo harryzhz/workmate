@@ -60,6 +60,9 @@ export interface ResolvedFeishuApprovalOrigin {
 }
 
 export interface TopicInteraction {
+  readonly queued?: boolean
+  readonly queueUpdate?: boolean
+  readonly interrupted?: boolean
   readonly interactionId: string
   readonly sessionId: string
   readonly botId: string

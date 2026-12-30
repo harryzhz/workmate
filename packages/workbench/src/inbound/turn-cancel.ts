@@ -204,7 +204,7 @@ export async function cancelTurnsByUserRequest(
   const transport = host.connections.getTransport(request.botId)
   for (const pending of pendingTurns) {
     cancelledMessages.add(pending.messageId)
-    host.store.deletePendingTurn(pending.id)
+    host.store.deletePendingTurn(pending.id, 'interrupted')
     if (pending.reactionId && transport) {
       void transport.removeReaction(pending.messageId, pending.reactionId).catch(() => {
         // Best-effort cleanup of stale reaction.

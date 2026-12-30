@@ -826,7 +826,7 @@ describe('Seamless hot-reload agent preservation & live turn reattach', () => {
     ])
     expect(fixture.liveAgents.get(liveTurn.sessionId)?.followupCalls).toBe(1)
     expect(storeV2.topicRepo.getTopic('oc_hot_group', 'om_hot_1')).toMatchObject({
-      status: 'active', statusReactionId: 'rx_done', statusReactionEmoji: 'DONE',
+      status: 'done', statusReason: 'auto_done', statusReactionId: 'rx_done', statusReactionEmoji: 'DONE',
     })
     expect(tV2.removedReactions).toEqual([{ messageId: 'om_hot_1', reactionId: 'rx_hot_1' }])
     expect(storeV2.listPendingTurns()).toHaveLength(0)

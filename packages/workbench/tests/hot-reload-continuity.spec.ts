@@ -1101,7 +1101,7 @@ describe('Hot-reload continuity, session binding lock & recovery grouping', () =
     await mgrV2.inbound.waitForRecoveries()
     expect(tV2.sentReplies.map((r) => r.text)).toEqual(['主任务已完成', '追问也已回复'])
     expect(storeV2.topicRepo.getTopic('oc_cont_group', 'om_q_live_1')).toMatchObject({
-      status: 'active', statusReactionEmoji: 'DONE', latestSessionId: originalSessionId,
+      status: 'done', statusReason: 'auto_done', statusReactionEmoji: 'DONE', latestSessionId: originalSessionId,
     })
     expect(fixture.createdSessions).toHaveLength(1)
 

@@ -26,6 +26,7 @@ import type {
 } from '../types.js'
 import type { AppsMessageOrigin } from '../apps/message-origin.js'
 import type { BridgeDatabase } from './database.js'
+import { rememberTopicReminders } from './topic-evidence.js'
 
 export const MANAGED_SESSION_DREAM_PROTECT_MS = 72 * 60 * 60_000
 export const INTERNAL_EPHEMERAL_SESSION_TRIGGERS = [
@@ -1115,6 +1116,8 @@ export class RuntimeRepo {
         )
       if (parsed.status === 'archived') {
         this.pruneArchivedReminders()
+      } else if (parsed.origin.deliveryMode === 'thread') {
+        rememberTopicReminders(this.db, parsed.id)
       }
     })
     return parsed

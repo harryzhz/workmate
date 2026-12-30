@@ -262,6 +262,7 @@ function makeFakeTransport() {
 
 function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkMessage {
   return {
+    botId: 'bot1', larkAppId: 'cli_test',
     messageId: 'om_1',
     chatId: 'oc_team',
     chatType: 'group',

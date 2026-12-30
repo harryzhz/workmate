@@ -2,10 +2,16 @@ import { redactSecretsAndPii } from './cards.js'
 import { extractPureUserIntent } from './message-parser.js'
 import { trimInvisibleText } from './reply-text.js'
 
-export type TopicStatus = 'active' | 'waiting' | 'done'
+export const TOPIC_STATUSES = ['active', 'waiting', 'done', 'failed', 'unverified'] as const
+export type TopicStatus = (typeof TOPIC_STATUSES)[number]
+
+export function isTopicStatus(value: unknown): value is TopicStatus {
+  return TOPIC_STATUSES.some(status => status === value)
+}
+
 export type TopicTitleSource = 'heuristic' | 'llm' | 'manual'
 
-export const TOPIC_STATUS_EMOJI: Readonly<Record<TopicStatus, string>> = {
+export const TOPIC_STATUS_EMOJI: Readonly<Partial<Record<TopicStatus, string>>> = {
   active: 'OnIt',
   waiting: 'OneSecond',
   done: 'DONE',

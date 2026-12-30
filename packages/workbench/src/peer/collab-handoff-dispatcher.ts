@@ -13,6 +13,7 @@ import {
 import type { BotConnectionPool } from '../bot-connection-pool.js'
 import type { InboundPipeline } from '../inbound-pipeline.js'
 import { createTraceId } from '../inbound/turn-state-registry.js'
+import { confirmedReplyId } from '../inbound/confirmed-reply.js'
 import type { ScheduleNotifier } from '../schedule-notifier.js'
 import type { LarkBridgeStore } from '../store.js'
 import type {
@@ -23,6 +24,7 @@ import type {
 import {
   MAX_PEER_ARTIFACTS,
   PeerCollabError,
+  handoffFailure,
   isPlaceholderLocalOpenId,
   normalizePeerArtifacts,
   resolveTargetCollabPeer,
@@ -101,6 +103,8 @@ export interface PeerHandoffDispatcherDeps {
 }
 
 interface FeishuHandoffInput {
+  readonly sourceIds?: readonly string[]
+  readonly sourceAtMs?: number
   readonly bot: LarkBotConfig
   readonly transport: LarkBotTransport
   readonly chatId: string
@@ -359,7 +363,10 @@ export async function stageOrDispatchHandoff(
     throw new PeerCollabError('bot_not_found', `未找到数字伙伴 "${scope.botId}"`, 404)
   }
   const transport = deps.connections.transportFor(selfBot)
+  const finish = input.immediate && scope.canonicalSessionId
+    ? deps.getInbound().beginImmediateHandoff(scope.canonicalSessionId) : undefined
   const sentIds = await dispatchFeishuHandoff(deps, {
+    sourceIds: finish?.sourceIds,
     bot: selfBot,
     transport,
     chatId: scope.chatId,
@@ -372,11 +379,11 @@ export async function stageOrDispatchHandoff(
     ...(scope.routeKey ? { routeKey: scope.routeKey } : {}),
     pending,
     hopIndex: 0,
+  }).catch(error => {
+    finish?.(handoffFailure(error))
+    throw error
   })
-
-  if (input.immediate && scope.canonicalSessionId) {
-    deps.getInbound().markImmediateHandoff(scope.canonicalSessionId)
-  }
+  finish?.('handoff')
   return {
     staged: false,
     dispatched: true,
@@ -528,6 +535,7 @@ async function tryDispatchLocalHandoff(
         kind: 'handoff',
         mode: 'local',
         fromBotId: bot.id,
+        rootId: input.sentReply?.rootId ?? msg.rootId ?? msg.messageId, targetAppId: pending.targetAppId, sourceAtMs: msg.createTimeMs,
         ...(transport.state?.botOpenId ? { fromOpenId: transport.state.botOpenId } : {}),
         fromSessionId: sessionId,
         ...(pending.targetLocalBotId ? { toBotId: pending.targetLocalBotId } : {}),
@@ -572,6 +580,7 @@ export async function dispatchStagedHandoff(
     ...(anchor.replyToMessageId ? { replyToMessageId: anchor.replyToMessageId } : {}),
     replyInThread: anchor.replyInThread,
     threadAnchor: anchor.threadAnchor,
+    sourceAtMs: msg.createTimeMs, sourceIds: input.sourceIds ?? [msg.messageId],
     sessionId,
     traceId,
     routeKey: deliveredRouteKey,
@@ -646,6 +655,8 @@ function recordFeishuHandoffEvent(
   store.recordPeerCollabEvent({
     kind: 'handoff',
     mode: 'feishu',
+    rootId: input.replyToMessageId, targetAppId: input.pending.targetAppId,
+    sourceAtMs: input.sourceAtMs ?? input.pending.stagedAtMs, sourceIds: input.sourceIds,
     fromBotId: input.bot.id,
     ...(input.transport.state?.botOpenId ? { fromOpenId: input.transport.state.botOpenId } : {}),
     ...(input.sessionId ? { fromSessionId: input.sessionId } : {}),
@@ -746,7 +757,14 @@ async function dispatchFeishuHandoff(
       msgType: 'text',
       content: JSON.stringify({ text }),
     })
-    if (sent.messageId) messageIds.push(sent.messageId)
+    const messageId = confirmedReplyId({
+      chatId, larkAppId: bot.larkAppId,
+      threadId: input.threadAnchor?.startsWith('omt_') ? input.threadAnchor : undefined,
+    }, sent)
+    if (!messageId) {
+      throw new PeerCollabError('peer_handoff_unconfirmed', '缺少与目标话题匹配的交棒回执，无法确认送达', 502)
+    }
+    messageIds.push(messageId)
 
     const { effectiveThreadId, effectiveThreadAnchor } = resolveEffectiveFeishuThread(
       deps.store,
@@ -762,7 +780,7 @@ async function dispatchFeishuHandoff(
       artifacts: effectiveArtifacts,
       ...(effectiveThreadAnchor ? { threadAnchor: effectiveThreadAnchor } : {}),
       ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
-      ...(sent.messageId ? { triggerMessageId: sent.messageId } : {}),
+      triggerMessageId: messageId,
     })
     deps.store.recordEvent({
       botId: bot.id,

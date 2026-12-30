@@ -1669,7 +1669,7 @@ describe('LarkBridgeManager prompt injection, title hygiene & auto-archiving', (
       await handleInbound('ops-bot', h.fakeTransport, h.buildMentionMessage('om_normal_ok_1', '@_bot_1 看下状态'))
 
       expect(h.store.topicRepo.getTopic('oc_ops', 'om_normal_ok_1')).toMatchObject({
-        status: 'active', statusReactionId: 'react_2', statusReactionEmoji: 'DONE',
+        status: 'done', statusReason: 'auto_done', statusReactionId: 'react_2', statusReactionEmoji: 'DONE',
       })
       expect(h.removedReactions).toEqual([{ messageId: 'om_normal_ok_1', reactionId: 'react_1' }])
       expect(h.sentReplies).toHaveLength(1)

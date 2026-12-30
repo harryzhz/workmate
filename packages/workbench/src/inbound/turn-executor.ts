@@ -36,6 +36,7 @@ import { TurnAbortedError, runTurnAndCollectReply } from '../turn-runner.js'
 import { normalizeOriginHuman, resolveOriginHumanKey } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import { isHumanThreadMention } from './thread-participation.js'
+import { routedPeerTrigger } from './topic-settlement.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   applyPinnedBindingRuntime,
@@ -322,6 +323,8 @@ export class InboundTurnExecutor {
         replyMode: preStage.routedDecision.replyMode,
         routeKey: preStage.routedDecision.routeKey,
         recovery: Boolean(recovery),
+        routedPeerTrigger: recovery ? undefined : routedPeerTrigger(bot, msg, decision),
+        admissions: recovery?.admissions,
         ...(replaySources ? {
           recoverySources: () => replaySources.filter(source =>
             !this.registry.isMessageRecalled(bot.id, source.messageId, Date.now(), source.chatId)),
@@ -378,7 +381,11 @@ export class InboundTurnExecutor {
         ...(debounced ? { debounced } : {}),
         ...(normalizedOriginHuman ? { originHuman: normalizedOriginHuman } : {}),
       })
+    } catch (error) {
+      if (execution?.outcome === 'stopped') execution.outcome = error instanceof TurnAbortedError ? 'interrupted' : 'failed'
+      throw error
     } finally {
+      if (execution?.outcome === 'stopped' && msgCancelController.signal.aborted) execution.outcome = 'interrupted'
       untrackInflight()
       await execution?.finish()
     }
@@ -768,6 +775,7 @@ export class InboundTurnExecutor {
     if (err instanceof ThreadRetiredError) {
       for (const item of state.batchItems) {
         if (!this.registry.claimActiveTurn(item.activeTurn)) continue
+        if (item.activeTurn.topicExecution) item.activeTurn.topicExecution.outcome = 'interrupted'
         this.host.store.recordEvent({
           botId: options.bot.id, chatId: item.msg.chatId, traceId: item.traceId,
           routeKey: item.decision.routeKey, kind: 'lifecycle', summary: err.message,
@@ -1331,6 +1339,7 @@ export class InboundTurnExecutor {
       cancelGuard,
     } = options
     activeTurn.sessionId = acquired.sessionId
+    if (activeTurn.topicExecution) activeTurn.topicExecution.sessionId = acquired.sessionId
     const activeBinding = this.host.store.getBinding(acquired.routeKey)
     const boundDecision = applyPinnedBindingRuntime(routedDecision, acquired.routeKey, activeBinding)
     const trackedRouteKey = boundDecision !== routedDecision ? acquired.routeKey : routedDecision.routeKey

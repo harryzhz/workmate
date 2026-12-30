@@ -20,6 +20,14 @@ function makeTopic(overrides: Partial<ChatTopicView> = {}): ChatTopicView {
 }
 
 describe('TopicsListPanel filtering & status counts', () => {
+  it('keeps exceptions distinct from in-progress topics', () => {
+    const items = [makeTopic({ status: 'failed' }), makeTopic({ status: 'unverified' })]
+    expect(computeTopicStatusCounts(items)).toEqual({
+      all: 2, active: 0, waiting: 0, done: 0, failed: 1, unverified: 1,
+    })
+    expect(filterTopicItems(items, { status: 'unverified' })).toEqual([items[1]])
+  })
+
   it('filters topics by bot scope, status, and keyword query while computing status counts', () => {
     const items: ChatTopicView[] = [
       makeTopic({ topicAnchor: 'om_1', ownerBotId: 'bot_a', status: 'active', title: '发布监控告警' }),
@@ -47,6 +55,8 @@ describe('TopicsListPanel filtering & status counts', () => {
       active: 1,
       waiting: 1,
       done: 1,
+      failed: 0,
+      unverified: 0,
     })
 
     expect(

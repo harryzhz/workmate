@@ -384,10 +384,13 @@ export class FeishuAskUserService {
   // A restored card needs the same topic association, but must not be sent again.
   private registerPending(record: PendingQuestionRecord, restoredTarget?: TopicInteraction['restoredTarget']): void {
     const { view, origin } = record
+    const queueUpdate = this.pending.get(view.id) === record
     this.pending.set(view.id, record)
     if (!view.chatId || record.target.skipTopicTracking) return
     this.host.onInteractionPending?.({
       interactionId: view.id,
+      queued: !!record.submission,
+      ...(queueUpdate ? { queueUpdate: true } : {}),
       ...(restoredTarget ? { restoredTarget } : {}),
       sessionId: view.sessionId,
       botId: view.botId,
@@ -817,6 +820,7 @@ export class FeishuAskUserService {
     }
     record.view = { ...record.view, resumeError: '原会话暂未受理，请重新提交' }
     this.persist(record)
+    this.registerPending(record)
     this.recordAudit(botId, chatId, sessionId, '晚答续办未受理，保留原卡可重试', true)
   }
 
@@ -912,6 +916,7 @@ export class FeishuAskUserService {
     record.view = { ...view, resumeError: undefined }
     record.submission = submission
     record.dispatching = true
+    this.registerPending(record)
     const canSubmit = () => !this.disposed && this.pending.get(id) === record &&
       record.submission === submission && isQuestionCurrent(this.host.store, record) &&
       (!submission.operatorOpenId || this.authorized(view, submission.operatorOpenId))
@@ -1005,6 +1010,7 @@ export class FeishuAskUserService {
     if (!this.disposed && record.view.chatId) {
       this.host.onInteractionSettled?.({
         interactionId: questionId,
+        interrupted: settlement.status === 'timed_out' || settlement.status === 'cancelled',
         sessionId: record.view.sessionId,
         botId: record.view.botId,
         chatId: record.view.chatId,

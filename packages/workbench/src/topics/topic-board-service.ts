@@ -426,6 +426,11 @@ export class TopicBoardService {
     const openTopics = [...activeItems, ...waitingItems]
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
       .slice(0, MAX_BOARD_OPEN_ITEMS)
+    // Keep current work visible even if there is a large backlog to verify.
+    for (const status of ['failed', 'unverified'] as const) {
+      const limit = MAX_BOARD_OPEN_ITEMS - openTopics.length
+      if (limit && counts[status]) openTopics.push(...this.host.store.topicRepo.listTopicsByChat(chatId, { status, limit }))
+    }
     const doneTopics = this.host.store.topicRepo.listTopicsByChat(chatId, {
       status: 'done',
       limit: MAX_BOARD_DONE_ITEMS,

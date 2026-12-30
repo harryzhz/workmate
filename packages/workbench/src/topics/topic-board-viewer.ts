@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   buildFeishuThreadAppLink,
   isGroupEnabled,
+  isTopicStatus,
   resolveEffectiveGuestReadOnly,
   resolveEffectiveTopicBoardEnabled,
   resolveEffectiveTopicChatTabEnabled,
@@ -83,12 +84,6 @@ function sendBoardHtml(res: ServerResponse, method: string, status: number, html
     'content-security-policy': BOARD_PAGE_CSP,
   })
   res.end(method === 'HEAD' ? undefined : html)
-}
-
-function parseStatusParam(raw: string | null): TopicStatus | undefined {
-  const clean = raw?.trim().toLowerCase()
-  if (clean === 'active' || clean === 'waiting' || clean === 'done') return clean
-  return undefined
 }
 
 /**
@@ -220,13 +215,13 @@ export class TopicBoardViewerService {
         .map(([id]) => id),
     } : {}
     const counts = this.store.topicRepo.countTopics({ chatId, ...search })
-    const total = counts.active + counts.waiting + counts.done
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
     const limit = filters.board ? BOARD_COLUMN_LIMIT : Math.max(
       1, Math.min(MAX_PUBLIC_BOARD_LIMIT, Math.floor(filters.limit ?? DEFAULT_PUBLIC_BOARD_LIMIT)),
     )
     const offsets: BoardOffsets = {}
     const page = (key: TopicStatus | 'list', status?: TopicStatus) => {
-      const count = status ? counts[status] : total
+      const count = status ? counts[status] ?? 0 : total
       const offset = filters.offsets?.[key] ?? 0
       const last = Math.max(0, Math.ceil(count / limit) - 1) * limit
       offsets[key] = Number.isSafeInteger(offset) ? Math.min(last, Math.max(0, offset)) : 0
@@ -268,7 +263,7 @@ export class TopicBoardViewerService {
       chatId,
       chatName: ctx.chatName,
       counts,
-      totalMatched: !filters.board && filters.status ? counts[filters.status] : total,
+      totalMatched: !filters.board && filters.status ? counts[filters.status] ?? 0 : total,
       limit,
       offsets,
       items,
@@ -355,7 +350,7 @@ export class TopicBoardViewerService {
     }
 
     const params = auth.parsedUrl.searchParams
-    const status = parseStatusParam(params.get('status'))
+    const status = params.get('status')?.trim().toLowerCase()
     const query = params.get('q')?.trim() || undefined
     const rawLimit = params.get('limit')
     const parsedLimit = rawLimit ? Number(rawLimit) : undefined
@@ -363,7 +358,7 @@ export class TopicBoardViewerService {
       auth.chatId,
       options.advertisedOrigin || options.liveOrigin,
       {
-        status,
+        status: isTopicStatus(status) ? status : undefined,
         board: params.get('view') === 'board',
         offsets: {
           list: Number(params.get('offset')),

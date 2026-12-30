@@ -755,7 +755,15 @@ export interface CockpitPayload {
   triageDefaults?: TriageDefaultsPayload
 }
 
-export type TopicStatus = 'active' | 'waiting' | 'done'
+export type TopicStatus = 'active' | 'waiting' | 'done' | 'failed' | 'unverified'
+export interface TopicCounts {
+  active: number
+  waiting: number
+  done: number
+  failed?: number
+  unverified?: number
+}
+
 export type TopicBoardPinnedMode = 'top_notice' | 'pin' | 'none'
 
 export interface ChatTopicView {
@@ -799,11 +807,7 @@ export interface ChatTopicBoardView {
 
 export interface TopicsListPayload {
   topics: ChatTopicView[]
-  counts: {
-    active: number
-    waiting: number
-    done: number
-  }
+  counts: TopicCounts
   boards: ChatTopicBoardView[]
 }
 

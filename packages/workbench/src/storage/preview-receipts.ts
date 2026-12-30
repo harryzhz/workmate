@@ -1,5 +1,6 @@
 import type { GroupReplyMode, InboundLarkMessage, PreviewCardReceipt } from '@workmate/channel-lark'
 import type { LarkPendingTurn } from '../types.js'
+import type { RecalledTopics } from './recalled-topics.js'
 import type { BridgeDatabase } from './database.js'
 import { flushRecallEntries, RecallWriteRetry } from './recall-write-retry.js'
 
@@ -27,10 +28,10 @@ export class PreviewReceiptWrites {
   private readonly pending = new Map<string, Decision>()
   private readonly retry: RecallWriteRetry
 
-  constructor(private readonly db: BridgeDatabase) {
+  constructor(private readonly db: BridgeDatabase, private readonly topics: RecalledTopics) {
     this.retry = new RecallWriteRetry(() => {
       flushRecallEntries(this.pending, (id, decision) => this.write(id, decision))
-    }, 'Apps预览卡清理结果暂未写入，已保留回合决定并安排重试', db)
+    }, 'Apps预览卡清理结果暂未写入，已保留回合决定并安排重试', db, () => topics.publish())
   }
 
   settle(id: string, key: string, outcome: Decision['outcome']) {
@@ -47,17 +48,22 @@ export class PreviewReceiptWrites {
     const row = this.db.prepare(`SELECT bot_id, chat_id, message_id, reply_mode, inbound_msg_json
       FROM pending_turns WHERE id = ? AND json_valid(inbound_msg_json)`).get(id)
     if (!row || typeof row.inbound_msg_json !== 'string') return
+    const snapshot = row.inbound_msg_json
     const turn = {
       botId: row.bot_id as string, chatId: row.chat_id as string, messageId: row.message_id as string,
-      replyMode: row.reply_mode as GroupReplyMode, inboundMsg: JSON.parse(row.inbound_msg_json) as Source['inboundMsg'],
+      replyMode: row.reply_mode as GroupReplyMode, inboundMsg: JSON.parse(snapshot) as Source['inboundMsg'],
     }
     if (!matches(turn, key)) return
     const action = outcome === 'withdrawn' ? 'DELETE FROM pending_turns' :
       `UPDATE pending_turns SET inbound_msg_json = json_set(inbound_msg_json, '$.appsDelivery.early', 'claimed')`
-    const result = this.db.prepare(`${action}
-      WHERE id = ? AND bot_id = ? AND chat_id = ? AND message_id = ? AND reply_mode = ? AND inbound_msg_json = ?`)
-      .run(id, turn.botId, turn.chatId, turn.messageId, turn.replyMode, row.inbound_msg_json)
-    if (!result.changes) throw Error('Apps回合快照已更新')
+    const write = () => {
+      const result = this.db.prepare(`${action}
+        WHERE id = ? AND bot_id = ? AND chat_id = ? AND message_id = ? AND reply_mode = ? AND inbound_msg_json = ?`)
+        .run(id, turn.botId, turn.chatId, turn.messageId, turn.replyMode, snapshot)
+      if (!result.changes) throw Error('Apps回合快照已更新')
+    }
+    if (outcome === 'withdrawn') this.topics.remove([id], write)
+    else write()
   }
 
   // Hot reload can read the snapshot before the writer becomes available.

@@ -1,8 +1,10 @@
 import {
   buildRouteKey,
   decideLarkRouting,
+  findAllowedCollabHandoffPeer,
   hasConfiguredTierRouting,
   isLarkMessageRecalledError,
+  isLarkApiRejection,
   normalizeReplyText,
   replaceMentionKeysWithNames,
   resolveEffectiveRouterConfig,
@@ -35,7 +37,9 @@ import { TRIAGE_AGENT_KEY } from '../storage/observability-repo.js'
 import type { LlmTriageService } from '../triage-service.js'
 import type { LarkPendingTurn, LarkSessionBinding } from '../types.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import { confirmedReplyId, threadParticipation } from './thread-participation.js'
+import { confirmedReplyId } from './confirmed-reply.js'
+import { threadParticipation } from './thread-participation.js'
+import { routedPeerTrigger } from './topic-settlement.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   disabledCancelSummary,
@@ -833,12 +837,33 @@ export class TurnRoutingCoordinator {
     return triageSender
   }
 
+  // Called only from the four definitive native peer exits. Neither cancellation
+  // nor a generic ignore is evidence of what happened to a particular dispatch.
+  endPeerHandoff(
+    bot: LarkBotConfig, transport: LarkBotTransport, msg: InboundLarkMessage,
+    group: LarkGroupConfig | undefined, route: AgentDecision | 'peer_collab_hop_limit',
+  ): void {
+    if (!this.host.topics || msg.localBusSynthetic || msg.unverifiedEventContext || !msg.messageId) return
+    if (route !== 'peer_collab_hop_limit' && !routedPeerTrigger(bot, msg, route)) return
+    if (msg.senderType !== 'bot' || msg.chatType !== 'group' || bot.id !== msg.botId || bot.larkAppId !== msg.larkAppId) return
+    if (!msg.botOpenId || transport.state?.botOpenId !== msg.botOpenId ||
+        !msg.mentions.some(m => m.openId === msg.botOpenId)) return
+    if (group?.chatId !== msg.chatId || group.botId !== bot.id) return
+    const peer = findAllowedCollabHandoffPeer(group.collab, msg.senderOpenId)
+    if (!peer) return
+    const sender = peer.localBotId ? this.host.store.getBot(peer.localBotId)
+      : peer.larkAppId && this.host.store.listBots().find(b => b.larkAppId === peer.larkAppId)
+    if (!sender || (peer.larkAppId && peer.larkAppId !== sender.larkAppId)) return
+    this.host.topics.endPeerHandoff(msg, sender.id)
+  }
+
   private recordTriageSilentSkip(
     input: EvaluateAndHandleTriageInput,
     result: TriageEvaluationOutput,
     triageSender: TelemetrySender,
   ): void {
     const { bot, msg, decision, resolvedChatName, traceId } = input
+    this.endPeerHandoff(bot, input.transport, msg, input.groupConfig, decision)
     const silentLatencyMs = Math.max(0, result.durationMs)
     this.host.store.recordMetric({
       botId: bot.id,
@@ -870,6 +895,48 @@ export class TurnRoutingCoordinator {
     })
   }
 
+  private async sendTriageAnswer(input: EvaluateAndHandleTriageInput, text: string) {
+    const { bot, transport, msg, decision, startedMs, cancelSignal } = input
+    const execution = msg.chatType === 'group' && decision.sessionMode === 'thread'
+      ? this.host.topics?.beginExecution({
+          msg, startedAtMs: startedMs, sessionMode: decision.sessionMode,
+          routedPeerTrigger: routedPeerTrigger(bot, msg, decision),
+          replyMode: decision.replyMode, routeKey: decision.routeKey,
+        })
+      : undefined
+    try {
+      const sent = await transport.sendReply({
+        chatId: msg.chatId, replyToMessageId: msg.messageId, replyMode: decision.replyMode, text,
+      })
+      if (!execution?.isLive()) return sent
+      if (cancelSignal?.aborted || this.host.isDisposed() || this.registry.isThreadRetired(cancelSignal) ||
+          this.registry.isMessageRecalled(bot.id, msg.messageId, Date.now(), msg.chatId) ||
+          this.registry.getDisabledScope(bot.id, msg.chatType, msg.chatId)) {
+        execution.outcome = 'interrupted'
+      } else if (!confirmedReplyId(msg, sent)) {
+        execution.outcome = 'unconfirmed'
+      } else {
+        // A triage session is not a worker session and must not replace its binding.
+        execution.outcome = 'delivered'
+        await this.host.topics?.recordReplyDelivery({
+          bot, msg, sent, execution, sessionMode: decision.sessionMode, replyMode: decision.replyMode,
+          routeKey: decision.routeKey, userText: decision.userText, senderName: input.senderName,
+        }).catch(error => {
+          this.host.ctx.logger.warn(`[workmate][topics] quick reply recording failed: ${String(error)}`)
+        })
+      }
+      return sent
+    } catch (error) {
+      if (execution) {
+        execution.outcome = isLarkMessageRecalledError(error) || cancelSignal?.aborted
+          ? 'interrupted' : isLarkApiRejection(error) ? 'failed' : 'unconfirmed'
+      }
+      throw error
+    } finally {
+      await execution?.finish()
+    }
+  }
+
   private async deliverTriageQuickReply(
     input: EvaluateAndHandleTriageInput,
     result: TriageEvaluationOutput,
@@ -880,17 +947,12 @@ export class TurnRoutingCoordinator {
     })
     if (!replyText) return false
 
-    const { bot, transport, msg, decision, senderName, resolvedChatName, chatScopeKey, traceId, startedMs } =
+    const { bot, msg, decision, senderName, resolvedChatName, chatScopeKey, traceId, startedMs } =
       input
     const chatName = resolvedChatName ? { chatName: resolvedChatName } : {}
     let sent: SendLarkReplyResult | undefined
     try {
-      sent = await transport.sendReply({
-        chatId: msg.chatId,
-        replyToMessageId: msg.messageId,
-        replyMode: decision.replyMode,
-        text: replyText,
-      })
+      sent = await this.sendTriageAnswer(input, replyText)
     } catch (err) {
       if (!isLarkMessageRecalledError(err)) throw err
       this.registry.markMessageRecalled(bot.id, msg.messageId)

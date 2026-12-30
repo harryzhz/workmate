@@ -34,7 +34,11 @@ import {
 import { InboundMediaCache } from '../src/media-intake.js'
 import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js'
 import { reattachTurnAndCollectReply, runTurnAndCollectReply, TurnAbortedError } from '../src/turn-runner.js'
-import type { LarkSessionBinding } from '../src/types.js'
+import { beginImmediateHandoff } from '../src/inbound/topic-settlement.js'
+import { InboundPipeline } from '../src/inbound-pipeline.js'
+import { TopicService } from '../src/topics/topic-service.js'
+import type { TopicExecution } from '../src/topics/topic-execution.js'
+import type { LarkPendingTurn, LarkSessionBinding } from '../src/types.js'
 
 function makeBot(overrides: Partial<LarkBotConfig> = {}): LarkBotConfig {
   return {
@@ -164,7 +168,7 @@ function createHarness(options: {
       vi.fn(async () => ({
         messageId: 'om_reply_1',
         rootId: 'om_msg_1',
-        threadId: 'omt_thread_1',
+        threadId: 'omt_thread',
       })),
     removeReaction: options.removeReaction ?? vi.fn(async () => undefined),
     getCachedUserName: vi.fn(() => '林晓'),
@@ -601,6 +605,29 @@ async function interruptReattach(h: ReloadFixture) {
   expect(rows.map(row => row.status)).toEqual(['running', 'interrupted'])
   expect(rows.every(row => row.inboundMsg?.mergedInput && !row.inboundMsg.appsDelivery)).toBe(true)
 }
+
+it.each([true, false])('restores a partially persisted handoff only inside its replay topic (same = %s)', async same => {
+  const h = reloadFixture(mergedQuestions(false))
+  await suspendBeforeReply(h)
+  const [first] = h.store.listPendingTurns()
+  h.store.upsertPendingTurn({
+    ...first!, inboundMsg: {
+      ...first!.inboundMsg!, immediateHandoff: 'handoff',
+      ...(!same && { rootId: 'other', threadId: 'omt_other' }),
+    },
+  })
+  Object.assign(h.host.sessions, { reclaimLiveAgent: () => undefined })
+  const replay = vi.fn<ReplayTurnRunner>(async (...args) => { args[6].onTurnSlotAcquired?.() })
+  const coordinator = new TurnRecoveryCoordinator(h.host, h.registry, h.hydrator, h.delivery,
+    { resolveDecisionForMessage: () => h.effectiveDecision } as never, replay)
+  await coordinator.recoverStalePendingTurns()
+  await coordinator.waitForRecoveries()
+  expect(replay).toHaveBeenCalledOnce()
+  const [row] = h.store.listPendingTurns()
+  expect(row?.inboundMsg?.immediateHandoff).toBe(same ? 'handoff' : undefined)
+  expect((replay.mock.calls[0]![2] as LarkPendingTurn['inboundMsg'])?.immediateHandoff).toBe(same ? 'handoff' : undefined)
+  expect(h.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+})
 
 it('preserves a merged survivor on replay without marking separate queued follow-ups', async () => {
   const h = reloadFixture(mergedQuestions(false))
@@ -1883,10 +1910,202 @@ it.each(['batch', 'steer'])('does not suppress the normal mention fallback on a 
   expect(await h.settle('<no_reply/>')).toEqual([UNEXPECTED_SILENT_SENTINEL_FALLBACK])
 })
 
+describe('task outcomes after reply and handoff settlement', () => {
+  function turn(trigger: AgentDecision['trigger'] = 'mention') {
+    const h = createHarness()
+    const item = h.makeItem({ trigger, allowSilentEmptyReply: trigger === 'listener' })
+    const execution: TopicExecution = {
+      topic: { chatId: item.msg.chatId, topicAnchor: item.msg.messageId },
+      isLive: () => true, outcome: 'stopped', finish: vi.fn(async () => {}),
+    }
+    item.activeTurn.topicExecution = execution
+    item.activeTurn.sessionId = 'sess_1'
+    const envelope = assembleBatchExecutionEnvelope({
+      bot: makeBot(), latestItem: item, batchItems: [item], effectiveDecision: item.decision,
+    })
+    const unregister = h.registry.registerExecutingTurnContext('sess_1', { ...envelope.executingTurnCtx, executionId: 'current' })
+    onTestFinished(unregister)
+    const recordReplyDelivery = vi.fn(async () => undefined)
+    Object.assign(h.host, { topics: { beginExecution: () => execution, recordReplyDelivery, resolveFooterTopicTitle: () => undefined } })
+    const settle = (replyText = '最终结论') => h.delivery.settleBatchReply({
+      bot: makeBot(), transport: h.transport, groupConfig: undefined, acquired: makeAcquired(),
+      batchItems: [item], effectiveDecision: item.decision, startedMs: Date.now(), replyText,
+    })
+    const recover = (replyText = '最终结论', missedIntermediates?: string[]) =>
+      deliverRecoveredCompletedTurn(h.host, h.hydrator, {
+        bot: makeBot({ receivedReactionEmoji: 'NONE' }), transport: h.transport, turn: item.activeTurn, replyText, missedIntermediates,
+        groupConfig: undefined, silencedByTool: false, fromHotReload: true,
+      })
+    return { ...h, item, execution, settle, recover, recordReplyDelivery, send: vi.mocked(h.transport.sendReply) }
+  }
+
+  const staged = { targetOpenId: 'ou_peer', targetName: 'Peer', summary: '复核', mode: 'feishu', stagedAtMs: Date.now() } as const
+  describe.each(['settle', 'recover'] as const)('%s', path => {
+    it.each(['mention', 'listener'] as const)('counts a confirmed %s answer as delivered', async trigger => {
+      const t = turn(trigger)
+      await t[path]()
+      expect(t.execution.outcome).toBe('delivered')
+    })
+    it.each(['silent', 'fallback', 'progress'] as const)('does not complete a %s turn', async kind => {
+      const t = turn(kind === 'silent' ? 'listener' : 'mention')
+      if (kind === 'progress') t.item.activeTurn.intermediateSentCount = 1
+      await t[path](kind === 'progress' ? '' : '<no_reply/>')
+      expect(t.execution.outcome).toBe('silent')
+    })
+    it.each(['missing', 'wrong group', 'timeout'] as const)('rejects a %s receipt', async kind => {
+      const t = turn()
+      if (kind === 'timeout') t.send.mockRejectedValueOnce(new Error('timeout'))
+      else t.send.mockResolvedValueOnce(kind === 'missing' ? {} : { chatId: 'oc_other', messageId: 'om_elsewhere' })
+      await t[path]()
+      expect(t.execution.outcome).toBe('unconfirmed')
+      expect(t.recordReplyDelivery).not.toHaveBeenCalled()
+    })
+    it.each([true, false])('waits for staged handoff (accepted = %s)', async accepted => {
+      const t = turn()
+      t.item.activeTurn.pendingHandoff = { ...staged, files: [], artifacts: [] }
+      const request = Promise.withResolvers<void>()
+      const started = Promise.withResolvers<void>()
+      t.mocks.dispatchStagedHandoff.mockImplementationOnce(() => { started.resolve(); return request.promise })
+      const sending = t[path]()
+      await Promise.race([started.promise, sending])
+      expect(t.mocks.dispatchStagedHandoff).toHaveBeenCalledOnce()
+      expect(t.execution.outcome).not.toBe('delivered')
+      if (accepted) request.resolve()
+      else request.reject(new Error('rejected'))
+      await sending
+      expect(t.execution.outcome).toBe(accepted ? 'handoff' : 'failed')
+    })
+    it.each(['handoff', 'failed', 'unconfirmed'] as const)('preserves %s for an immediate dispatch across restart', async state => {
+      const t = turn()
+      Object.assign(t.item.msg, { immediateHandoff: state })
+      await t[path]()
+      expect(t.execution.outcome).toBe(state)
+      expect(t.mocks.dispatchStagedHandoff).not.toHaveBeenCalled()
+    })
+  })
+
+  it.each(['handoff', 'failed'] as const)('binds late immediate %s to the sending turn only', async result => {
+    const t = turn()
+    const finish = beginImmediateHandoff(t.registry, 'sess_1')
+    const snapshot = () => vi.mocked(t.host.store.upsertPendingTurn).mock.calls.at(-1)?.[0].inboundMsg
+    expect(snapshot()?.immediateHandoff).toBe('unconfirmed')
+    const answering = t.settle()
+    await vi.waitFor(() => expect(t.send).toHaveBeenCalledOnce())
+    expect(t.execution.outcome).not.toBe('delivered')
+
+    const queued = t.makeItem({ messageId: 'om_queued' })
+    queued.activeTurn.topicExecution = { ...t.execution, outcome: 'stopped' }
+    const next = assembleBatchExecutionEnvelope({
+      bot: makeBot(), latestItem: queued, batchItems: [queued], effectiveDecision: queued.decision,
+    })
+    const leave = t.registry.registerExecutingTurnContext('sess_1', next.executingTurnCtx)
+    onTestFinished(leave)
+    finish(result)
+    await answering
+    expect(t.execution.outcome).toBe(result)
+    expect(queued.activeTurn.topicExecution.outcome).toBe('stopped')
+    expect(snapshot()?.messageId).toBe(queued.msg.messageId)
+    expect(snapshot()?.immediateHandoff).toBeUndefined()
+  })
+
+  it('retains a successful immediate handoff if the same turn also has a failed dispatch', async () => {
+    const t = turn()
+    const first = beginImmediateHandoff(t.registry, 'sess_1')
+    const second = beginImmediateHandoff(t.registry, 'sess_1')
+    first('handoff')
+    second('failed')
+    const snapshots = vi.mocked(t.host.store.upsertPendingTurn).mock.calls
+    expect(snapshots.at(-1)![0].inboundMsg?.immediateHandoff).toBe('handoff')
+    await t.settle()
+    expect(t.execution.outcome).toBe('handoff')
+  })
+
+  it.each(['shutdown', 'timeout'] as const)('bounds the immediate receipt wait on %s', async reason => {
+    vi.useFakeTimers()
+    onTestFinished(() => vi.useRealTimers())
+    const t = turn()
+    const controller = new AbortController()
+    Object.assign(t.host, { shutdownSignal: controller.signal })
+    const finish = beginImmediateHandoff(t.registry, 'sess_1')
+    const answering = t.settle()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(t.send).toHaveBeenCalledOnce()
+    if (reason === 'shutdown') controller.abort()
+    else await vi.advanceTimersByTimeAsync(10_000)
+    await answering
+    expect(t.execution.outcome).toBe('unconfirmed')
+    expect(vi.getTimerCount()).toBe(0)
+    finish('handoff')
+    expect(t.execution.outcome).toBe('unconfirmed')
+  })
+
+  it.each(['rejected', 'accepted', 'new question'] as const)('settles local admission on %s', async successor => {
+    const dir = mkdtempSync(join(tmpdir(), 'wm-local-admission-'))
+    const store = new LarkBridgeStore(dir)
+    const { host, transport } = createHarness()
+    const bot = store.upsertBot({ ...makeBot(), defaultWorkingDir: dir })
+    const topics = new TopicService({ ctx: host.ctx, store, getTransport: () => undefined })
+    onTestFinished(() => { topics.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }) })
+    Object.assign(host, { topics, store })
+    vi.mocked(host.connections.isActiveTransport).mockReturnValue(false)
+    const pipeline = new InboundPipeline(host)
+    const now = Date.now()
+    const source = makeMsg({ botId: bot.id, larkAppId: bot.larkAppId, rootId: 'om_root', threadId: 'omt_thread', createTimeMs: now })
+    const sending = topics.beginExecution({ msg: source, startedAtMs: now, sessionMode: 'thread' })!
+    sending.outcome = 'handoff'
+    const handoff = {
+      ...source, messageId: 'local_handoff', botId: 'peer', larkAppId: 'cli_peer', senderType: 'bot' as const,
+      createTimeMs: now + 1, localBusSynthetic: true,
+    }
+    const receiving = pipeline.handleInbound('peer', transport, handoff)
+    const next = successor !== 'rejected' && topics.beginExecution({
+      msg: successor === 'accepted' ? handoff : { ...source, messageId: 'om_followup', createTimeMs: now + 2 },
+      startedAtMs: successor === 'accepted' ? now : now + 2, sessionMode: 'thread',
+    })
+    await sending.finish()
+    await receiving
+    if (next) {
+      next.outcome = 'delivered'
+      await next.finish()
+    }
+    expect(store.topicRepo.getTopic(source.chatId, 'om_root')).toMatchObject(successor !== 'rejected'
+      ? { status: 'done', statusReason: 'auto_done' }
+      : { status: 'failed', statusReason: 'failed' })
+  })
+
+  it.each(['user', 'disabled', 'error'] as const)('retains the actual %s outcome after a failure notice', async kind => {
+    const t = turn()
+    await t.delivery.handleBatchFailure({
+      bot: makeBot(), transport: t.transport, msg: t.item.msg, decision: t.item.decision,
+      activeTurn: t.item.activeTurn, batchItems: [t.item], acquiredRef: makeAcquired(), trackedSessionId: 'sess_1',
+      err: kind === 'error' ? new Error('failed') : new TurnAbortedError(kind, kind),
+    })
+    expect(t.execution.outcome).toBe(kind === 'error' ? 'failed' : 'interrupted')
+  })
+  it('rejects incomplete recovery even when the last post is acknowledged', async () => {
+    const t = turn()
+    t.send.mockResolvedValueOnce({}).mockResolvedValueOnce({ messageId: 'om_final' })
+    await t.recover('最终答复', ['阶段输出'])
+    expect(t.execution.outcome).toBe('unconfirmed')
+  })
+  it('does not count a pending question or its fallback guidance as the final answer', async () => {
+    const t = turn()
+    Object.assign(t.host, { pendingQuestionForTurn: () => ({
+      delivered: false, executionId: 'current', notice: '请在工作台回答', canSkipEmptyReply: false,
+    }) })
+    await t.settle('')
+    expect(t.execution.outcome).toBe('stopped')
+  })
+})
+
 describe('ordinary final reply receipts', () => {
   function batch() {
     const h = createHarness()
     const recipient = h.makeItem({ messageId: 'source', traceId: 'trace_source' })
+    recipient.activeTurn.topicExecution = {
+      topic: { chatId: recipient.msg.chatId, topicAnchor: recipient.msg.messageId },
+      isLive: () => true, outcome: 'stopped', finish: vi.fn(async () => {}),
+    }
     const tail = h.makeItem({ messageId: 'withdrawn', traceId: 'trace_tail' })
     Object.assign(tail.msg, { senderOpenId: 'other' })
     tail.activeTurn.cancelledByRecall = true
@@ -1914,6 +2133,7 @@ describe('ordinary final reply receipts', () => {
         })
       await h.settle()
       expect(h.send).toHaveBeenCalledTimes(3)
+      expect(h.recipient.activeTurn.topicExecution?.outcome).toBe(mode === 'rejected' ? 'failed' : 'unconfirmed')
       expect(h.send.mock.calls[0]![0].replyToMessageId).toBe('source')
       expect(h.send.mock.calls[2]![0].replyToMessageId).toBe('first')
       const events = h.mocks.recordEvent.mock.calls.map(([event]) => event)
@@ -2121,7 +2341,8 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
     await sending
     const eligible = mode === 'live' || mode === 'recall-tail'
     expect(recordReplyDelivery).toHaveBeenCalledTimes(eligible ? 1 : 0)
-    expect(first.activeTurn.topicExecution.outcome).toBe(eligible ? 'delivered' : 'stopped')
+    const unrelated = mode === 'other-topic' || mode === 'other-chat'
+    expect(first.activeTurn.topicExecution.outcome).toBe(eligible ? 'delivered' : unrelated ? 'stopped' : 'interrupted')
     if (eligible) expect(recordReplyDelivery.mock.calls[0]?.[0]).toMatchObject({ msg: first.msg })
   })
 

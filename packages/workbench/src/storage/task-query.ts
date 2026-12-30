@@ -6,6 +6,7 @@ export interface TaskInteraction {
   readonly id: string
   readonly chatId: string
   readonly anchor?: string
+  readonly queued?: boolean
   readonly source: string
   readonly botId: string
   readonly title: string
@@ -21,7 +22,7 @@ export interface TaskQuery {
   readonly selectedId?: string
   readonly offset: number
   readonly limit: number
-  readonly offsets: Record<TopicStatus, number>
+  readonly offsets: Record<'active' | 'waiting' | 'done', number>
 }
 
 export function taskChatIds(db: BridgeDatabase): string[] {
@@ -40,11 +41,11 @@ const REQUESTS = `
   )`
 
 export function waitingTaskCount(
-  db: BridgeDatabase, pending: readonly Pick<TaskInteraction, 'chatId' | 'anchor'>[],
+  db: BridgeDatabase, pending: readonly Pick<TaskInteraction, 'chatId' | 'anchor' | 'queued'>[],
 ): number {
   const row = db.prepare(`WITH ${REQUESTS}
     SELECT (SELECT COUNT(*) FROM chat_topics WHERE status = 'waiting')
-         + (SELECT COUNT(*) FROM requests WHERE topic_row IS NULL) AS waiting`
+         + (SELECT COUNT(*) FROM requests WHERE topic_row IS NULL AND NOT COALESCE(request ->> 'queued', 0)) AS waiting`
   ).get({ $pending: JSON.stringify(pending) })!
   return Number(row.waiting)
 }
@@ -65,7 +66,7 @@ const TASK_PAGE = `
       FROM chat_topics t LEFT JOIN latest ON latest.topic_row = t.rowid
     UNION ALL
     SELECT request ->> 'id', NULL, request ->> 'source', request ->> 'botId',
-           'waiting', request ->> 'title', request ->> 'updatedAtMs'
+           CASE WHEN request ->> 'queued' THEN 'active' ELSE 'waiting' END, request ->> 'title', request ->> 'updatedAtMs'
       FROM requests WHERE topic_row IS NULL
   ),
   filtered AS (
@@ -79,6 +80,8 @@ const TASK_PAGE = `
     SELECT COUNT(*) FILTER (WHERE task_status = 'waiting') AS waiting,
            COUNT(*) FILTER (WHERE task_status = 'active') AS active,
            COUNT(*) FILTER (WHERE task_status = 'done') AS done,
+           COUNT(*) FILTER (WHERE task_status = 'failed') AS failed,
+           COUNT(*) FILTER (WHERE task_status = 'unverified') AS unverified,
            (SELECT COUNT(*) FROM tasks WHERE task_status = 'waiting') AS waiting_total
       FROM filtered
   ),
@@ -88,7 +91,8 @@ const TASK_PAGE = `
     ) AS position,
     CASE WHEN NOT $board THEN $offset WHEN task_status = 'waiting' THEN $waiting
          WHEN task_status = 'active' THEN $active ELSE $done END AS start
-    FROM filtered WHERE $board OR $status = '' OR task_status = $status
+    FROM filtered WHERE CASE WHEN $board THEN task_status IN ('waiting','active','done')
+                             ELSE $status = '' OR task_status = $status END
   ),
   page AS (
     SELECT task_id, topic_row, source, bot_id, task_title, task_updated, 1 AS visible
@@ -131,9 +135,9 @@ export function queryTasks(
     $offset: query.offset, $limit: query.limit, $selected: query.selectedId ?? '',
     $waiting: query.offsets.waiting, $active: query.offsets.active, $done: query.offsets.done,
   }) as unknown as TaskRow[]
-  const { waiting, active, done, waiting_total } = rows[0]!
+  const { waiting, active, done, failed, unverified, waiting_total } = rows[0]!
   return {
-    counts: { waiting, active, done },
+    counts: { waiting, active, done, ...(failed && { failed }), ...(unverified && { unverified }) },
     waitingTotal: waiting_total,
     rows: rows.flatMap(row => row.task_id ? [{
       id: row.task_id,

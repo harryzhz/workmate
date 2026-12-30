@@ -1,4 +1,7 @@
-import { stripCapabilityLinks, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
+import { captureAdmissions, isLater, rememberDeliveredSources, sourceTime } from './topic-admissions.js'
+import type { ExecutionResult } from '../topics/topic-execution.js'
+import type { TaskOutcome } from '../topics/topic-lifecycle.js'
+import { isTopicStatus, stripCapabilityLinks, type InboundLarkMessage, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
 import { boardText } from '../topics/topic-board-privacy.js'
 import type { BridgeDatabase } from './database.js'
 
@@ -79,6 +82,8 @@ export interface ChatTopicStatusCounts {
   readonly active: number
   readonly waiting: number
   readonly done: number
+  readonly failed?: number
+  readonly unverified?: number
 }
 
 export interface ChatTopicRow {
@@ -108,8 +113,7 @@ export interface ChatTopicRow {
 }
 
 function normalizeStatus(raw: string | undefined): TopicStatus {
-  if (raw === 'waiting' || raw === 'done') return raw
-  return 'active'
+  return isTopicStatus(raw) ? raw : 'active'
 }
 
 function normalizeTitleSource(raw: string | undefined): TopicTitleSource {
@@ -171,6 +175,65 @@ export class TopicRepo {
     private readonly retentionMs = DEFAULT_CHAT_TOPIC_RETENTION_MS,
   ) {
     this.db.registerTextFunction('workmate_board_title', title => boardText(title || '未命名话题'))
+  }
+
+  // Source identifiers stay inside the lifecycle code, never in topic DTOs.
+  taskEvidence(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>) {
+    const row = this.db.prepare(
+      `SELECT task_outcome AS outcome, task_source_at_ms AS sourceTime, task_source_id AS sourceId,
+              task_follow_up_error AS followUpError, task_result_started_at_ms AS started, task_result_order AS seq
+         FROM chat_topics WHERE chat_id = ? AND topic_anchor = ?`,
+    ).get(key.chatId, key.topicAnchor) as {
+      outcome: TaskOutcome | null; sourceTime: number | null; sourceId: string | null
+      followUpError: string | null; started: number | null; seq: number | null
+    } | undefined
+    if (!row) return undefined
+    const { started, seq, ...evidence } = row
+    return { ...evidence, position: started != null && seq != null ? { startedAtMs: started, order: seq } : undefined }
+  }
+
+  recordFailedFollowUp(key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): void {
+    this.db.prepare(`UPDATE chat_topics SET task_follow_up_error = hex(randomblob(16)), task_outcome = 'failed'
+      WHERE chat_id = ? AND topic_anchor = ? AND closed_at_ms IS NULL`).run(key.chatId, key.topicAnchor)
+  }
+
+  /** Called before an abandoned row cascades away, even after the service has stopped. */
+  interruptAdmission(id: string): void {
+    const [admission] = captureAdmissions(this.db, [{ id }])
+    if (!admission) return
+    const topic = this.getTopic(admission.chatId, admission.topicAnchor)
+    if (!topic || (topic.status === 'done' && topic.statusReason !== 'auto_done')) return
+    const last = this.taskEvidence(topic)
+    if (isLater(last?.position, admission)) return
+    this.recordTaskOutcome(topic, last?.followUpError ? 'failed' : 'interrupted', {
+      source: { messageId: admission.messageId, createTimeMs: admission.sourceTime ?? undefined },
+      sessionId: admission.sessionId ?? undefined,
+      position: admission,
+    })
+  }
+
+  recordTaskOutcome(
+    key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
+    outcome: TaskOutcome | null,
+    result?: Pick<ExecutionResult, 'source' | 'sessionId' | 'position' | 'newerReceipt'>,
+  ): void {
+    const { source, position, sessionId, newerReceipt = false } = result ?? {}
+    const time = source ? sourceTime(source) : null
+    this.db.prepare(
+      `UPDATE chat_topics SET task_outcome = $outcome,
+         task_source_id = COALESCE($source, task_source_id),
+         task_result_started_at_ms = CASE WHEN $source IS NULL THEN task_result_started_at_ms ELSE $started END,
+         task_result_order = CASE WHEN $source IS NULL THEN task_result_order ELSE $seq END,
+         task_source_at_ms = CASE WHEN $source IS NULL THEN task_source_at_ms ELSE $time END,
+         task_result_session_id = CASE WHEN $source IS NULL THEN task_result_session_id ELSE $session END,
+         latest_session_id = CASE WHEN $newerReceipt THEN latest_session_id ELSE COALESCE($session, latest_session_id) END,
+         task_follow_up_error = CASE WHEN $outcome IN ('delivered', 'manual_reopen') THEN NULL ELSE task_follow_up_error END
+       WHERE chat_id = $chat AND topic_anchor = $anchor`,
+    ).run({
+      $started: position?.startedAtMs ?? null, $seq: position?.order ?? null, $newerReceipt: Number(newerReceipt),
+      $outcome: outcome, $source: source?.messageId ?? null, $time: time, $session: sessionId ?? null,
+      $chat: key.chatId, $anchor: key.topicAnchor,
+    })
   }
 
   getTopic(rawChatId: string, rawTopicAnchor: string): ChatTopicRecord | undefined {
@@ -274,14 +337,6 @@ export class TopicRepo {
     return undefined
   }
 
-  listWaitingInteractions(): ChatTopicRecord[] {
-    const rows = this.db.prepare(
-      `SELECT * FROM chat_topics WHERE status = 'waiting'
-        AND status_reason IN ('approval', 'ask_user', 'pending_interaction') LIMIT ?`,
-    ).all(this.maxRows) as unknown as ChatTopicRow[]
-    return rows.map(hydrateRow)
-  }
-
   listManagedReactions(botId: string) {
     return this.db.prepare(
       `SELECT chat_id AS chatId, topic_anchor AS topicAnchor,
@@ -317,6 +372,14 @@ export class TopicRepo {
       )
       .get(rootMessageId, botId, reactionId) as { found?: number } | undefined
     return Boolean(hit?.found)
+  }
+
+  creditReply(input: UpsertChatTopicInput, sources: readonly InboundLarkMessage[]): ChatTopicRecord | undefined {
+    return this.db.transaction(() => {
+      const saved = this.upsertTopic(input)
+      if (saved && sources.length) rememberDeliveredSources(this.db, saved, sources)
+      return saved
+    })
   }
 
   upsertTopic(input: UpsertChatTopicInput): ChatTopicRecord | undefined {
@@ -448,6 +511,7 @@ export class TopicRepo {
     const shouldReplaceTitle =
       Boolean(fields.incomingTitle) &&
       (!existing.title.trim() ||
+        (input.incrementTurnCount && !existing.turnCount && existing.titleSource === 'heuristic') ||
         fields.incomingSource === 'manual' ||
         (fields.incomingSource === 'llm' && existing.titleSource !== 'manual') ||
         titleSourceRank(fields.incomingSource) > titleSourceRank(existing.titleSource))
@@ -462,7 +526,7 @@ export class TopicRepo {
           ? input.statusReason.trim()
           : null
     const nextClosedAtMs =
-      nextStatus === 'done'
+      nextStatus === 'done' && nextStatusReason !== 'auto_done'
         ? (existing.closedAtMs ?? fields.nowMs)
         : input.status
           ? null
@@ -727,15 +791,11 @@ export class TopicRepo {
           GROUP BY status`,
       )
       .all(...params) as unknown as Array<{ status: string; cnt: number }>
-    let active = 0
-    let waiting = 0
-    let done = 0
+    const counts: { -readonly [K in keyof ChatTopicStatusCounts]: number } = { active: 0, waiting: 0, done: 0 }
     for (const row of rows) {
-      if (row.status === 'active') active = Number(row.cnt)
-      else if (row.status === 'waiting') waiting = Number(row.cnt)
-      else if (row.status === 'done') done = Number(row.cnt)
+      if (isTopicStatus(row.status)) counts[row.status] = Number(row.cnt)
     }
-    return { active, waiting, done }
+    return counts
   }
 
   listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {

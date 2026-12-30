@@ -9,6 +9,7 @@ import { clampTaskPages, INITIAL_TASK_QUERY, resetTaskPages } from './task-model
 export function useTasks(revision: number) {
   const [query, setQuery] = useState(INITIAL_TASK_QUERY)
   const [search, setSearch] = useState('')
+  const listStatus = useRef<TaskQuery['status']>(undefined)
   const [selected, setSelected] = useState<TaskView | null>(null)
   const [snapshot, setSnapshot] = useState<{ data: TasksPayload; query: TaskQuery; at: number }>()
   const [error, setError] = useState('')
@@ -66,7 +67,11 @@ export function useTasks(revision: number) {
 
   return {
     query, search, selected: error ? null : selected, snapshot, error, refresh, setSelected, setSearch,
-    filter: (patch: Partial<TaskQuery>) => setQuery(old => resetTaskPages(old, patch)),
+    filter: (patch: Partial<TaskQuery>) => {
+      if (query.view === 'list') listStatus.current = query.status
+      const change = query.view === 'board' && patch.view === 'list' ? { status: listStatus.current, ...patch } : patch
+      setQuery(old => resetTaskPages(old, change))
+    },
     paginate: (patch: Partial<TaskQuery>) => setQuery(old => ({ ...old, ...patch })),
   }
 }

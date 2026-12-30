@@ -7,7 +7,7 @@ import { formatTime } from '../state.js'
 import type {
   ApprovalDecision, PendingToolApprovalView, PendingUserQuestionView, TaskView,
 } from '../types.js'
-import { taskDeadline } from '../views/task-model.js'
+import { taskDeadline, taskStateDetail } from '../views/task-model.js'
 import { topicActionTarget, topicStatusTag, TopicTitleEditor } from '../views/TopicsListPanel.js'
 import { getQuestionWaitHint, PendingQuestionsBanner, useQuestionDrafts } from './PendingQuestionsBanner.js'
 
@@ -183,6 +183,7 @@ function Confirmation({ item, actions, drafts, open }: {
 function TaskHeading({ task, actions }: { task: TaskView; actions: TaskActions }) {
   const [title, setTitle] = useState<string>()
   const { topic } = task
+  const stateDetail = taskStateDetail(task)
   const rename = () => {
     const clean = title?.trim()
     if (!topic || !clean || clean === topic.title) return setTitle(undefined)
@@ -221,6 +222,7 @@ function TaskHeading({ task, actions }: { task: TaskView; actions: TaskActions }
       <div className="fb-task-detail-origin">
         {[task.chatName, task.botName, task.turnCount ? `${task.turnCount} 轮` : ''].filter(Boolean).join(' · ')}
       </div>
+      {stateDetail && <div className="fb-task-detail-origin">{stateDetail}</div>}
       {topic?.summaryText && <p>{topic.summaryText}</p>}
     </>
   )

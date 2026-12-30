@@ -36,12 +36,17 @@ import {
   deriveInitialCollabTaskTitle,
   resolveCanonicalTaskAnchor,
 } from '../storage/collab-task-repo.js'
+import { latestMember } from '../storage/topic-admissions.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
 import { normalizeOriginHuman, resolveBatchOriginHuman } from './origin-human.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
-import { confirmedReplyId } from './thread-participation.js'
+import { handoffFailure } from '../peer/helpers.js'
+import {
+  settleLiveReply, settleTopicBatch, settleTopicTurn, topicSourceIds, waitForImmediateHandoffs,
+} from './topic-settlement.js'
+import { confirmedReplyId } from './confirmed-reply.js'
 import { FinalReplyError, recordClaimedReplyFailure } from './reply-failure.js'
 import { sendReplyWithCardFallback, type ReplyNotice } from './reply-fallback.js'
 import { extractOriginHumanFromExecutingContext } from './turn-execution-envelope.js'
@@ -622,7 +627,10 @@ export class TurnReplyDelivery {
     }
 
     const surviving = this.resolveSurvivingBatchForReply(input, latestItem)
-    if (surviving.cancelled) return surviving.settlement
+    if (surviving.cancelled) {
+      settleTopicBatch(batchItems, 'interrupted')
+      return surviving.settlement
+    }
 
     const intermediateSentCount = batchItems.reduce(
       (sum, item) => sum + item.activeTurn.intermediateSentCount,
@@ -655,6 +663,8 @@ export class TurnReplyDelivery {
     const normalizedQueueWaitMs = Math.min(latencyMs, Math.max(0, Math.round(queueWaitMs)))
     const normalizedExecMs = Math.min(latencyMs, Math.max(0, Math.round(execMs)))
     if (outcome.isSilentSkip) {
+      await waitForImmediateHandoffs(batchItems, this.host.shutdownSignal)
+      settleLiveReply(this.registry, batchItems, surviving.deliveryItem, 'silent')
       this.recordBatchSilentSkip({
         input,
         latestItem,
@@ -679,7 +689,7 @@ export class TurnReplyDelivery {
       if (delivered.cancelled) return delivered.settlement
       // /stop and recall can arrive while the final Feishu request is in flight,
       // after the batch has already left the active-turn registry.
-      let handoff: 'handoff' | 'stopped' | undefined
+      let handoff: 'handoff' | 'failed' | 'unconfirmed' | undefined
       if (surviving.deliveryItem.cancelController.signal.aborted || this.host.isDisposed() ||
           (outcome.silencedItem && pending)) {
         this.clearBatchPendingHandoffs(batchItems)
@@ -693,19 +703,11 @@ export class TurnReplyDelivery {
           normalizedReply: delivered.normalizedReply,
         })
       }
-      const deliveredFinal = delivered.normalizedReply && delivered.sentReply?.messageId?.trim()
-      const target = surviving.deliveryItem.activeTurn.topicExecution
-      const live = new Set(this.registry.liveTopicMembers(target, batchItems))
-      for (const item of batchItems) {
-        const execution = item.activeTurn.topicExecution
-        if (!execution) continue
-        if (!live.has(item)) {
-          // A withdrawn tail must not overrule a surviving member when the topic drains.
-          execution.outcome = live.size ? 'joined' : 'stopped'
-        } else if (execution.outcome !== 'handoff') {
-          execution.outcome = handoff ?? (deliveredFinal ? 'delivered' : 'stopped')
-        }
-      }
+      await waitForImmediateHandoffs(batchItems, this.host.shutdownSignal)
+      const final = pending ? 'stopped'
+        : !outcome.hasFinalText || !delivered.normalizedReply ? 'silent'
+          : confirmedReplyId(surviving.deliveryItem.msg, delivered.sentReply) ? 'delivered' : 'unconfirmed'
+      settleLiveReply(this.registry, batchItems, surviving.deliveryItem, handoff ?? final)
     }
 
     return this.computePostSettleDisposition(acquired, effectiveDecision, outcome.isSilentSkip)
@@ -949,6 +951,7 @@ export class TurnReplyDelivery {
         },
       )
       if (delivered.cancelled) {
+        settleTopicBatch(batchItems, 'interrupted')
         this.clearBatchPendingHandoffs(batchItems)
         if (delivered.revisedText && delivered.sent?.messageId?.trim()) {
           this.recordStoppedReply(deliveryItem, acquired.sessionId, delivered.routeKey, delivered.revisedText, delivered.sent)
@@ -973,8 +976,10 @@ export class TurnReplyDelivery {
       // The batch was claimed before sending. Do not re-enter runtime failure handling.
       const result = recordClaimedReplyFailure(this.host, this.hydrator, params, err)
       if (result === 'cancelled') {
+        settleTopicBatch(batchItems, 'interrupted')
         return { cancelled: true, settlement: this.computeCancelDisposeDecision(acquired, effectiveDecision.routeKey) }
       }
+      settleTopicBatch(batchItems, err instanceof FinalReplyError && err.outcome === 'unknown' ? 'unconfirmed' : 'failed')
       const settlement = err instanceof FinalReplyError
         ? this.computeDefaultFailureSettlement(acquired, effectiveDecision.routeKey, deliveryItem.activeTurn, params.intermediateSentCount)
         : this.computePostSettleDisposition(acquired, effectiveDecision, false)
@@ -1001,7 +1006,6 @@ export class TurnReplyDelivery {
   private recordStoppedReply(item: QueuedWorkerTurnItem, sessionId: string, routeKey: string, text: string, sent?: SendLarkReplyResult): void {
     const { activeTurn: turn, msg, traceId } = item
     this.markReply(item, sessionId, routeKey, text, sent)
-    if (turn.topicExecution) turn.topicExecution.outcome = 'stopped'
     this.host.store.recordEvent({
       botId: turn.botId, chatId: msg.chatId, routeKey, sessionId, traceId,
       durationMs: Date.now() - turn.startedAtMs, kind: 'reply',
@@ -1136,7 +1140,7 @@ export class TurnReplyDelivery {
     readonly deliveredRouteKey: string
     readonly sentReply?: SendLarkReplyResult
     readonly normalizedReply: string
-  }): Promise<'handoff' | 'stopped' | undefined> {
+  }): Promise<'handoff' | 'failed' | 'unconfirmed' | undefined> {
     const {
       input: {
         bot,
@@ -1162,7 +1166,7 @@ export class TurnReplyDelivery {
       item.activeTurn.pendingHandoff = undefined
     }
     if (!stagedHandoff) return undefined
-    if (!this.host.peerCollab) return 'stopped'
+    if (!this.host.peerCollab) return 'failed'
 
     const liveExecCtx = this.registry.getExecutingTurnContext(acquired.sessionId)
     const resolvedHandoffOrigin = this.resolveHandoffOriginHuman(
@@ -1176,6 +1180,8 @@ export class TurnReplyDelivery {
         bot,
         transport,
         msg: deliveryItem.msg,
+        sourceIds: this.registry.liveTopicMembers(deliveryItem.activeTurn.topicExecution, batchItems)
+          .flatMap(item => topicSourceIds(item.activeTurn)),
         decision: effectiveDecision,
         pending: stagedHandoff,
         traceId: latestItem.traceId,
@@ -1192,7 +1198,7 @@ export class TurnReplyDelivery {
       this.host.ctx.logger.warn(
         `[workmate][trace=${latestItem.traceId}][bot=${bot.id}] turn-end staged handoff dispatch error: ${err instanceof Error ? err.message : String(err)}`,
       )
-      return 'stopped'
+      return handoffFailure(err)
     }
   }
 
@@ -1228,8 +1234,10 @@ export class TurnReplyDelivery {
     for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.appsAnswers)
     const controlledAbort = this.resolveControlledAbortSpec(input, targetCtx)
     if (controlledAbort) {
+      settleTopicBatch(batchItems, 'interrupted')
       return this.handleControlledAbortFailure(input, targetCtx, controlledAbort)
     }
+    settleTopicBatch(batchItems, err instanceof TurnAbortedError ? 'interrupted' : 'failed')
     return this.handleGeneralBatchError(input, targetCtx)
   }
 
@@ -1344,6 +1352,7 @@ export class TurnReplyDelivery {
 
     await this.closeBatchCot(nonRecoverableItems, 'interrupted', { notice: err.message })
     for (const item of nonRecoverableItems) {
+      settleTopicTurn(item.activeTurn, 'interrupted')
       this.registry.claimActiveTurn(item.activeTurn)
       item.activeTurn.reactionRemoved = true
       if (item.activeTurn !== targetTurn && item.activeTurn.reactionId) {
@@ -1639,6 +1648,7 @@ export class TurnReplyDelivery {
             sessionId,
             userText: decision.userText,
             rawText: msg.text,
+            localBusSynthetic: msg.localBusSynthetic,
             hasImages: msg.imageKeys.length > 0,
           })
         : undefined
@@ -1679,6 +1689,7 @@ export class TurnReplyDelivery {
       model: collabMeta?.appsModel?.model ?? decision.model }) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       finalInterruption: collabMeta?.finalInterruption,
+      target: msg,
       botId: bot.id,
       transport,
       chatId: msg.chatId,
@@ -1697,6 +1708,9 @@ export class TurnReplyDelivery {
       return { routeKey: decision.routeKey, revisedText: '', cancelled: transmission.cancelled }
     }
     const { sent } = transmission
+    if (!transmission.cancelled && collabMeta?.finalInterruption && !confirmedReplyId(msg, sent)) {
+      throw new FinalReplyError('unknown')
+    }
     const { routeKey, promotedFromScope } = this.syncReplyRouteAliases(bot, msg, decision, sent, sessionId)
     if (transmission.cancelled) return { routeKey, sent, revisedText: transmission.text, cancelled: true }
     const result = {
@@ -1719,14 +1733,16 @@ export class TurnReplyDelivery {
     // Keep the transport, route aliases and handoff on the original recipient. Only the
     // topic ledger follows a live sibling, rechecked after the send in case of recall.
     const target = collabMeta?.execution
-    const source = target && collabMeta.batchItems
-      ? this.registry.liveTopicMembers(target, collabMeta.batchItems).at(-1) : undefined
+    const members = target && collabMeta.batchItems
+      ? this.registry.liveTopicMembers(target, collabMeta.batchItems) : undefined
+    const source = members && latestMember(members, item => item.activeTurn.topicExecution?.position)
     if (target && collabMeta.batchItems && !source) return result
     const alternate = source && source.msg !== msg ? source : undefined
     await this.host.topics
       ?.recordReplyDelivery({
         bot,
         msg: alternate?.msg ?? msg,
+        creditedSources: members?.flatMap(item => item.activeTurn.topicExecution?.currentSources?.() ?? [item.msg]),
         sessionMode: decision.sessionMode,
         replyMode: decision.replyMode,
         routeKey,

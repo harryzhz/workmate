@@ -11,6 +11,7 @@ import {
   dispatchLarkApiRequest,
   type LarkBridgeManager,
 } from '../src/index.js'
+import { reconcileTopicHistory } from '../src/storage/topic-evidence.js'
 import { TopicService } from '../src/topics/topic-service.js'
 import { FeishuApprovalService } from '../src/approval-service.js'
 import { resolveFeishuApprovalOrigin, type TopicInteraction } from '../src/approval-policy.js'
@@ -1807,10 +1808,10 @@ it.each(['sent', 'failed'])('restores a %s question to the original topic until 
   topics = new TopicService({ ctx, store, getTransport: () => undefined })
   const restored = new FeishuAskUserService({ ...host, ...events })
   try {
+    reconcileTopicHistory(store.db)
     restored.start()
-    topics.reconcileWaitingTopics()
     expect(read()?.status).toBe('waiting')
-    expect(store.topicRepo.getTopic(chatId, 'om_elsewhere')?.status).toBe('active')
+    expect(store.topicRepo.getTopic(chatId, 'om_elsewhere')?.status).toBe('failed')
     expect(store.topicRepo.getTopic(chatId, 'om_child')).toBeUndefined()
     host.resumeQuestion.mockImplementationOnce(() => true)
     if (delivery === 'sent') await restored.handleCardAction(click(id))
@@ -1819,9 +1820,10 @@ it.each(['sent', 'failed'])('restores a %s question to the original topic until 
       expect(restored.answerFromOwnerWeb(id, { skip: true }).ok).toBe(true)
     }
     expect(host.resumeQuestion).toHaveBeenCalledOnce()
-    expect(read()?.status).toBe('waiting')
+    expect(read()).toMatchObject({ status: 'active', statusReason: 'queued' })
     host.resumeQuestion.mock.calls[0]![0].onAccepted()
-    expect(read()?.status).toBe('active')
+    // A dispatch ACK alone cannot repair the interrupted turn from before the restart.
+    expect(read()).toMatchObject({ status: 'failed', statusReason: 'interrupted' })
     expect(host.sendOriginCard).toHaveBeenCalledOnce()
   } finally { restored.dispose(); topics.dispose() }
 })
@@ -1869,8 +1871,8 @@ it('restores both cards but only an originally valid question holds the reopened
   topics = makeTopics()
   const restored = new FeishuAskUserService(hooks)
   try {
+    reconcileTopicHistory(store.db)
     restored.start()
-    topics.reconcileWaitingTopics()
     expect(restored.listPending()).toHaveLength(2)
     expect(host.sendOriginCard).toHaveBeenCalledTimes(2)
     expect(read().status).toBe('waiting')
@@ -1918,6 +1920,6 @@ it('keeps the original topic waiting for an undelivered approval after the quest
     expect(status()).toBe('waiting')
     await vi.advanceTimersByTimeAsync(5000)
     expect(await approval).toMatchObject({ outcome: 'rejected', status: 'timed_out' })
-    expect(status()).toBe('active')
+    expect(status()).toBe('failed')
   } finally { approvals.dispose(); questions.dispose(); topics.dispose() }
 })

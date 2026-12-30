@@ -9,7 +9,7 @@ import { TaskDetailDrawer } from '../components/TaskDetailDrawer.js'
 import { CountSegmentedSwitch, FilterTabs, ListFilterBar, SelectMenu } from '../components/fields.js'
 import { formatTime } from '../state.js'
 import type { TaskQuery, TaskView, TopicStatus } from '../types.js'
-import { TASK_LABELS, TASK_STATES, taskActivity, taskTotal, taskUpdateTime } from './task-model.js'
+import { TASK_EXCEPTIONS, TASK_FILTERS, TASK_LABELS, TASK_STATES, taskActivity, taskTotal, taskUpdateTime } from './task-model.js'
 import { useTasks } from './use-tasks.js'
 
 type TaskPage = ReturnType<typeof useTasks>
@@ -27,19 +27,20 @@ function TaskStatus({ status }: { status: TopicStatus }) {
 
 function TaskItem({ task, page }: { task: TaskView; page: TaskPage }) {
   const hint = taskActivity(task)
-  const hasInteraction = task.questions.length + task.approvals.length > 0
+  const showHint = task.questions.length + task.approvals.length > 0 ||
+    (task.status === 'active' && !!task.topic?.statusReason && task.topic.statusReason !== 'running')
   const time = (
     <time title={new Date(task.updatedAtMs).toLocaleString()} dateTime={new Date(task.updatedAtMs).toISOString()}>
       {taskUpdateTime(task.updatedAtMs, page.snapshot!.at)}
     </time>
   )
   const title = <span className="fb-task-title" title={task.title}>{task.title}</span>
-  const activity = hint && <span className="fb-task-hint" data-pending={hasInteraction || undefined}>{hint}</span>
+  const activity = hint && <span className="fb-task-hint" data-pending={task.status === 'waiting' || undefined}>{hint}</span>
   const meta = [task.chatName, task.botName].filter(Boolean).join(' · ')
   if (page.query.view === 'list') {
     return (
       <button type="button" className="fb-task-row" onClick={() => page.setSelected(task)}>
-        <span className="fb-task-name">{title}{hasInteraction && activity}</span>
+        <span className="fb-task-name">{title}{showHint && activity}</span>
         <TaskStatus status={task.status} />
         <span className="fb-task-source" title={task.chatName}>{task.chatName}</span>
         <span className="fb-task-bot" title={task.botName}>{task.botName}</span>
@@ -57,7 +58,7 @@ function TaskItem({ task, page }: { task: TaskView; page: TaskPage }) {
   )
 }
 
-function TaskPager({ page, status }: { page: TaskPage; status?: TopicStatus }) {
+function TaskPager({ page, status }: { page: TaskPage; status?: (typeof TASK_STATES)[number] }) {
   const { query, paginate, snapshot } = page
   const total = taskTotal(snapshot!.data.counts, status ?? query.status)
   if (total <= query.limit) return null
@@ -111,6 +112,8 @@ function TaskResults({ page }: { page: TaskPage }) {
 function TaskToolbar({ page }: { page: TaskPage }) {
   const { query, snapshot, filter, search, setSearch } = page
   const { bots, sources, counts } = snapshot?.data ?? {}
+  const list = query.view === 'list'
+  const statuses = list ? TASK_FILTERS : TASK_EXCEPTIONS
   return (
     <>
       <div className="fb-view-bar">
@@ -120,19 +123,17 @@ function TaskToolbar({ page }: { page: TaskPage }) {
           options={[{ value: 'board', label: '任务状态' }, { value: 'list', label: '列表' }]}
           onChange={view => filter({ view })}
         />
-        {query.view === 'list' && (
-          <div className="fb-view-bar-right">
-            <FilterTabs<TopicStatus | 'all'>
-              label="任务状态筛选"
-              value={query.status ?? 'all'}
-              options={[
-                { value: 'all', label: '全部', count: counts && taskTotal(counts) },
-                ...TASK_STATES.map(value => ({ value, label: TASK_LABELS[value], count: counts?.[value] })),
-              ]}
-              onChange={status => filter({ status: status === 'all' ? undefined : status })}
-            />
-          </div>
-        )}
+        <div className="fb-view-bar-right" data-list={list || undefined}>
+          <FilterTabs<TopicStatus | 'all'>
+            label={list ? '任务状态筛选' : '查看其他任务'}
+            value={query.status ?? 'all'}
+            options={[
+              ...(list ? [{ value: 'all' as const, label: '全部', count: counts && taskTotal(counts) }] : []),
+              ...statuses.map(value => ({ value, label: TASK_LABELS[value], count: counts && taskTotal(counts, value) })),
+            ]}
+            onChange={status => filter({ view: 'list', status: status === 'all' ? undefined : status })}
+          />
+        </div>
       </div>
       <ListFilterBar
         query={search}

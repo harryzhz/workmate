@@ -1,4 +1,5 @@
-import type { TopicStatus } from '@workmate/channel-lark'
+import { TOPIC_STATUSES, topicStatusLabel, type TopicStatus } from '@workmate/channel-lark'
+import type { ChatTopicStatusCounts } from '../storage/topic-repo.js'
 
 export const BOARD_STATUSES = ['waiting', 'active', 'done'] as const satisfies readonly TopicStatus[]
 
@@ -18,7 +19,7 @@ export interface PublicTopicBoardPayload {
   readonly ok: true
   readonly chatId: string
   readonly chatName: string
-  readonly counts: Readonly<Record<TopicStatus, number>>
+  readonly counts: ChatTopicStatusCounts
   readonly totalMatched: number
   readonly limit: number
   readonly offsets: Readonly<Partial<Record<TopicStatus | 'list', number>>>
@@ -139,6 +140,11 @@ time, small, .state, .tab { white-space: nowrap; }
   background: linear-gradient(to right, currentColor 50%, transparent 50%);
   box-shadow: inset 0 0 0 1.5px var(--paper);
 }
+.state.failed::before, .state.unverified::before {
+  text-align: center; line-height: 11px; font-size: 11px; font-weight: 650;
+}
+.state.failed::before { content: '!'; color: var(--dsw-alias-state-warn-primary); }
+.state.unverified::before { content: '?'; color: var(--muted); }
 .state.done::before {
   content: '✓'; text-align: center; line-height: 14px; font-size: 11px; font-weight: 700;
   background: var(--dsw-alias-state-success-primary); color: var(--paper); border: none;
@@ -180,8 +186,11 @@ body:has(dialog[open]) { overflow: hidden; }
 @media (max-width: 760px) {
   .fb-container { padding: 16px; }
   .board { grid-template-columns: minmax(0, 1fr); }
-  .tabs { width: 100%; justify-content: space-between; gap: 0; }
-  .tab { min-height: 38px; padding-inline: 5px; font-size: 12px; }
+  .tabs[data-view='list'] {
+    display: grid; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .tab { justify-content: center; min-height: 38px; padding-inline: 5px; font-size: 12px; }
   button, .search, .segment button { min-height: 42px; }
   .thead { display: none; }
   .row { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; gap: 6px 10px; }
@@ -197,7 +206,8 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
 (function () {
   const byId = id => document.getElementById(id);
   const boot = JSON.parse(byId('board-bootstrap').textContent);
-  const labels = { all: '全部', waiting: '待确认', active: '进行中', done: '已完成' };
+  const labels = { all: '全部', ...boot.labels };
+  const otherStatuses = Object.keys(boot.labels).filter(key => !boot.statuses.includes(key));
   const tasks = byId('topic-list'), tabs = byId('status-tabs'), input = byId('search-input');
   const dialog = byId('detail'), body = byId('detail-body');
   const refresh = byId('refresh-btn'), error = byId('board-err');
@@ -289,16 +299,21 @@ const BOARD_PAGE_CLIENT_SCRIPT = `
   function controls() {
     byId('view-board').setAttribute('aria-pressed', String(view === 'board'));
     byId('view-list').setAttribute('aria-pressed', String(view === 'list'));
-    tabs.hidden = view === 'board';
+    const list = view === 'list';
+    tabs.hidden = false;
+    tabs.setAttribute('data-view', view);
+    tabs.setAttribute('aria-label', list ? '列表状态筛选' : '查看其他任务');
     tabs.textContent = '';
-    if (tabs.hidden) return;
-    for (const key of ['all', ...boot.statuses]) {
-      const button = el('button', 'tab' + (status === key ? ' active' : ''));
-      const count = key === 'all' ? Object.values(data.counts).reduce((a, b) => a + b, 0) : data.counts[key];
-      button.setAttribute('aria-pressed', String(status === key));
+    const keys = list ? ['all', ...boot.statuses, ...otherStatuses] : otherStatuses;
+    for (const key of keys) {
+      const selected = list && status === key;
+      const button = el('button', 'tab' + (selected ? ' active' : ''));
+      const count = key === 'all' ? Object.values(data.counts).reduce((a, b) => a + b, 0) : data.counts[key] ?? 0;
+      button.setAttribute('aria-pressed', String(selected));
       button.append(el('span', '', labels[key]), el('small', '', count));
       button.onclick = () => {
-        if (status === key) return;
+        if (selected) return;
+        view = 'list';
         status = key;
         controls();
         load();
@@ -405,7 +420,8 @@ export function renderChatBoardHtml(options: {
   readonly ticket: string
 }): string {
   const { initialPayload, apiPath, ticket } = options
-  const bootstrapJson = serializeSafeInlineJson({ apiPath, ticket, statuses: BOARD_STATUSES, initial: initialPayload })
+  const labels = Object.fromEntries(TOPIC_STATUSES.map(status => [status, topicStatusLabel(status)]))
+  const bootstrapJson = serializeSafeInlineJson({ apiPath, ticket, labels, statuses: BOARD_STATUSES, initial: initialPayload })
   const pageTitle = initialPayload.chatName ? `${initialPayload.chatName} · 任务` : '本群任务'
 
   return `<!doctype html>

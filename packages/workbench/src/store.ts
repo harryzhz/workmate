@@ -11,6 +11,7 @@ import {
   type CollabTeamGroupBinding,
   type DiscoveredLarkChat,
   type EffectiveGroupInspection,
+  type InboundLarkMessage,
   type LarkBotConfig,
   type LarkBotStatus,
   type LarkGroupConfig,
@@ -21,6 +22,8 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { terminateHandoff, trackHandoff, type HandoffIdentity } from './storage/topic-handoffs.js'
+import { readTopicWork, type TopicKey } from './storage/topic-evidence.js'
 import { revokeUnavailableOrigins, type AppsMessageOrigin } from './apps/message-origin.js'
 import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
@@ -168,6 +171,7 @@ export class LarkBridgeStore {
     })
     this.runtimeRepo = new RuntimeRepo(this.db)
     this.recallWrites = recallWrites(this.db)
+    this.recallWrites.topics.onChange = topic => this.notifyTopicWork(topic)
     this.memoryRepo = new MemoryRepo(this.db)
     this.telemetryRepo = new TelemetryRepo(this.db, this.configRepo, maxAuditEvents)
     this.targetResolver = new ChatTargetResolver(this.db, this.configRepo)
@@ -224,6 +228,7 @@ export class LarkBridgeStore {
   }
 
   close(): void {
+    this.topicWorkListeners.clear()
     this.previewAccess?.detach()
     this.localPeerOpenIdCache.clear()
     for (const queue of Object.values(this.recallWrites)) queue.close()
@@ -377,11 +382,14 @@ export class LarkBridgeStore {
   }
 
   deleteBot(id: string): boolean {
+    // Deleting a bot removes its work in bulk, even for topics owned by another bot.
+    const work = this.topicWorkListeners.size ? readTopicWork(this.db, undefined, { botId: id }) : []
     const deleted = this.configRepo.deleteBot(id)
     if (deleted) {
       this.localPeerOpenIdCache.deleteBot(id)
       revokeUnavailableOrigins(this, id)
       this.previewAccess?.recheck()
+      for (const topic of work) this.notifyTopicWork(topic)
     }
     return deleted
   }
@@ -864,12 +872,47 @@ export class LarkBridgeStore {
     return this.runtimeRepo.getReminder(id)
   }
 
+  private readonly topicWorkListeners = new Set<(topic: TopicKey, failed?: boolean) => void>()
+
+  onTopicWorkChanged(listener: (topic: TopicKey, failed?: boolean) => void): () => void {
+    this.topicWorkListeners.add(listener)
+    return () => this.topicWorkListeners.delete(listener)
+  }
+
+  private notifyTopicWork(topic: TopicKey, failed?: boolean): void {
+    for (const listener of this.topicWorkListeners) listener(topic, failed)
+  }
+
+  // Capture the old link before removal. Re-evaluate only affected roots, including
+  // when a reminder is moved or a persisted queue entry is claimed.
+  private changeTopicWork<T>(
+    source: { turnId: string } | { reminderId: string }, write: () => T,
+    failed = false,
+  ): T {
+    if (!failed && !this.topicWorkListeners.size) return write()
+    const [before] = readTopicWork(this.db, undefined, source)
+    // Archive and retain the error together, even while the sender is still unwinding.
+    const result = failed && before ? this.db.transaction(() => {
+      const saved = write()
+      this.topicRepo.recordFailedFollowUp(before)
+      return saved
+    }) : write()
+    const [after] = readTopicWork(this.db, undefined, source)
+    if (before?.chatId === after?.chatId && before?.topicAnchor === after?.topicAnchor) return result
+    if (before) this.notifyTopicWork(before, failed)
+    if (after) this.notifyTopicWork(after)
+    return result
+  }
+
   upsertReminder(raw: unknown): LarkReminderItem {
-    return this.runtimeRepo.upsertReminder(raw)
+    const input = raw as Partial<LarkReminderItem> | null
+    if (!input?.id) return this.runtimeRepo.upsertReminder(raw)
+    const failed = input.status === 'archived' && input.resolution === 'error'
+    return this.changeTopicWork({ reminderId: input.id }, () => this.runtimeRepo.upsertReminder(raw), failed)
   }
 
   deleteReminder(id: string): boolean {
-    return this.runtimeRepo.deleteReminder(id)
+    return this.changeTopicWork({ reminderId: id }, () => this.runtimeRepo.deleteReminder(id))
   }
 
   listPendingTurns(scope?: Pick<LarkPendingTurn, 'botId' | 'chatId'>): LarkPendingTurn[] {
@@ -892,7 +935,7 @@ export class LarkBridgeStore {
   upsertPendingTurn(turn: LarkPendingTurn): LarkPendingTurn {
     const current = this.recallWrites.previews.reconcile(turn)
     if (!current) return turn
-    const saved = this.runtimeRepo.upsertPendingTurn(current)
+    const saved = this.changeTopicWork({ turnId: turn.id }, () => this.runtimeRepo.upsertPendingTurn(current))
     this.recallWrites.previews.forget(turn.id)
     return saved
   }
@@ -921,7 +964,7 @@ export class LarkBridgeStore {
     return this.runtimeRepo.pendingAppsSourceRecalled(id)
   }
 
-  deletePendingTurn(id: string): boolean {
+  deletePendingTurn(id: string, outcome?: 'interrupted'): boolean {
     if (this.recallWrites.previews.withdrawn(id)) {
       this.recallWrites.previews.flush()
       return false
@@ -930,7 +973,14 @@ export class LarkBridgeStore {
       this.recallWrites.pending_turns.flush()
       return false
     }
-    const deleted = this.runtimeRepo.deletePendingTurn(id)
+    const remove = () => this.runtimeRepo.deletePendingTurn(id)
+    const deleted = this.changeTopicWork({ turnId: id }, () => {
+      if (outcome !== 'interrupted') return remove()
+      return this.db.transaction(() => {
+        this.topicRepo.interruptAdmission(id)
+        return remove()
+      })
+    })
     this.recallWrites.previews.forget(id)
     return deleted
   }
@@ -1281,8 +1331,19 @@ export class LarkBridgeStore {
     return this.telemetryRepo.listEventsByTrace(traceId)
   }
 
-  recordPeerCollabEvent(input: RecordPeerCollabEventInput) {
-    return this.peerCollabRepo.recordEvent(input)
+  endPeerHandoff(topic: TopicKey, msg: InboundLarkMessage, sender: string): void {
+    const matched = this.db.transaction(() => terminateHandoff(this.db, topic, msg, sender))
+    if (matched) this.notifyTopicWork(topic)
+  }
+
+  recordPeerCollabEvent(input: RecordPeerCollabEventInput & HandoffIdentity) {
+    if (input.kind !== 'handoff' || input.status !== 'ok') return this.peerCollabRepo.recordEvent(input)
+    const { record, topic } = this.db.transaction(() => {
+      const record = this.peerCollabRepo.recordEvent(input)
+      return { record, topic: trackHandoff(this.db, this.topicRepo, record, input) }
+    })
+    if (topic) this.notifyTopicWork(topic)
+    return record
   }
 
   listPeerCollabEvents(options?: ListPeerCollabEventsOptions) {

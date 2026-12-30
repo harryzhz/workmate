@@ -719,15 +719,16 @@ describe('group task board Pin commands', () => {
       await vi.waitFor(() => expect(mock.transport.addReaction).toHaveBeenCalled())
       const execution = topics.beginExecution({
         msg: {
-          botId: bot.id, chatId, chatType: 'group', rootId: topicAnchor, messageId: 'om_new',
+          botId: bot.id, larkAppId: bot.larkAppId, chatId, chatType: 'group', rootId: topicAnchor, messageId: 'om_new',
           senderType: 'user', createTimeMs: Date.now() + 1,
         } as InboundLarkMessage,
         sessionMode: 'thread', startedAtMs: Date.now(),
       })
       reaction.resolve('rx_closed')
       expect(await closing).toBeUndefined()
-      await execution?.finish()
       expect(store.topicRepo.getTopic(chatId, topicAnchor)?.status).toBe('active')
+      await execution?.finish()
+      expect(store.topicRepo.getTopic(chatId, topicAnchor)?.status).toBe('unverified')
     } finally { reaction.resolve('rx_closed'); dispose() }
   })
 
@@ -1509,6 +1510,57 @@ describe('Chat Tab maintenance with multiple partners', () => {
 })
 
 describe('TopicBoardViewer security & Console topic API routes', () => {
+  it('exposes only group-scoped status counts and public fields for exceptions across tasks and Pin', async () => {
+    const store = new LarkBridgeStore(createTempDir())
+    const bot = store.upsertBot(makeBot({ topicBoardEnabled: true }))
+    const chatId = 'oc_team'
+    const group = store.upsertGroup({ botId: bot.id, chatId, enabled: true, topicChatTabEnabled: 'on' })
+    const viewer = new TopicBoardViewerService(store)
+    const ctx = makeMockCtx()
+    const topics = new TopicService({ ctx, store })
+    const board = new TopicBoardService({
+      ctx, store, topics, getTransport: () => undefined, getAdvertisedWebOrigin: () => '',
+      sessionWebUrl: () => '', buildPublicBoardUrl: () => undefined,
+    })
+    try {
+      for (const status of ['failed', 'unverified'] as const) {
+        store.topicRepo.upsertTopic({
+          chatId, topicAnchor: status, status, title: status === 'failed' ? '检查失败项' : '复核旧话题',
+          statusReason: 'private-reason', ownerBotId: bot.id, latestSessionId: 'private-session',
+        })
+      }
+      store.topicRepo.upsertTopic({ chatId: 'oc_other', topicAnchor: 'failed', ownerBotId: bot.id, status: 'failed', title: '其他群' })
+      const view = viewer.buildPublicPayload(chatId, '', { board: true })
+      expect(view).toMatchObject({
+        counts: { waiting: 0, active: 0, done: 0, failed: 1, unverified: 1 }, totalMatched: 2, items: [],
+      })
+      const list = viewer.buildPublicPayload(chatId, '', { status: 'unverified' })
+      expect(list).toMatchObject({ totalMatched: 1, items: [{ title: '复核旧话题', status: 'unverified' }] })
+      const pin = JSON.stringify(board.buildBoardCard(chatId, bot, group))
+      expect(pin).toContain('异常 1 · 待核实 1')
+      expect(pin).toContain('复核旧话题')
+      expect(pin).toContain('检查失败项')
+      expect(JSON.stringify([list, view, pin])).not.toMatch(/private-|其他群|statusReason/)
+      const host: SlashCommandHost = {
+        ctx, store, topics, runtimes: {} as RuntimeCatalog, unbindRoute: vi.fn(async () => false),
+        sessionWebUrl: () => '', runTurn: vi.fn(async () => ''),
+      }
+      for (const args of ['failed', '异常', 'unverified', '待核实', 'all']) {
+        const cards: unknown[] = []
+        await handleSlashCommand(host, {
+          bot, chatId, chatType: 'group', messageId: 'om_cmd', command: { name: 'tasks', args },
+          routeKey: 'sample', workingDir: '/tmp', workspaceName: 'demo', reply: async () => {},
+          replyCard: async card => { cards.push(card) },
+        })
+        const card = JSON.stringify(cards)
+        expect(card).toContain('异常 1 · 待核实 1')
+        expect(card.includes('检查失败项')).toBe(['failed', '异常', 'all'].includes(args))
+        expect(card.includes('复核旧话题')).toBe(['unverified', '待核实', 'all'].includes(args))
+        expect(card).not.toMatch(/private-|其他群|statusReason/)
+      }
+    } finally { board.dispose(); topics.dispose(); store.close() }
+  })
+
   it('paginates each column separately and limits public search to visible fields in this chat', () => {
     const store = new LarkBridgeStore(createTempDir())
     const bot = store.upsertBot(makeBot({ name: '设计助手' }))
@@ -1895,6 +1947,26 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       )
       expect(syncTabRes.status).toBe(200)
       expect(mockTransport.calls.createdTabs).toHaveLength(1)
+
+      for (const status of ['failed', 'unverified'] as const) {
+        store.topicRepo.upsertTopic({
+          chatId: 'oc_chat_a', topicAnchor: status, status, title: '测试任务', ownerBotId: bot.id,
+          statusReason: 'private-reason',
+        })
+        const query = new URLSearchParams({ chat: 'oc_chat_a', view: 'list', status })
+        const guest = await fetch(base + WORKMATE_PUBLIC_CHAT_BOARD_API_PATH + '?' + query, { headers })
+        expect(guest.status).toBe(200)
+        const payload = await guest.json()
+        expect(payload).toMatchObject({ totalMatched: 1, items: [{ status }] })
+        expect(JSON.stringify(payload)).not.toMatch(/private-reason|statusReason|topicAnchor/)
+        const owner = await fetch(`${base}/api/workmate/topics?chatId=oc_chat_a&status=${status}`)
+        expect(await owner.json()).toMatchObject({ topics: [{ status, statusReason: 'private-reason' }] })
+        const refused = await fetch(`${base}/api/workmate/topics/status`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ chatId: 'oc_chat_a', topicAnchor: 'om_a_1', status }),
+        })
+        expect(refused.status).toBe(400)
+      }
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
       boardService.dispose()
@@ -2397,8 +2469,8 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
         ok: true,
         chatId: 'oc_race',
         chatName: '竞态验证群',
-        counts: { active: 1, waiting: 0, done: 1 },
-        totalMatched: 2,
+        counts: { active: 1, waiting: 0, done: 1, failed: 3, unverified: 9 },
+        totalMatched: 14,
         limit: 12,
         offsets: { active: 0, done: 0, waiting: 0 },
         items: [
@@ -2533,11 +2605,15 @@ describe('TopicBoardViewer security & Console topic API routes', () => {
       .toEqual(['待确认0', '进行中1', '已完成1'])
     expect(elements['topic-list']!.textContent).toContain('初始进行中')
     elements['search-input']!.value = '目标'
-    elements['view-list']!.onclick!()
+    const exceptions = elements['status-tabs']!.children
+    expect(exceptions.map(tab => tab.textContent)).toEqual(['异常3', '待核实9'])
+    exceptions[1]!.onclick!()
     expect(elements['view-list']!.attrs['aria-pressed']).toBe('true')
+    expect(elements['status-tabs']!.children[0]!.textContent).toBe('全部14')
     const initial = pendingFetches.shift()!
     expect(new URL(initial.url, 'https://example.com').searchParams.get('q')).toBe('目标')
     expect(initial.url).not.toContain('tok_demo')
+    expect(initial.url).toContain('status=unverified')
 
     // Click "进行中" -> starts slow Request #1
     const activeTab = elements['status-tabs']!.children.find((c) => c.textContent.includes('进行中'))

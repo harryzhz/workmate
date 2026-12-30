@@ -4,6 +4,7 @@ import {
 } from '@workmate/channel-lark'
 import type { PendingQuestionDelivery } from '../ask-user-model.js'
 import { PartialReplyError } from '../turn-stream-collector.js'
+import { confirmedReplyId } from './confirmed-reply.js'
 import { FinalReplyError } from './reply-failure.js'
 
 /** Created only for the standalone notice appended by reconcileAskUserNotice. */
@@ -33,6 +34,7 @@ interface ReplyInput {
   readonly notice?: ReplyNotice
   /** Present only for final replies owned by an already claimed batch. */
   readonly finalInterruption?: ReplyNotice['interruption']
+  readonly target?: Parameters<typeof confirmedReplyId>[0]
   readonly render: (markdown: string) => ReplyContent
   readonly buildFallbackPost: (chunk: string, withFooter: boolean) => Record<string, unknown>
   readonly record: (messageId: string | undefined) => void
@@ -132,7 +134,7 @@ export async function sendReplyWithCardFallback(input: ReplyInput): Promise<Repl
     return { text: '', noticeAcknowledged: false, cancelled: retry?.cancelled ?? true }
   }
   input.record(sent?.messageId)
-  const acknowledged = !!sent?.messageId?.trim()
+  const acknowledged = input.target ? !!confirmedReplyId(input.target, sent) : !!sent?.messageId?.trim()
   const reason = notice?.interruption() ?? (!acknowledged ? input.finalInterruption?.() : undefined)
   if (reason && !(reason === 'stopped' && acknowledged)) {
     return { text: '', noticeAcknowledged: false, cancelled: true }
@@ -202,9 +204,14 @@ async function sendFallbackPosts(input: ReplyInput, chunks: readonly string[]): 
     }
     text = part.text
     if (part.cancelled) return { text: '', noticeAcknowledged: false, cancelled: true }
-    if (!payload || sent?.retrySkipped) break
+    if (!payload || sent?.retrySkipped) {
+      if (payload && part.chunk && input.finalInterruption && !check?.()) {
+        throw new FinalReplyError('unknown', confirmed.length)
+      }
+      break
+    }
     input.record(sent?.messageId)
-    const acknowledged = !!sent?.messageId?.trim()
+    const acknowledged = input.target ? !!confirmedReplyId(input.target, sent) : !!sent?.messageId?.trim()
     if (part.carriesNotice) noticeAcknowledged = acknowledged
     if (acknowledged) {
       firstConfirmed ??= sent
