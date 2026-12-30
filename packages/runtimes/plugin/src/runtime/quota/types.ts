@@ -34,6 +34,8 @@ export interface RuntimeSubscriptionQuotaItem {
   readonly key: string
   readonly runtimeId: string
   readonly runtimeName: string
+  /** Built-in product name, independent of local naming overrides. */
+  readonly publicRuntimeName?: string
   readonly profileId?: string
   readonly profileName?: string
   /** 订阅套餐名（如 Pro / Max / Plus / Free / Team），绝不放邮箱 */
@@ -50,6 +52,8 @@ export interface RuntimeSubscriptionQuotaItem {
 }
 
 export interface RuntimeSubscriptionQuotasPayload {
+  /** The directory returned a completed snapshot within its TTL. */
+  readonly cached?: boolean
   /** Present only while a progressive refresh is still running. */
   readonly nextCursor?: string
   readonly invalidated?: boolean
@@ -80,6 +84,8 @@ export type RuntimeQuotaProbeOutcome =
     }
 
 export interface RuntimeSubscriptionQuotaQueryOptions {
+  /** In-process recipients can revalidate a queued result without querying quotas again. */
+  readonly onValidityCheck?: (check: () => boolean) => void
   /** "start" to opt in, then the opaque nextCursor returned by the last read. */
   readonly progress?: string
   readonly refresh?: boolean

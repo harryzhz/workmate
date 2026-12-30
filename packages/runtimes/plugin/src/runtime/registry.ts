@@ -91,7 +91,7 @@ export class ExternalRuntimeRegistry {
   constructor(options: { readonly processEnv?: NodeJS.ProcessEnv } = {}) {
     this.processEnv = options.processEnv ?? process.env
     this.quotaService = new RuntimeSubscriptionQuotaService({
-      getTargets: () => this.collectSubscriptionQuotaTargets(),
+      getTargets: refreshDiscovery => this.collectSubscriptionQuotaTargets(refreshDiscovery),
     })
   }
 
@@ -370,11 +370,12 @@ export class ExternalRuntimeRegistry {
     return await this.quotaService.list(options)
   }
 
-  private collectSubscriptionQuotaTargets(): RuntimeQuotaTarget[] {
+  private collectSubscriptionQuotaTargets(refreshDiscovery = false): RuntimeQuotaTarget[] {
     const targets: RuntimeQuotaTarget[] = []
     for (const def of this.runtimes.values()) {
       if (typeof def.probeSubscriptionQuota !== 'function') continue
       targets.push({ runtime: def })
+      if (refreshDiscovery) this.profileStore?.invalidateDiscoveryCache(def.id)
       for (const profile of this.profileStore?.list(def.id) ?? []) {
         targets.push({ runtime: def, profile })
       }

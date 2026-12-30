@@ -9,6 +9,8 @@ import {
   resolveEffectiveAgentRuntime,
   resolveEffectiveCotConfig,
   type LarkBotConfig,
+  type LarkBotTransport,
+  type LarkContactRequest,
   type LarkGroupConfig,
   type LarkHistoryMessage,
   type ParsedSlashCommand,
@@ -30,6 +32,7 @@ import { handleTopicSlashCommand, syncTopicOnCloseCommand } from './topics/topic
 import type { TopicBoardService } from './topics/topic-board-service.js'
 import type { TopicService } from './topics/topic-service.js'
 import type { LarkSessionBinding } from './types.js'
+import { handleUsageCommand } from './usage-command.js'
 
 /** Everything a slash command needs from the bridge, injected to keep it testable. */
 export interface SlashCommandHost {
@@ -81,12 +84,15 @@ export interface SlashCommandInput {
   readonly onCancelResult?: (
     result: UserCancelTurnResult,
   ) => Promise<{ readonly cascadeCancelled?: number } | void> | { readonly cascadeCancelled?: number } | void
-  readonly reply: (text: string) => Promise<void>
+  readonly reply: (text: string, request?: LarkContactRequest) => Promise<void>
   readonly replyCard?: (card: Record<string, unknown>, fallbackText?: string) => Promise<void>
   /** Add a lightweight confirmation reaction to the command message; returns true if accepted. */
   readonly react?: (emojiType: string) => Promise<boolean>
+  readonly usageTransport?: Pick<LarkBotTransport, 'sendProactiveMessage' | 'patchMessageCard'>
   readonly sendDirectMessage?: (openId: string, text: string) => Promise<void>
 }
+
+const USAGE_HELP = '/usage - 私聊查看观测枢订阅额度，/usage refresh 主动刷新（仅限管理员）'
 
 const P2P_HELP_TEXT = [
   '可用命令：',
@@ -94,6 +100,7 @@ const P2P_HELP_TEXT = [
   '/swarm [<任务> | on | off | status] - 单轮触发蜂群协作，或查看/开关当前会话常驻蜂群模式',
   '/cot [on|off|status] - 查看或开关原生思考过程展示',
   '/console - 获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  USAGE_HELP,
   '/admin-cli [on|off|status [all]] [伙伴 ID/名称] - 查看或开关管理员 CLI 控制台权限（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权',
   '/new - 归档当前会话并开启新会话',
@@ -113,6 +120,7 @@ const GROUP_HELP_TEXT = [
   '/model [模型 ID] [思考强度] - 查看本群/当前会话模型与可用列表；活跃话题内切换当前会话，群主消息流修改本群默认（修改群默认仅限管理员，支持 /model inherit 恢复默认）',
   '/cot [on|off|inherit|status] - 查看或开关本群思考过程展示（修改仅限管理员）',
   '/console - 私聊获取 WorkMate 控制台一次性登录链接（仅限管理员）',
+  USAGE_HELP,
   '/admin-cli [on|off|status [all]] [伙伴 ID/名称] - 查看或开关管理员 CLI 控制台权限（仅限管理员）',
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权（链接仅私聊发送）',
   '/new - 归档当前会话并开启新会话',
@@ -366,6 +374,7 @@ function formatTierBadge(tier: 'lite' | 'standard' | 'heavy' | undefined): strin
 
 export async function handleSlashCommand(host: SlashCommandHost, input: SlashCommandInput): Promise<void> {
   const { bot, command, routeKey, reply } = input
+  if (command.name === 'usage') return handleUsageCommand(host, input)
   const isGroupChat = input.chatType === 'group'
   const binding = host.store.getBinding(routeKey)
   const liveAgent = binding ? host.ctx.agents.get(brandString<SessionId>(binding.sessionId)) : undefined

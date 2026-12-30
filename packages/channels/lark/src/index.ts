@@ -247,6 +247,7 @@ export {
 export {
   extractPureUserIntent,
   hasInjectedPromptMarkup,
+  isUsageCommandMessage,
   parseLarkMessageContent,
   parseSlashCommand,
   replaceMentionKeysWithNames,
