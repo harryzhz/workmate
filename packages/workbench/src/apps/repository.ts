@@ -2,6 +2,7 @@ import { MessageRecalls } from '../message-recalls.js'
 import { recallWrites } from '../storage/recall-writes.js'
 import { recalledMessageIds } from '../storage/outbound-card-repo.js'
 import { APPS_FORMAT, type AppsResponse } from '@workmate/apps'
+import type { AppsMessageOrigin } from './message-origin.js'
 import type { BridgeDatabase } from '../storage/database.js'
 
 interface Audience {
@@ -14,6 +15,7 @@ interface Audience {
   session: string
   seq: number
   message: string
+  originKey?: string
   preceding?: string[]
   /** Additional messages actually used as reply targets, excluding the source itself. */
   anchors?: string[]
@@ -76,6 +78,7 @@ export class AnswerRepository {
     if (!answer || answer.id !== id || answer.bot !== row.bot || answer.source !== row.source ||
         answer.message !== row.message || answer.session !== row.session || answer.seq !== row.seq ||
         answer.expires !== row.expires || typeof answer.group !== 'boolean' || !answer.app || !answer.chat) return
+    if (answer.originKey !== undefined && (typeof answer.originKey !== 'string' || !answer.originKey || !answer.preceding?.length)) return
     for (const ids of [answer.anchors, answer.preceding]) {
       if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id))) return
     }
@@ -89,7 +92,7 @@ export class AnswerRepository {
     }
   }
 
-  recent(session: string, audience: Pick<Audience, 'bot' | 'app' | 'chat' | 'group'>) {
+  recent(session: string, audience: Pick<Audience, 'bot' | 'app' | 'chat' | 'group'>, origin?: AppsMessageOrigin) {
     this.removal.flush()
     const { bot, app, chat, group } = audience
     // Project only the revocation keys. Owner polling never hydrates the HTML payloads.
@@ -98,15 +101,19 @@ export class AnswerRepository {
       FROM apps_answers WHERE session=? AND expires>? AND bot=? AND json_valid(payload)
         AND json_extract(payload, '$.app')=? AND json_extract(payload, '$.chat')=?
         AND json_extract(payload, '$.group')=? AND json_extract(payload, '$.format')=?
-      ORDER BY seq DESC LIMIT 32`).all(session, Date.now(), bot, app, chat, Number(group), APPS_FORMAT)
+        AND json_extract(payload, '$.originKey') IS ?
+      ORDER BY seq DESC LIMIT 32`).all(session, Date.now(), bot, app, chat, Number(group), APPS_FORMAT, origin?.key ?? null)
     const candidates = rows.flatMap(row => {
       if (this.removal.has(String(row.id))) return []
+      if (origin && (row.source !== origin.messageId || row.seq !== origin.body?.seq || row.preceding == null)) return []
       const ids = [String(row.source), String(row.message)]
-      for (const field of [row.anchors, row.preceding]) {
+      for (const name of ['anchors', 'preceding']) {
+        const field = row[name]
         if (field == null) continue
         if (typeof field !== 'string' || !field.startsWith('[')) return []
         const values = JSON.parse(field)
         if (!Array.isArray(values) || values.some(id => typeof id !== 'string' || !id)) return []
+        if (name === 'preceding' && origin?.body?.ids.some((id, i) => values[i] !== id)) return []
         ids.push(...values)
       }
       return [{ seq: Number(row.seq), ids }]

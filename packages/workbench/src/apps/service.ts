@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto'
-import { isUserAllowedForP2p, appsLinks, type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
+import { extractRouteScope, isUserAllowedForP2p, appsLinks, type InboundLarkMessage, type SendLarkReplyOptions, type SendLarkReplyResult } from '@workmate/channel-lark'
 import { APPS_FORMAT, type AppsResponse } from '@workmate/apps'
 import { checkApps, type AppsIssue } from '@workmate/apps/sandbox'
 import { MessageRecalls } from '../message-recalls.js'
 import type { LarkBridgeStore } from '../store.js'
 import { appsEnabled } from './policy.js'
+import { confirmMessage, matchesMessage, readMessageOrigin, type AppsBodyReceipt } from './message-origin.js'
 import { AnswerRepository, type Answer, type AppsAnswer } from './repository.js'
 import { AppsJobs, type AppsGenerator } from './jobs.js'
 import { confirmedParts, appsReplyAnchor } from './audience.js'
@@ -48,12 +49,18 @@ export class AppsService {
     })
   }
 
-  admitted(msg: InboundLarkMessage, session: string) {
+  admitted(msg: InboundLarkMessage, session: string, proof?: AppsBodyReceipt) {
+    if (this.host.signal.aborted) return false
     const store = this.host.store
-    const bot = store.getBot(msg.botId)
     const binding = store.getBindingBySessionId(session)
     const managed = store.getManagedSession(session)
-    return !!binding && binding.sessionId === session && binding.botId === msg.botId &&
+    if (!binding) {
+      const origin = proof && readMessageOrigin(store, session, managed)
+      return !!proof && !!origin && confirmMessage(store, session, origin, msg, proof, ids => this.hasRecalled(msg, ids))
+    }
+    if (proof && extractRouteScope(proof.routeKey).startsWith('msg:')) return false
+    const bot = store.getBot(msg.botId)
+    return binding.sessionId === session && binding.botId === msg.botId &&
       binding.larkAppId === msg.larkAppId && binding.chatType === msg.chatType && binding.chatId === msg.chatId &&
       (!managed || (!managed.archivedAtMs && managed.sessionId === session && managed.botId === msg.botId &&
         managed.chatId === msg.chatId)) && appsEnabled(bot, msg, store) &&
@@ -65,7 +72,16 @@ export class AppsService {
     const { store, signal } = this.host
     const binding = store.getBindingBySessionId(session)
     const managed = store.getManagedSession(session)
-    if (signal.aborted || !binding || binding.sessionId !== session || !binding.larkAppId ||
+    if (signal.aborted) return []
+    if (!binding) {
+      const origin = readMessageOrigin(store, session, managed)
+      if (!origin?.body) return []
+      const available = this.repo.recent(session, {
+        bot: origin.botId, chat: origin.chatId, app: origin.larkAppId, group: origin.chatType === 'group',
+      }, origin)
+      return [...new Set([...this.jobs.sequences(session), ...available])]
+    }
+    if (binding.sessionId !== session || !binding.larkAppId ||
         (managed && (managed.archivedAtMs || managed.botId !== binding.botId || managed.chatId !== binding.chatId))) return []
     const bot = store.getBot(binding.botId)
     if (!bot || !appsEnabled(bot, { ...binding, chatType: binding.chatType ?? (binding.trigger === 'p2p' ? 'p2p' : 'group') }, store)) return []
@@ -85,7 +101,7 @@ export class AppsService {
     return this.revokeSource(bot, message, chatId).firstSeen
   }
 
-  revokeSource(bot: string, message: string, chatId?: string) {
+  revokeSource(bot: string, message: string, chatId?: string, recallType?: string) {
     const id = message.trim()
     if (!id) return { firstSeen: false }
     let chat = chatId?.trim()
@@ -98,7 +114,7 @@ export class AppsService {
     }
     const firstSeen = this.recalls.mark(bot, id, Date.now(), chat)
     this.publications.revoke(bot, id, chat)
-    this.jobs.revoke(bot, id, chat)
+    this.jobs.revoke(bot, id, chat, recallType)
     this.previews.recheck()
     try {
       this.repo.revoke(bot, id, chat)
@@ -112,13 +128,19 @@ export class AppsService {
   private active(answer: Answer | undefined): answer is Answer {
     if (!answer || this.host.signal.aborted || answer.expires <= Date.now()) return false
     const store = this.host.store
-    const bot = store.getBot(answer.bot)
     const bound = store.getBindingBySessionId(answer.session)
     const managed = store.getManagedSession(answer.session)
     const chatType = answer.group ? 'group' : 'p2p'
-    return !managed?.archivedAtMs && appsEnabled(bot, { botId: answer.bot, chatType, chatId: answer.chat, larkAppId: answer.app }, store) &&
+    if (answer.originKey) {
+      const origin = !bound && readMessageOrigin(store, answer.session, managed)
+      return !!origin && origin.key === answer.originKey && origin.botId === answer.bot &&
+        origin.larkAppId === answer.app && origin.chatId === answer.chat && origin.chatType === chatType &&
+        origin.messageId === answer.source && origin.body?.seq === answer.seq &&
+        origin.body.ids.every((id, i) => answer.preceding?.[i] === id)
+    }
+    return !!bound && !managed?.archivedAtMs && appsEnabled(store.getBot(answer.bot), { botId: answer.bot, chatType, chatId: answer.chat, larkAppId: answer.app }, store) &&
       (!bound?.larkAppId || bound.larkAppId === answer.app) && (!bound?.chatType || bound.chatType === chatType) &&
-      !!(bound || managed) && [bound, managed].every(b => !b ||
+      [bound, managed].every(b => !b ||
         (b.botId === answer.bot && b.sessionId === answer.session && b.chatId === answer.chat))
   }
 
@@ -135,6 +157,12 @@ export class AppsService {
     if (!appsEnabled(this.host.store.getBot(msg.botId), msg, this.host.store)) return reject('disabled')
     const anchor = appsReplyAnchor(msg, replyMode)
     const initialIds = anchor === msg.messageId ? [msg.messageId] : [msg.messageId, anchor]
+    const { store } = this.host
+    const binding = store.getBindingBySessionId(session)
+    const origin = binding ? undefined : readMessageOrigin(store, session, store.getManagedSession(session))
+    const body = origin?.body
+    if (!binding && (!origin || body?.seq !== seq || !matchesMessage(origin, msg, replyMode))) return reject('access')
+    if (body) initialIds.push(...body.ids)
     if (this.hasRecalled(msg, initialIds)) return reject('recalled')
     const checked = checkApps(program)
     if (!checked.ok) return reject(checked.reason)
@@ -142,6 +170,7 @@ export class AppsService {
       id: key(), bot: msg.botId, app: msg.larkAppId, chat: msg.chatId, group: msg.chatType === 'group',
       source: msg.messageId, session, seq, message: '', expires: Date.now() + 7 * 86400000,
       format: APPS_FORMAT, html: checked.source, generation,
+      ...(origin && body && { originKey: origin.key, preceding: body.ids }),
     }
     const available = (associated = initialIds) =>
       !signal?.aborted && !this.hasRecalled(msg, associated) && this.active(answer)
@@ -159,7 +188,9 @@ export class AppsService {
       delivered: (receipts: readonly SendLarkReplyResult[]) => {
         const ids = confirmedParts(msg, replyMode, receipts)
         if (!ids || !available()) return false
-        const targets = new Set(initialIds)
+        if (body && (ids.length <= body.ids.length || receipts[0]?.threadId !== body.threadId ||
+            !body.ids.every((id, i) => ids[i] === id))) return false
+        const targets = new Set([anchor])
         if (ids.length > 1) targets.add(appsReplyAnchor(msg, replyMode, receipts[0]))
         targets.delete(msg.messageId)
         const message = ids.pop()!

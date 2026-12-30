@@ -53,7 +53,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
     })
 
     try {
-      expect(store1.getStorageStats().schemaVersion).toBe(45)
+      expect(store1.getStorageStats().schemaVersion).toBe(48)
       expect(store1.getStorageStats().tableCounts.outbound_card_contents).toBe(0)
 
       const transportA = new LarkBotTransport(

@@ -1,7 +1,11 @@
 import type { PreviewCardReceipt } from '@workmate/channel-lark'
 import type { BridgeDatabase } from '../storage/database.js'
 import { watchCardDeletion } from '../storage/outbound-card-repo.js'
+import { previewReceiptKey } from '../storage/preview-receipts.js'
 import { recallWrites } from '../storage/recall-writes.js'
+import type { CardDelivery } from './preview-card.js'
+
+type PreviewSource = Pick<CardDelivery, 'msg' | 'replyMode'> & { turnId?: string }
 
 // Only the DELETE request can produce a self-recall. The GET before it must
 // remain fully cancellable. A restart never inherits this short-lived exception.
@@ -13,6 +17,25 @@ export class PreviewRetirements {
 
   pending(id: string, key: string) {
     return this.deleting.get(id) === key
+  }
+
+  // A background job outlives its turn. Keep its exact receipt until the final
+  // send settles, so an administrator can still cancel after a late owner echo.
+  track(input: PreviewSource, card: PreviewCardReceipt) {
+    const { turnId } = input
+    const key = previewReceiptKey(input.msg, input.replyMode, card)
+    const current = () => input.turnId === turnId && previewReceiptKey(input.msg, input.replyMode, card) === key
+    let removed = false
+    return {
+      messageId: card.messageId, current,
+      matches: (id: string | undefined, version: string) => !!turnId && id === turnId && version === key && current(),
+      selfDelete: () => !!turnId && (removed || this.pending(turnId, key)) && current(),
+      confirm: () => {
+        if (!turnId || !this.pending(turnId, key) || !current()) return false
+        removed = true
+        return true
+      },
+    }
   }
 
   begin(id: string, key: string, card: PreviewCardReceipt, signal: AbortSignal, recalled: () => boolean) {
@@ -36,3 +59,5 @@ export class PreviewRetirements {
     recallWrites(this.db).previews.settle(id, key, outcome)
   }
 }
+
+export type JobPreview = ReturnType<PreviewRetirements['track']>

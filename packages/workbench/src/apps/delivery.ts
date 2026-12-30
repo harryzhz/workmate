@@ -4,6 +4,7 @@ import { isLarkCardFallbackError, isLarkMessageRecalledError, isLarkRateLimitErr
 import { previewReceiptKey } from '../storage/preview-receipts.js'
 import { confirmedParts, appsReplyAnchor } from './audience.js'
 import type { AppsService, AppsPreparationIssue } from './service.js'
+import type { JobPreview } from './preview-retirement.js'
 import { appsHttpRequest, PART_TIMEOUT_MS, reconcileAppsSend, replacePreview, retirePreviewCard,
   type CardDelivery, type PreviewCardReceipt } from './preview-card.js'
 
@@ -24,6 +25,7 @@ export interface Delivery extends CardDelivery {
   useCard: boolean
   footer: ReplyFooterOptions
   earlyCard?: PreviewCardReceipt
+  jobPreview?: JobPreview
   previewAttempt?: boolean
   turnId?: string
   onRetired?(key: string): void
@@ -126,16 +128,17 @@ async function sendPart(input: Delivery, part: Part, anchor: string, stopped: ()
 // A matching recall while DELETE awaits its ACK may be our own echo.
 // Keep watching it and retain the verified card until the result is known.
 export async function retireForFallback(
-  input: Pick<Delivery, 'transport' | 'service' | 'signal' | 'msg' | 'replyMode' | 'turnId' | 'onRetired' | 'warn'>,
+  input: Pick<Delivery, 'transport' | 'service' | 'signal' | 'msg' | 'replyMode' | 'turnId' | 'jobPreview' | 'onRetired' | 'warn'>,
   receipt: PreviewCardReceipt, associated?: Set<string>,
 ) {
-  const { service, msg, turnId } = input
+  const { service, msg, turnId, jobPreview } = input
   const key = previewReceiptKey(msg, input.replyMode, receipt)
   const watch = service?.publications?.watchReceipt(msg)
   const recalled = () => !!(watch?.recalled(receipt.messageId) || service?.hasRecalled(msg, [receipt.messageId]))
   let release: (() => void) | undefined
   const submit = (signal: AbortSignal) => {
     if (recalled()) throw retired()
+    if (jobPreview && !jobPreview.matches(turnId, key)) throw retired('access')
     if (turnId) release = service?.retirements?.begin(turnId, key, receipt, signal, recalled)
     // The request watch retains the ID while the publication still tracks
     // the question, its reply target and any previously delivered segments.
@@ -144,12 +147,16 @@ export async function retireForFallback(
   try {
     if (recalled()) throw retired()
     await retirePreviewCard(input.transport, receipt, input.signal, submit)
+    if (jobPreview && (!release || !jobPreview.confirm())) throw retired('access')
   } catch (error) {
     associated?.add(receipt.messageId)
     if (isLarkMessageRecalledError(error) || recalled() || error instanceof AppsDeliveryError) {
       if (turnId) service?.retirements?.settle(turnId, key, 'withdrawn')
       throw retired()
     }
+    // The job's prose has already been delivered. Do not add a second card
+    // when the platform could not prove which preview it removed.
+    if (jobPreview) throw new AppsDeliveryError('预览卡撤销未确认，已停止投递')
     // The preview grant is gone. Never delete an unverified card.
     input.warn('[workmate] 预览卡无法核实或撤销，单独发送终稿')
     return

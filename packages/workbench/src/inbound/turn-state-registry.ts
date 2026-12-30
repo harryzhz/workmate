@@ -109,6 +109,7 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 }
 
 export interface InflightCancelEntry {
+  readonly startedAtMs: number
   readonly humanThreadMention?: boolean
   readonly replayMentionIds?: Set<string>
   readonly botId: string
@@ -813,6 +814,7 @@ export class TurnStateRegistry {
       }
     }
     const entry: InflightCancelEntry = {
+      startedAtMs: Date.now(),
       humanThreadMention: meta?.humanThreadMention,
       replayMentionIds,
       botId,
@@ -1142,7 +1144,7 @@ export class TurnStateRegistry {
     if (!messageId) return
 
     const chatId = event.chatId?.trim() || undefined
-    const scope = this.host.appsAnswers?.revokeSource(botId, messageId, chatId)
+    const scope = this.host.appsAnswers?.revokeSource(botId, messageId, chatId, event.recallType ?? 'unknown')
     const appsChat = scope?.chatId ?? chatId
     // An administrator withdrawal cannot be an echo of the author's own DELETE.
     const deleting = event.recallType === 'group_admin' ? undefined : this.host.appsAnswers?.retirements

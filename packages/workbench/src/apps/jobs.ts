@@ -3,13 +3,14 @@ import { APPS_PREVIEW_TTL_MS, MAX_APPS_BYTES, appsBrief, type AppsResponse } fro
 import { isAppsPublic } from '@workmate/apps/apps-privacy'
 import { appsCheckHint, checkApps } from '@workmate/apps/sandbox'
 import { compileStreamingApps, type StreamingAppsFrame } from '@workmate/apps/stream-apps'
-import type { SendLarkReplyResult } from '@workmate/channel-lark'
+import type { RecalledLarkMessageEvent, SendLarkReplyResult } from '@workmate/channel-lark'
 import type { RuntimeCatalog } from '../runtime-catalog.js'
 import type { AgentDecision } from '../session-coordinator.js'
 import { appsReplyAnchor, confirmedParts } from './audience.js'
 import { deliverApps, sendPreviewCard, withAppsReceipt, type Delivery, type PreviewCardReceipt } from './delivery.js'
 import { appsPrompt } from './design.js'
 import { appsHttpRequest } from './preview-card.js'
+import type { JobPreview } from './preview-retirement.js'
 import { needsDesign } from './brief.js'
 import type { AppsPreview } from './previews.js'
 import type { AppsService } from './service.js'
@@ -18,6 +19,7 @@ import { appsRecallMatches } from './turn.js'
 export type AppsGenerator = RuntimeCatalog['generateApps']
 type Target = Pick<AgentDecision, 'agentPreset' | 'runtimeProfileId' | 'model' | 'routeKey' | 'userText'> & { provider?: string }
 interface Request {
+  startedAtMs?: number
   delivery: Delivery
   target: Target
   design?: string
@@ -33,8 +35,17 @@ interface Job extends Request {
   expires: number
   draft?: StreamingAppsFrame
   grant?: AppsPreview
+  card?: JobPreview
   sending?: Promise<PreviewCardReceipt | undefined>
 }
+
+function cancelTarget({ delivery, target, startedAtMs, receipts }: Job) {
+  const { botId, chatId, senderOpenId, messageId, threadId, rootId, createTimeMs } = delivery.msg
+  return { botId, chatId, senderOpenId, messageId,
+    threadId: threadId ?? receipts[0]?.threadId, rootId: rootId ?? receipts[0]?.rootId,
+    routeKey: target.routeKey, sessionId: delivery.session, startedAtMs: startedAtMs ?? createTimeMs }
+}
+
 const MAX_JOBS = 8
 const GENERATION_MS = 300_000
 const notices = {
@@ -90,7 +101,12 @@ export class AppsJobs {
     const { msg, session, cancelled } = job.delivery
     if (job.signal.aborted || cancelled()) return false
     try {
-      return this.service.admitted(msg, session) && !this.service.hasRecalled(msg, [...job.ids])
+      if (job.card && !job.card.current()) return false
+      const ids = [...job.ids]
+      if (job.card && !job.card.selfDelete()) ids.push(job.card.messageId)
+      return this.service.admitted(msg, session, {
+        seq: job.seq, receipts: job.receipts, replyMode: job.delivery.replyMode, routeKey: job.target.routeKey,
+      }) && !this.service.hasRecalled(msg, ids)
     } catch {
       job.delivery.warn('[workmate] Apps 授权复核失败，已停止生成')
       return false
@@ -103,7 +119,12 @@ export class AppsJobs {
       const receipt = await withAppsReceipt(this.service, msg, () => sendPreviewCard({
         msg, transport, replyMode, entry: grant.entry, signal: job.signal, cancelled: () => !grant.valid(),
       }), job.ids)
-      job.ids.add(receipt.messageId)
+      if (!confirmedParts(msg, replyMode, [...job.receipts, receipt])) {
+        job.controller.abort()
+        grant.revoke()
+        return
+      }
+      job.card = this.service.retirements.track(job.delivery, receipt)
       if (!grant.confirm(receipt)) grant.revoke()
       return receipt
     } catch (error) {
@@ -196,7 +217,7 @@ export class AppsJobs {
     if (!this.current(job)) return
     const valid = () => this.current(job)
     await deliverApps({
-      ...delivery, signal, preceding: receipts, cancelled: () => !valid(), earlyCard,
+      ...delivery, signal, preceding: receipts, cancelled: () => !valid(), earlyCard, jobPreview: job.card,
       previewAttempt: !!job.sending, onPreviewRevoked: () => job.grant?.revoke(),
       onPublished: () => job.grant?.commit(),
       proposal: program ? { seq, program, generation: job.generation } : undefined,
@@ -220,19 +241,27 @@ export class AppsJobs {
     return result
   }
 
-  cancel(matches: (candidate: Delivery['msg'] & { routeKey: string; sessionId: string }) => boolean) {
+  cancellationTargets() {
+    return [...this.jobs.values()].filter(job => !job.signal.aborted).map(cancelTarget)
+  }
+
+  cancel(matches: (candidate: ReturnType<typeof cancelTarget>) => boolean) {
     let stopped = 0
-    for (const { controller, delivery, signal, target } of this.jobs.values()) {
-      if (signal.aborted || !matches({ ...delivery.msg, routeKey: target.routeKey, sessionId: delivery.session })) continue
-      controller.abort()
+    for (const job of this.jobs.values()) {
+      if (job.signal.aborted || !matches(cancelTarget(job))) continue
+      job.controller.abort()
       stopped++
     }
     return stopped
   }
 
-  revoke(bot: string, message: string, chat?: string) {
+  revoke(bot: string, message: string, chat?: string, recallType: RecalledLarkMessageEvent['recallType'] = 'message_owner') {
     for (const job of this.jobs.values()) {
-      if (job.ids.has(message) && appsRecallMatches(job.delivery.msg, bot, chat)) job.controller.abort()
+      const { msg } = job.delivery
+      if (!appsRecallMatches(msg, bot, chat)) continue
+      if (job.ids.has(message)) job.controller.abort()
+      else if (job.card?.messageId === message &&
+        (chat !== msg.chatId || recallType !== 'message_owner' || !job.card.selfDelete())) job.controller.abort()
     }
   }
 

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Session, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
@@ -12,6 +13,7 @@ import {
 } from '@deepseek-ai/dsh-session-persistence'
 import type { InboundLarkMessage, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { quantityApps } from './apps-fixture.js'
 import { LarkBridgeManager } from '../src/bridge-manager.js'
 import { dispatchLarkApiRequest } from '../src/http-api.js'
 import { LarkBridgeStore } from '../src/store.js'
@@ -338,7 +340,7 @@ function makeFakeTransport(topic?: { rootId: string; threadId: string }) {
         messageId: id,
         chatId: opts.chatId,
         larkAppId: 'cli_demo',
-        rootId: opts.replyToMessageId,
+        ...(opts.replyMode !== 'chat' && { rootId: opts.replyToMessageId }),
         ...(opts.replyMode === 'new-topic' ? topic ?? { threadId: `omt_thread_${replySeq}` } : {}),
       }
     }),
@@ -367,6 +369,74 @@ function makeGroupMsg(overrides: Partial<InboundLarkMessage> = {}): InboundLarkM
     ...overrides,
   }
 }
+
+describe('Apps after a completed human turn', () => {
+  it.each([
+    ['group', 'thread', 'stop'],
+    ['group', 'per_message', 'stop'],
+    ['p2p', 'per_message', 'stop'],
+    ['group', 'per_message', 'publish'],
+    ['p2p', 'per_message', 'publish'],
+  ] as const)('handles %s %s %s without retaining a worker', async (chatType, mode, action) => {
+    const h = createHarness({ publicBaseUrl: 'https://example.org', workerReply: () => '修改数量查看结果。' })
+    const source = Promise.withResolvers<string>()
+    const generate = vi.spyOn(h.manager.runtimes, 'generateApps').mockReturnValue(source.promise)
+    const fx = makeFakeTransport()
+    const base = makeGroupMsg({ chatType })
+    const bot = h.store.upsertBot({
+      id: base.botId, name: 'DevBot', larkAppId: base.larkAppId, larkAppSecret: 'test',
+      defaultWorkingDir: h.dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
+      groupReplyMode: 'reply', useInteractiveCard: true, experimental: { apps: true, appsPreview: true },
+      p2pEnabled: true, allowedUsers: [base.senderOpenId],
+      ...(chatType === 'group' ? { groupSessionMode: mode } : { p2pSessionMode: 'per_message' }),
+    })
+    const send = (messageId: string, text: string) => h.manager.inbound.handleInbound(bot.id, fx.transport, {
+      ...base, messageId, text: chatType === 'group' ? '@DevBot ' + text : text,
+      mentions: chatType === 'group' ? [{ key: '@_user_1', openId: base.botOpenId!, name: bot.name }] : [],
+    })
+    const replies = () => JSON.stringify(fx.sentReplies.map(x => x.card ?? x.post ?? x.text))
+    const apps = h.manager.appsAnswers
+    try {
+      await send('question', '/apps 数量试算')
+      await vi.waitFor(() => expect(generate).toHaveBeenCalledOnce())
+      const session = h.createdSessions[0]!
+      const { signal, onDelta } = generate.mock.calls[0]![0]
+      expect(replies()).toContain('修改数量查看结果')
+      if (mode === 'per_message') {
+        expect(h.store.getBindingBySessionId(session)).toBeFalsy()
+        onDelta('<p>草稿</p>')
+        await setImmediate()
+        expect(replies()).not.toContain('#preview.')
+      }
+      if (action === 'stop') {
+        await send('stop', '/stop')
+        expect(signal.aborted).toBe(true)
+        expect(replies()).toContain('已停止当前任务')
+      }
+      source.resolve(quantityApps)
+      await setImmediate()
+      if (action === 'stop') {
+        expect(replies()).not.toContain('打开 Apps')
+        expect(apps.answers(session)).toEqual([])
+        expect(h.store.db.prepare('SELECT COUNT(*) AS n FROM apps_answers').get()?.n).toBe(0)
+        return
+      }
+      await vi.waitFor(() => expect(replies()).toContain('打开 Apps'))
+      const id = replies().match(/workmate-apps#([\w-]{32})/)![1]!
+      const [seq] = apps.answers(session)
+      expect((await apps.owner(session, seq!, { op: 'read' })).apps?.html).toBe(quantityApps)
+      expect((await apps.sidebar({ op: 'read', id })).apps?.html).toBe(quantityApps)
+      expect(replies().match(/修改数量查看结果/g)).toHaveLength(1)
+      apps.revoke(bot.id, String(fx.sentReplies[0]!.sentId), base.chatId)
+      expect((await apps.sidebar({ op: 'read', id })).unavailable).toBe(true)
+      expect(apps.answers(session)).toEqual([])
+    } finally {
+      source.resolve(quantityApps)
+      await h.manager.stop()
+      h.store.close()
+    }
+  })
+})
 
 describe('Smart Triage Gate, Per-Group Overrides & Busy-Queue Coalescing', () => {
   it.each([false, true])('delivers an admitted page before quick-reply triage (card=%s)', async useCard => {

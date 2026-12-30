@@ -56,7 +56,7 @@ export function createPreviewTurn(input: TurnExecutionHooksInput) {
 export type PreviewTurn = NonNullable<ReturnType<typeof createPreviewTurn>>
 
 type FinishingTurn = Pick<ActiveTurnRecord, 'preview' | 'appsDelivery' | 'appsRecalled' | 'answer'> &
-  Partial<Pick<ActiveTurnRecord, 'id' | 'inboundMsg' | 'replyMode'>>
+  Partial<Pick<ActiveTurnRecord, 'id' | 'inboundMsg' | 'replyMode' | 'startedAtMs'>>
 
 function clearConfirmedCard(turn: FinishingTurn, msg: Delivery['msg'], mode: Delivery['replyMode']) {
   return (key: string) => {
@@ -108,7 +108,7 @@ export async function finishApps(input: Delivery, turn: FinishingTurn, target?: 
     // body can never be a substitute source of private or tool-derived facts.
     const design = !turn.answer?.usedTools && input.text === result.text ? designNotes(result.text) : undefined
     const started = input.service!.jobs.start({ delivery: input, seq, target, design, receipts: result.confirmed,
-      preview: !!turn.preview?.allowed() })
+      startedAtMs: turn.startedAtMs, preview: !!turn.preview?.allowed() })
     if (started === false && !input.cancelled() && !input.signal.aborted) {
       await deliverApps({ ...input, text: 'Apps 暂时无法启动，请稍后重试。', recoveredText: true, preceding: result.confirmed })
     }
