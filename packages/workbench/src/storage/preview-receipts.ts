@@ -15,7 +15,7 @@ type Source = Pick<LarkPendingTurn, 'botId' | 'chatId' | 'messageId' | 'inboundM
 
 function matches(turn: Source, key: string) {
   const msg = turn.inboundMsg
-  const card = msg?.pageDelivery?.early
+  const card = msg?.appsDelivery?.early
   return !!msg && !!card && card !== 'claimed' && turn.botId === msg.botId && turn.chatId === msg.chatId &&
     turn.messageId === msg.messageId && previewReceiptKey(msg, turn.replyMode, card) === key
 }
@@ -30,7 +30,7 @@ export class PreviewReceiptWrites {
   constructor(private readonly db: BridgeDatabase) {
     this.retry = new RecallWriteRetry(() => {
       flushRecallEntries(this.pending, (id, decision) => this.write(id, decision))
-    }, '交互页预览卡清理结果暂未写入，已保留回合决定并安排重试', db)
+    }, 'Apps预览卡清理结果暂未写入，已保留回合决定并安排重试', db)
   }
 
   settle(id: string, key: string, outcome: Decision['outcome']) {
@@ -53,20 +53,20 @@ export class PreviewReceiptWrites {
     }
     if (!matches(turn, key)) return
     const action = outcome === 'withdrawn' ? 'DELETE FROM pending_turns' :
-      `UPDATE pending_turns SET inbound_msg_json = json_set(inbound_msg_json, '$.pageDelivery.early', 'claimed')`
+      `UPDATE pending_turns SET inbound_msg_json = json_set(inbound_msg_json, '$.appsDelivery.early', 'claimed')`
     const result = this.db.prepare(`${action}
       WHERE id = ? AND bot_id = ? AND chat_id = ? AND message_id = ? AND reply_mode = ? AND inbound_msg_json = ?`)
       .run(id, turn.botId, turn.chatId, turn.messageId, turn.replyMode, row.inbound_msg_json)
-    if (!result.changes) throw Error('交互页回合快照已更新')
+    if (!result.changes) throw Error('Apps回合快照已更新')
   }
 
   // Hot reload can read the snapshot before the writer becomes available.
   reconcile(turn: LarkPendingTurn): LarkPendingTurn | undefined {
     const decision = this.pending.get(turn.id)
     const msg = turn.inboundMsg
-    if (!decision || !msg?.pageDelivery || !matches(turn, decision.key)) return turn
+    if (!decision || !msg?.appsDelivery || !matches(turn, decision.key)) return turn
     if (decision.outcome === 'withdrawn') return
-    return { ...turn, inboundMsg: { ...msg, pageDelivery: { ...msg.pageDelivery, early: 'claimed' } } }
+    return { ...turn, inboundMsg: { ...msg, appsDelivery: { ...msg.appsDelivery, early: 'claimed' } } }
   }
 
   withdrawn(id: string) { return this.pending.get(id)?.outcome === 'withdrawn' }

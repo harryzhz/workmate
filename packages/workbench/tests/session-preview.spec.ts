@@ -537,7 +537,7 @@ describe('session preview projection and HTTP routes', () => {
 })
 
 it('removes encoded page and session grants from preview content and errors while retaining public links', () => {
-  const page = encodeURIComponent(encodeURIComponent('https://example.org/workmate-live#grantMarker'))
+  const page = encodeURIComponent(encodeURIComponent('https://example.org/workmate-apps#grantMarker'))
   const text = '资料 https://example.org/guide ' + page + ' https://example.org/api/workmate/open?ticket=grantMarker'
   const preview = projectSessionEventsToPreview([
     { type: 'session/title', data: { title: text } },

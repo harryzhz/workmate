@@ -1,4 +1,4 @@
-import { liveRequest } from '@workmate/live'
+import { appsRequest } from '@workmate/apps'
 import {
   FEISHU_PII_COMPLIANCE_NOTE,
   composeLarkContextReminder,
@@ -764,9 +764,9 @@ function resolveInboundUserText(
   isExplicitSteer: boolean,
   isExplicitSwarm: boolean,
 ): string {
-  // A normalized slash command loses Markdown indentation. Only page requests
+  // A normalized slash command loses Markdown indentation. Only Apps requests
   // need the original line start, with no replacement space for the bot mention.
-  if (liveRequest(clean) !== 'auto') {
+  if (appsRequest(clean)) {
     return stripBotMentions(msg.text, msg.mentions, msg.botOpenId, 'original')
   }
   const rawBody = isExplicitSteer || isExplicitSwarm ? cmd!.args : clean
@@ -810,7 +810,7 @@ function routeP2pMessage(
   const routeKey = buildRouteKey(bot.larkAppId, msg.chatId, p2pScope)
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
   const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, false)
-  if (cmd && !isExplicitSteer && !isExplicitSwarm) {
+  if (cmd && cmd.name !== 'apps' && !isExplicitSteer && !isExplicitSwarm) {
     return {
       action: 'command',
       command: cmd,
@@ -964,7 +964,7 @@ function routeDirectMentionSlashCommand(
   if (cmd.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)) {
     return undefined
   }
-  if (isExplicitSwarmTask(cmd, msg, false)) {
+  if (cmd.name === 'apps' || isExplicitSwarmTask(cmd, msg, false)) {
     return undefined
   }
 
@@ -1168,7 +1168,7 @@ function routeActiveThreadFollowup(
       : groupCtx.groupReplyMode
   const isExplicitSteer = cmd?.name === 'steer' && hasExplicitSteerPayload(cmd.args, msg)
   const isExplicitSwarm = isExplicitSwarmTask(cmd, msg, true)
-  if (cmd && !isExplicitSteer && !isExplicitSwarm) {
+  if (cmd && cmd.name !== 'apps' && !isExplicitSteer && !isExplicitSwarm) {
     return {
       action: 'command',
       command: cmd,

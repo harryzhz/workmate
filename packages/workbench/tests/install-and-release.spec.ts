@@ -54,7 +54,7 @@ describe('WorkMate install scripts & release plan', () => {
     expect(res.version).toMatch(/^\d+\.\d+\.\d+/)
   })
 
-  it('stages every versioned manifest including Live and leaves unrelated changes out of the release', () => {
+  it('stages every versioned manifest including Apps and leaves unrelated changes out of the release', () => {
     const dir = mkdtempSync(join(tmpdir(), 'workmate-release-index-'))
     const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
     const plan = (...args: string[]) => execFileSync(process.execPath, ['scripts/release-plan.mjs', ...args], {
@@ -74,7 +74,7 @@ describe('WorkMate install scripts & release plan', () => {
       expect(git('diff', '--cached', '--name-only')).toBe('')
       plan('--stage-manifests', '--tag', 'v0.1.1')
       expect(git('diff', '--cached', '--name-only').split('\n')).toEqual([...VERSIONED_PACKAGE_PATHS].sort())
-      expect(JSON.parse(git('show', ':packages/live/package.json')).version).toBe('0.1.1')
+      expect(JSON.parse(git('show', ':packages/apps/package.json')).version).toBe('0.1.1')
       expect(readFileSync(RELEASE_WORKFLOW, 'utf8')).toContain('node scripts/release-plan.mjs --stage-manifests --tag "$RELEASE_TAG"')
     } finally {
       rmSync(dir, { recursive: true, force: true })

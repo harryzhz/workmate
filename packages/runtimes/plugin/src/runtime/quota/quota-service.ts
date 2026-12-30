@@ -21,7 +21,7 @@ export interface RuntimeQuotaTarget {
 }
 
 export interface RuntimeSubscriptionQuotaServiceOptions {
-  readonly getTargets: () => readonly RuntimeQuotaTarget[]
+  readonly getTargets: (refreshDiscovery?: boolean) => readonly RuntimeQuotaTarget[]
   readonly ttlMs?: number
   readonly staleMaxAgeMs?: number
   readonly maxConcurrency?: number
@@ -69,7 +69,7 @@ function collectItems(slots: readonly ProbeSlot[]): RuntimeSubscriptionQuotaItem
  * snapshots when an authenticated subscription encounters transient network failures.
  */
 export class RuntimeSubscriptionQuotaService {
-  private readonly getTargets: () => readonly RuntimeQuotaTarget[]
+  private readonly getTargets: RuntimeSubscriptionQuotaServiceOptions['getTargets']
   private readonly ttlMs: number
   private readonly staleMaxAgeMs: number
   private readonly maxConcurrency: number
@@ -111,8 +111,25 @@ export class RuntimeSubscriptionQuotaService {
     const versions = this.versions
     const result = await this.readCurrent(options, slots)
     // A running query or a long poll can outlive an external login/profile change.
-    if (versions === this.versions && !this.disposed) this.ensureTargets()
-    return versions === this.versions ? result : this.empty(true)
+    if (!this.targetsCurrent(versions)) return this.empty(true)
+    if (!result.invalidated && result.items.length) options.onValidityCheck?.(this.deliveryCheck(versions))
+    return result
+  }
+
+  private targetsCurrent(versions: ReadonlyMap<string, string>, refreshDiscovery = false): boolean {
+    if (this.disposed || versions !== this.versions) return false
+    this.ensureTargets(refreshDiscovery)
+    return versions === this.versions
+  }
+
+  // A delayed receipt must not keep a retired registry or its old targets alive.
+  private deliveryCheck(versions: ReadonlyMap<string, string>): () => boolean {
+    const service = new WeakRef(this)
+    const generation = new WeakRef(versions)
+    return () => {
+      const current = generation.deref()
+      return !!current && service.deref()?.targetsCurrent(current, true) === true
+    }
   }
 
   private async readCurrent(
@@ -161,10 +178,10 @@ export class RuntimeSubscriptionQuotaService {
   }
 
   /** Keep only the current catalog, keyed by slot. Never retain credentials or launch parameters. */
-  private ensureTargets(): ProbeSlot[] {
+  private ensureTargets(refreshDiscovery = false): ProbeSlot[] {
     const slots: ProbeSlot[] = []
     const versions = new Map<string, string>()
-    for (const target of this.getTargets()) {
+    for (const target of this.getTargets(refreshDiscovery)) {
       const { runtime, profile } = target
       if (!runtime.probeSubscriptionQuota) continue
       const version = runtime.subscriptionQuotaVersion

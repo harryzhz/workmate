@@ -1,6 +1,6 @@
 {
   "name": "@harryzhz/workmate",
-  "version": "0.1.175",
+  "version": "0.1.176",
   "description": "WorkMate — 24/7 digital teammate workbench with team memory, auto-dreaming, smart triage, proactive follow-up, and multi-runtime orchestration (Claude Code, Codex, Antigravity, TRAE).",
   "license": "MIT",
   "homepage": "https://github.com/harryzhz/workmate#readme",
@@ -51,7 +51,7 @@
     "dist/index.js",
     "dist/runtimes.js",
     "dist/client.js",
-    "dist/live-page.js",
+    "dist/apps.js",
     "dist/workmate.mjs",
     "skills/workmate/",
     "cordis.patch.yml",

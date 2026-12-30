@@ -104,6 +104,7 @@ const P2P_HELP_TEXT = [
   '/auth [all|status|<工具名>|complete|verify|git|reset] - 一键或按工具完成本人成员身份沙箱授权',
   '/new - 归档当前会话并开启新会话',
   '/close - 关闭并归档当前会话',
+  '/apps <需求> - 在启用 WorkMate Apps 的对话中试用交互原型',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） - 中断执行中的任务',
   '/agent <运行时 ID> [启动配置 ID] - 切换数字伙伴默认运行时或启动配置',
@@ -129,6 +130,7 @@ const GROUP_HELP_TEXT = [
   '/tasks unpin - 停止更新并取消看板消息 Pin，群置顶需管理员核对后手动取消',
   '/summary - 生成当前群话题的结构化回顾卡片（不污染主会话）',
   '/done - 标记当前群话题已完成并归档会话（后续发言自动重开）',
+  '/apps <需求> - 在启用 WorkMate Apps 的对话中试用交互原型',
   '/steer <补充内容> - 执行中立即向当前轮次补充信息（不中断本轮）',
   '/cancel（或 /stop） [伙伴名] - 中断当前任务，或在多智能体协作群精准停止指定单个伙伴',
 ].join('\n')

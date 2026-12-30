@@ -84,6 +84,8 @@ export type RuntimeQuotaProbeOutcome =
     }
 
 export interface RuntimeSubscriptionQuotaQueryOptions {
+  /** In-process recipients can revalidate a queued result without querying quotas again. */
+  readonly onValidityCheck?: (check: () => boolean) => void
   /** "start" to opt in, then the opaque nextCursor returned by the last read. */
   readonly progress?: string
   readonly refresh?: boolean

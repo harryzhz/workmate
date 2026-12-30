@@ -1,5 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LarkBotConfigSchema, type LarkBotTransport } from '@workmate/channel-lark'
+import { createCodexRuntime } from '../../runtimes/plugin/src/runtime/codex-runtime.js'
+import { BUILTIN_RUNTIMES } from '../../runtimes/plugin/src/runtime/config.js'
+import { RuntimeProfileStore } from '../../runtimes/plugin/src/runtime/profile-store.js'
+import { ExternalRuntimeRegistry } from '../../runtimes/plugin/src/runtime/registry.js'
 import { InboundPipeline, type InboundPipelineHost } from '../src/inbound-pipeline.js'
 import type { RuntimeCatalog, RuntimeSubscriptionQuotasPayload } from '../src/runtime-catalog.js'
 import { handleSlashCommand, type SlashCommandHost, type SlashCommandInput } from '../src/slash-commands.js'
@@ -83,7 +90,9 @@ describe('private subscription quota command', () => {
     const f = fixture()
     f.query.mockResolvedValue({ ...snapshot(0), cached: true })
     await f.run()
-    expect(f.query).toHaveBeenCalledWith({ progress: 'start', refresh: false, signal: expect.any(AbortSignal) })
+    expect(f.query).toHaveBeenCalledWith(expect.objectContaining({
+      progress: 'start', refresh: false, signal: expect.any(AbortSignal),
+    }))
     expect(f.send).toHaveBeenCalledWith(expect.objectContaining({
       receiveId: 'ou_admin', receiveIdType: 'open_id', msgType: 'interactive', privateCard: expect.any(Object),
     }))
@@ -115,6 +124,100 @@ describe('private subscription quota command', () => {
     expect(f.notices()).toContain('私聊')
     expect(f.notices()).not.toMatch(/%|CLI|private-test/)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['unchanged', 'deleted', 'replaced', 'discovered', 'auth changed'])(
+    'rechecks the original directory after a slow receipt with a queued terminal view (%s)',
+    async change => {
+      const f = fixture()
+      const home = mkdtempSync(join(tmpdir(), 'usage-test-'))
+      const registry = new ExternalRuntimeRegistry({ processEnv: {} })
+      const spec = {
+        ...BUILTIN_RUNTIMES.find(entry => entry.id === 'codex')!,
+        command: process.execPath, commandCandidates: [process.execPath], env: { CODEX_HOME: home },
+      }
+      const profile = { runtimeId: spec.id, id: 'demo', name: 'original' }
+      const slow = Promise.withResolvers<void>()
+      const ack = Promise.withResolvers<{ messageId: string }>()
+      const probe = vi.fn(async (custom?: unknown) => {
+        if (custom) await slow.promise
+        const { groups, fetchedAtMs } = snapshot(custom ? 67 : 31).items[0]!
+        return { status: 'ok' as const, groups, fetchedAtMs }
+      })
+      try {
+        registry.register({ ...createCodexRuntime(spec), probeSubscriptionQuota: probe })
+        registry.attachProfileStore(new RuntimeProfileStore({
+          dataDir: home, specs: [spec], discoveryCacheTtlMs: 60_000, processEnv: {},
+        }))
+        await registry.upsertProfile(profile)
+        f.query.mockImplementation(opts => registry.listSubscriptionQuotas(opts))
+        f.send.mockReturnValue(ack.promise)
+        const result = f.run({ chatType: 'group', command: { name: 'usage', args: 'refresh' } })
+        await vi.advanceTimersByTimeAsync(1)
+        expect(f.cards()[0]).toMatch(/更新中.*31%/)
+        slow.resolve()
+        await vi.advanceTimersByTimeAsync(5_350)
+        const terminal = await f.query.mock.results[1]!.value
+        expect(terminal.nextCursor).toBeUndefined()
+        expect(terminal.items[1].groups[0].windows[0].remainingPct).toBe(67)
+        expect(f.patch).not.toHaveBeenCalled()
+        if (change === 'deleted') await registry.deleteProfile(spec.id, profile.id)
+        if (change === 'replaced') await registry.upsertProfile({ ...profile, name: 'other', env: { EXAMPLE: 'changed' } })
+        if (change === 'discovered') writeFileSync(join(home, 'extra.config.toml'), 'model = "sample"')
+        if (change === 'auth changed') writeFileSync(join(home, 'auth.json'), '{}')
+        ack.resolve({ messageId: 'om_private' })
+        await result
+        expect(f.send).toHaveBeenCalledOnce()
+        expect(f.patch).toHaveBeenCalledOnce()
+        expect(f.patch.mock.calls[0]![0]).toBe('om_private')
+        expect(f.cards()[1]).toContain(change === 'unchanged' ? '67%' : '失效')
+        if (change !== 'unchanged') expect(f.cards()[1]).not.toContain('%')
+        expect(f.notices()).not.toContain('%')
+        expect(f.query).toHaveBeenCalledTimes(2)
+        expect(probe).toHaveBeenCalledTimes(2)
+      } finally {
+        f.controller.abort()
+        slow.resolve()
+        ack.resolve({ messageId: 'om_private' })
+        await registry.dispose()
+        rmSync(home, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('rejects the queued view itself before writing, even when the first view remains valid', async () => {
+    const f = fixture()
+    let current = true
+    const ack = Promise.withResolvers<{ messageId: string }>()
+    f.send.mockReturnValue(ack.promise)
+    f.query.mockImplementationOnce(async options => {
+      options?.onValidityCheck?.(() => true)
+      return snapshot(31, 'next')
+    }).mockImplementationOnce(async options => {
+      options?.onValidityCheck?.(() => current)
+      return snapshot(67)
+    })
+    const result = f.run()
+    await vi.advanceTimersByTimeAsync(20)
+    current = false
+    ack.resolve({ messageId: 'om_private' })
+    await result
+    expect(f.cards()).toHaveLength(2)
+    expect(f.cards()[1]).toContain('失效')
+    expect(f.cards().join('')).not.toContain('67%')
+  })
+
+  it('fails closed when a cached reading cannot be validated before the first send', async () => {
+    const f = fixture()
+    f.query.mockImplementation(async options => {
+      options?.onValidityCheck?.(() => { throw new Error(secret) })
+      return { ...snapshot(71), cached: true }
+    })
+    await f.run()
+    expect(f.cards()).toHaveLength(1)
+    expect(f.cards()[0]).toContain('失效')
+    expect(f.cards()[0]).not.toMatch(/%|private-test/)
+    expect(f.query).toHaveBeenCalledOnce()
   })
 
   it('skips unchanged heartbeats and clears invalidated readings even when the group notice fails', async () => {

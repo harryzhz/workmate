@@ -1,5 +1,5 @@
-import { isExplicitPage, pageTurn } from '../live/turn.js'
-import { directLive, routeLive } from '../live.js'
+import { isExplicitApps, appsTurn } from '../apps/turn.js'
+import { directApps, routeApps } from '../apps.js'
 import { prepareQuestionRetry } from '../question-admission.js'
 import { isQuestionReply } from '../ask-user-resume.js'
 import {
@@ -222,15 +222,15 @@ export class InboundTurnExecutor {
       this.recordInitialTurnInboundMetric(bot, transport, msg, decision, resolvedChatName, startedMs)
     }
 
-    const live = routeLive(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig),
-      this.host.store, recovery?.pageDelivery)
-    decision = live.decision
-    const routerConfig = live.router
+    const apps = routeApps(bot, msg, decision, resolveEffectiveRouterConfig(bot, groupConfig),
+      this.host.store, recovery?.appsDelivery)
+    decision = apps.decision
+    const routerConfig = apps.router
     const mediaCache = new InboundMediaCache()
     const msgCancelController = new AbortController()
-    const requested = directLive(bot, msg, decision, this.host.store)
-    const pageDelivery = recovery?.pageDelivery ??
-      (isExplicitPage(requested) ? pageTurn(requested, decision) : undefined)
+    const requested = directApps(bot, msg, decision, this.host.store)
+    const appsDelivery = recovery?.appsDelivery ??
+      (isExplicitApps(requested) ? appsTurn(requested, decision) : undefined)
     const untrackInflight = this.registry.trackInflightController(
       bot.id,
       msg.chatId,
@@ -241,7 +241,7 @@ export class InboundTurnExecutor {
         routeKey: decision.routeKey,
         humanThreadMention: decision.sessionMode === 'thread' && isHumanThreadMention(msg, decision.trigger),
         replayMentionIds: recovery?.replayMentionIds,
-        ...((requested || pageDelivery) && { routingPage: { msg, replyMode: decision.replyMode, page: pageDelivery } }),
+        ...((requested || appsDelivery) && { routingApps: { msg, replyMode: decision.replyMode, apps: appsDelivery } }),
         ...(msg.threadId ? { threadId: msg.threadId } : {}),
         ...(msg.rootId ? { rootId: msg.rootId } : {}),
         ...(msg.senderOpenId ? { senderOpenId: msg.senderOpenId } : {}),
@@ -338,7 +338,7 @@ export class InboundTurnExecutor {
 
       const normalizedOriginHuman = normalizeOriginHuman(originHuman)
       const activeTurn = this.registerInboundActiveTurn({
-        pageDelivery,
+        appsDelivery,
         bot,
         transport,
         msg,
@@ -396,7 +396,7 @@ export class InboundTurnExecutor {
   }
 
   private registerInboundActiveTurn(options: {
-    readonly pageDelivery?: ActiveTurnRecord['pageDelivery']
+    readonly appsDelivery?: ActiveTurnRecord['appsDelivery']
     readonly bot: LarkBotConfig
     readonly transport: LarkBotTransport
     readonly msg: InboundLarkMessage
@@ -424,9 +424,9 @@ export class InboundTurnExecutor {
       recovery,
       originHuman,
     } = options
-    const { pageDelivery } = options
+    const { appsDelivery } = options
     return this.registry.registerActiveTurn({
-      ...(pageDelivery ? { pageDelivery, silenceForbidden: isExplicitPage(pageDelivery.mode) } : {}),
+      ...(appsDelivery ? { appsDelivery, silenceForbidden: isExplicitApps(appsDelivery.mode) } : {}),
       ...(recovery ? { id: recovery.pendingTurnId, mergedInput: recovery.mergedInput } : {}),
       replayMentionIds: recovery?.replayMentionIds,
       traceId,
@@ -1724,7 +1724,7 @@ export class InboundTurnExecutor {
       snapshot.acquired.sessionId,
       envelope.executingTurnCtx,
     )
-    const cotController = !snapshot.latestItem.activeTurn.pageDelivery?.early && isEligibleForNativeCot(snapshot.effectiveDecision)
+    const cotController = !snapshot.latestItem.activeTurn.appsDelivery?.early && isEligibleForNativeCot(snapshot.effectiveDecision)
       ? this.delivery.createTurnCotController({
           bot: turn.bot,
           transport: turn.transport,

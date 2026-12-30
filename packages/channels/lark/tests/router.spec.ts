@@ -1,4 +1,4 @@
-import { liveRequest } from '@workmate/live'
+import { appsRequest } from '@workmate/apps'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -43,6 +43,7 @@ import {
   leafDirectoryName,
   normalizeReplyText,
   parseLarkMessageContent,
+  parseSlashCommand,
   renderQrSvgDataUrl,
   resolveEffectiveAutoSteer,
   resolveEffectiveCardBot,
@@ -662,15 +663,36 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
     ).toMatchObject({ action: 'agent', sendIntermediateMessages: false })
   })
 
-  it('retains code indentation for page intent in private chats, mentions, posts and thread replies', () => {
+  it('routes Apps through a human turn and leaves commands directed to other bots alone', () => {
+    const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
+    expect(parseSlashCommand('/apps 试算预算')).toEqual({ name: 'apps', args: '试算预算' })
+    expect(parseSlashCommand('/page 试算预算')).toBeUndefined()
+    const message = createMessage({
+      text: '@_user_1 /apps 试算预算', mentions: [{ key: '@_user_1', openId: 'ou_other', name: 'Other' }],
+      threadId: 'omt_thread', rootId: 'om_root',
+    })
+    expect(decideLarkRouting(bot, message, { hasActiveSessionForRoute: () => true })).toMatchObject({ action: 'ignore' })
+    const post = parseLarkMessageContent('post', JSON.stringify({ content: [[{ tag: 'code_block', text: '/apps 试算预算' }]] }))
+    const routed = decideLarkRouting(bot, createMessage({ chatType: 'p2p', senderOpenId: 'ou_owner', msgType: 'post', text: post.text }),
+      { hasActiveSessionForRoute: () => false })
+    expect(routed.action).toBe('agent')
+    if (routed.action === 'agent') {
+      expect(routed.userText).toContain('/apps 试算预算')
+      expect(appsRequest(routed.userText)).toBeUndefined()
+    }
+  })
+
+  it('retains code indentation for Apps intent in private chats, mentions, posts and thread replies', () => {
     const bot = createBot({ mentionTriggerMode: 'mention_and_active_thread' })
     const mentions = [{ key: '@_user_1', openId: 'ou_bot', name: 'DSH-Bot' }]
     const route = (msg: Partial<InboundLarkMessage>) =>
       decideLarkRouting(bot, createMessage(msg), { hasActiveSessionForRoute: () => true })
     for (const [input, mode] of [
-      ['/page 调整', 'explicit'], ['/page', 'empty'], ['交互页：测试', 'explicit'], ['交互演示：试试', 'explicit'],
-      ['   /page 试试', 'explicit'], ['    /page 代码', 'auto'], ['\t/page 代码', 'auto'], ['\n    交互页：代码', 'auto'],
-      ['> /page 引用', 'auto'], ['/live 调整', 'auto'], ['/live', 'auto'], ['/pages', 'auto'],
+      ['/apps 调整', 'explicit'], ['/apps', 'empty'], ['Apps：测试', 'explicit'], ['交互演示：试试', 'explicit'],
+      ['   /apps 试试', 'explicit'], ['    /apps 代码', undefined], ['\t/apps 代码', undefined], ['\n    Apps：代码', undefined],
+      ['> /apps 引用', undefined], ['/live 调整', undefined], ['/page', undefined], ['/pages', undefined],
+      ['先给我设计一个任务页面确认后再开发', 'explicit'], ['    先给我设计一个任务页面确认后再开发', undefined],
+      ['给我做个任务原型，导出 HTML 文件', undefined], ['只讨论怎么设计可操作原型', undefined],
     ]) {
       const post = parseLarkMessageContent('post', JSON.stringify({ content: [[{ tag: 'text', text: input }]] }))
       for (const msg of [
@@ -682,7 +704,7 @@ describe('decideLarkRouting, <user_message> format, memberOverrides & title inte
       ]) {
         const decision = route(msg)
         expect(decision.action).toBe('agent')
-        if (decision.action === 'agent') expect(liveRequest(decision.userText)).toBe(mode)
+        if (decision.action === 'agent') expect(appsRequest(decision.userText)).toBe(mode)
       }
     }
     expect(route({ mentions, text: '@_user_1    /status' })).toMatchObject({ action: 'command', command: { name: 'status' } })

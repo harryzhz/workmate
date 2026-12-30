@@ -1,6 +1,6 @@
 {
   "name": "@workmate/cli",
-  "version": "0.1.175",
+  "version": "0.1.176",
   "private": true,
   "type": "module",
   "bin": {
@@ -9,7 +9,7 @@
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.3-alpha.3",
     "@workmate/channel-lark": "workspace:*",
-    "@workmate/live": "workspace:*",
+    "@workmate/apps": "workspace:*",
     "@workmate/workbench": "workspace:*"
   },
   "scripts": {

@@ -259,14 +259,14 @@ export function ExperimentalSection({
 
   return (
     <>
-      <GroupTitle>交互式回答</GroupTitle>
-      <SettingRow title="WorkMate 交互页" desc="用 /page 提问，点击「打开交互页」探索本题。群聊可单独设置。">
-        <Switch label="WorkMate 交互页" checked={experimental.live === true}
-          onChange={(live) => onChange({ ...experimental, live })} />
+      <GroupTitle>交互原型</GroupTitle>
+      <SettingRow title="WorkMate Apps" desc="提出原型、试算或演示需求，或使用 /apps。生成后点击「打开 Apps」试用。">
+        <Switch label="WorkMate Apps" checked={experimental.apps === true}
+          onChange={(apps) => onChange({ ...experimental, apps })} />
       </SettingRow>
-      <SettingRow title="生成时实时预览" desc="开启后，飞书交互页卡片会向本题接收者分享生成中的内容。">
-        <Switch label="生成时实时预览" checked={experimental.livePreview === true}
-          onChange={(livePreview) => onChange({ ...experimental, livePreview })} />
+      <SettingRow title="飞书实时预览" desc="Apps 生成期间，允许本题接收者通过飞书卡片查看草稿。">
+        <Switch label="飞书实时预览" checked={experimental.appsPreview === true}
+          onChange={(appsPreview) => onChange({ ...experimental, appsPreview })} />
       </SettingRow>
 
       <GroupTitle>Dreaming 与长期记忆</GroupTitle>

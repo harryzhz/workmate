@@ -14,6 +14,18 @@ function authorized(bot: LarkBotConfig | undefined, input: SlashCommandInput): b
     input.senderType === 'user' && !!id && id.trim() === id && Array.isArray(bot.adminUsers) && bot.adminUsers.includes(id)
 }
 
+type UsageView = RuntimeSubscriptionQuotasPayload & { readonly isCurrent?: () => boolean }
+
+function expired(view: UsageView | 'error'): boolean {
+  if (view === 'error' || !view.isCurrent) return false
+  try {
+    return !view.isCurrent()
+  } catch {
+    // An unreadable source cannot authorize delivery of an earlier account's data.
+    return true
+  }
+}
+
 // A long poll must resume within five seconds, even if a card request is still in flight.
 // Every revision is a full view, so one pending snapshot is enough for a slow writer.
 async function* usageViews(
@@ -21,19 +33,21 @@ async function* usageViews(
   canRead: () => boolean,
   refresh: boolean,
   signal: AbortSignal,
-): AsyncGenerator<RuntimeSubscriptionQuotasPayload | 'error'> {
-  let pending: RuntimeSubscriptionQuotasPayload | 'error' | undefined
+): AsyncGenerator<UsageView | 'error'> {
+  let pending: UsageView | 'error' | undefined
   let wake: (() => void) | undefined
   const notify = () => wake?.()
   const read = async () => {
     let progress = 'start'
     while (!signal.aborted) {
       if (!canRead()) throw Error('额度查询权限已变更')
+      let isCurrent: (() => boolean) | undefined
       const view = await catalog.listSubscriptionQuotas({
+        onValidityCheck: check => { isCurrent = check },
         progress, signal, ...(progress === 'start' ? { refresh } : {}),
       })
       if (signal.aborted) return
-      pending = view
+      pending = { ...view, isCurrent }
       notify()
       if (view.invalidated || !view.nextCursor) return
       if (view.nextCursor === progress || view.nextCursor === 'start') throw Error('额度续读游标无效')
@@ -49,7 +63,7 @@ async function* usageViews(
     while (!signal.aborted) {
       if (!pending) await new Promise<void>(resolve => { wake = resolve })
       if (signal.aborted || !pending) return
-      const view: RuntimeSubscriptionQuotasPayload | 'error' = pending
+      const view: UsageView | 'error' = pending
       pending = undefined
       yield view
       if (view === 'error' || view.invalidated || !view.nextCursor) return
@@ -144,17 +158,22 @@ export async function handleUsageCommand(host: SlashCommandHost, input: SlashCom
   }
   try {
     for await (const view of usageViews(host.runtimes, canRead, command.args === 'refresh', signal)) {
-      if (signal.aborted) break
-      if (!canRead()) break
+      if (signal.aborted || !canRead()) break
       try {
-        await write(buildUsageCard(view), signal)
+        // The producer may already have finished while a previous card awaited its receipt.
+        if (!expired(view)) {
+          await write(buildUsageCard(view), signal)
+          if (signal.aborted || !canRead()) break
+          if (!expired(view)) continue
+        }
+        await write(buildUsageCard('invalidated'), signal)
+        break
       } catch (error) {
         // A cancelled PATCH can still leave the previous card visible. Close that card
         // with a fresh bounded request, but never repeat a send with an unknown receipt.
         if (!signal.aborted || !messageId) throw error
         break
       }
-      if (!canRead()) break
     }
     if (host.shutdownSignal?.aborted || !canRead()) {
       if (messageId) await write(buildUsageCard('cancelled'))

@@ -9,8 +9,8 @@ import type {
 } from '@workmate/channel-lark'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
-import { LiveService } from '../src/live/service.js'
-import * as pageSandbox from '@workmate/live/sandbox'
+import { AppsService } from '../src/apps/service.js'
+import * as appsSandbox from '@workmate/apps/sandbox'
 import { SessionCoordinator } from '../src/session-coordinator.js'
 import { cancelTurnsByUserRequest } from '../src/inbound/turn-cancel.js'
 import { InboundTurnExecutor } from '../src/inbound/turn-executor.js'
@@ -249,18 +249,18 @@ function createHarness(options: {
   }
 }
 
-function pageMessage(seq: number, text: string, interrupted = false) {
+function appsMessage(seq: number, text: string, interrupted = false) {
   return { type: 'assistant/message', seq, data: {
     turn: 1, interrupted, message: { content: [{ type: 'text', text }] },
   } } as unknown as SessionEvent
 }
 
-const pageConclusion = pageMessage(2, [
+const appsConclusion = appsMessage(2, [
   '公开结论', '```workmate-page',
   '<button>点我</button><script>document.querySelector("button").addEventListener("click", e => { e.target.textContent = "已点" })</script>', '```',
 ].join('\n'))
 
-function pageEventStream(events: SessionEvent[] = []) {
+function appsEventStream(events: SessionEvent[] = []) {
   const listeners = new Set<(s: Session, event: SessionEvent) => void>()
   const session = { id: 'sess_1', snapshotEvents: () => events.slice() } as unknown as Session
   const ctx = {
@@ -277,13 +277,13 @@ function pageEventStream(events: SessionEvent[] = []) {
   return { ctx, session, listeners, emit }
 }
 
-function pageSession(tail?: SessionEvent, end = 'completed', answer = pageConclusion) {
+function answerSession(tail?: SessionEvent, end = 'completed', answer = appsConclusion) {
   const events = [
     { type: 'turn/start', seq: 1, data: { turn: 1 } },
     answer, ...(tail ? [tail] : []),
     { type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: end } } },
   ] as SessionEvent[]
-  const { ctx, session, listeners } = pageEventStream(events)
+  const { ctx, session, listeners } = appsEventStream(events)
   const agent = { session, followup() {
     for (const event of events) for (const listener of listeners) listener(session, event)
   } } as unknown as AcquiredAgent['agent']
@@ -294,7 +294,7 @@ const replyPaths = ['submit', 'reattach', 'recover'] as const
 
 function automaticReply(useCard: boolean, questions: string[]) {
   const bot = makeBot({
-    experimental: { live: true }, dshSessionLinkInCard: true, useInteractiveCard: useCard,
+    experimental: { apps: true }, dshSessionLinkInCard: true, useInteractiveCard: useCard,
     replyFooterEnabled: true, replyFooterSignature: true, signature: '合成署名', receivedReactionEmoji: 'NONE',
   })
   const h = createHarness({ bot })
@@ -316,14 +316,14 @@ function automaticReply(useCard: boolean, questions: string[]) {
   send.mockResolvedValue({ messageId: 'delivered', rootId: 'root', threadId: 'omt_demo',
     chatId: latestItem.msg.chatId, larkAppId: bot.larkAppId })
   const prepare = vi.fn(async () => undefined)
-  Object.assign(h.host, { liveAnswers: { prepare, hasRecalled: () => false } })
+  Object.assign(h.host, { appsAnswers: { prepare, hasRecalled: () => false } })
   return { ...h, ...batch, acquired, url, send, prepare }
 }
 
 async function collectAutomaticReply(
   h: ReturnType<typeof automaticReply>,
   path: 'submit' | 'reattach',
-  { agent, ctx, listeners }: ReturnType<typeof pageSession>,
+  { agent, ctx, listeners }: ReturnType<typeof answerSession>,
 ) {
   const { bot, latestItem, batchItems, effectiveDecision, transport } = h
   const { sessionId } = h.acquired
@@ -335,7 +335,9 @@ async function collectAutomaticReply(
   })
   const content = await h.hydrator.buildBatchPrompt(bot, transport, batchItems, effectiveDecision, false, undefined, sessionId)
   const prompt = JSON.stringify(content)
-  expect(prompt).toContain('workmate-page')
+  expect(prompt).not.toContain('workmate-page')
+  expect(prompt.includes('<workmate_apps>')).toBe(batchItems.length === 1 &&
+    latestItem.activeTurn.appsDelivery?.mode === 'explicit')
   for (const item of batchItems) expect(prompt).toContain(item.decision.userText)
   const replyText = path === 'submit'
     ? await runTurnAndCollectReply(ctx, agent, content, hooks)
@@ -347,7 +349,7 @@ async function collectAutomaticReply(
 async function deliverAutomaticReply(
   h: ReturnType<typeof automaticReply>,
   path: typeof replyPaths[number],
-  runtime: ReturnType<typeof pageSession>,
+  runtime: ReturnType<typeof answerSession>,
   beforeSettle?: () => void,
 ) {
   const { acquired, bot, latestItem, batchItems, effectiveDecision, transport } = h
@@ -372,26 +374,26 @@ async function deliverAutomaticReply(
   })
 }
 
-describe.each(replyPaths)('automatic page reply via %s', path => {
+describe.each(replyPaths)('historical private answer via %s', path => {
   it.each([
     { name: 'no trailer', tail: undefined },
-    { name: 'blank', tail: pageMessage(3, '  ') },
-    { name: 'interrupted', tail: pageMessage(3, '中断', true) },
-    { name: 'sentinel', tail: pageMessage(3, '<no_reply/>') },
-    { name: 'new ordinary answer', tail: pageMessage(3, '新结论') },
+    { name: 'blank', tail: appsMessage(3, '  ') },
+    { name: 'interrupted', tail: appsMessage(3, '中断', true) },
+    { name: 'sentinel', tail: appsMessage(3, '<no_reply/>') },
+    { name: 'new ordinary answer', tail: appsMessage(3, '新结论') },
   ])('preserves the access policy of the delivered text after $name', async ({ name, tail }) => {
     const ordinary = name === 'new ordinary answer'
     const useCard = name !== 'interrupted'
     const h = automaticReply(useCard, ['估算'])
     const { prepare, send, url } = h
-    await deliverAutomaticReply(h, path, pageSession(tail))
-    expect(prepare).toHaveBeenCalledTimes(!tail && path !== 'recover' ? 1 : 0)
+    await deliverAutomaticReply(h, path, answerSession(tail))
+    expect(prepare).not.toHaveBeenCalled()
     expect(send).toHaveBeenCalledOnce()
     expect(url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
     const sent = JSON.stringify(send.mock.calls)
     expect(sent).toContain(ordinary ? '新结论' : '公开结论')
     expect(sent.includes('接管会话')).toBe(ordinary)
-    expect(sent).not.toMatch(/workmate-page|<script>|<button>|打开交互页/)
+    expect(sent).not.toMatch(/workmate-page|<script>|<button>|打开 Apps/)
   })
 })
 
@@ -402,7 +404,7 @@ function mergedQuestions(useCard: boolean) {
 function expectProtectedBatch(h: ReturnType<typeof mergedQuestions>, useCard: boolean, target = h.latestItem) {
   expect(h.prepare).not.toHaveBeenCalled()
   expect(h.url).not.toHaveBeenCalled()
-  expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/接管会话|sessions\/|ticket=|workmate-page|<script>|<button>|打开交互页/)
+  expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/接管会话|sessions\/|ticket=|workmate-page|<script>|<button>|打开 Apps/)
   const payload = h.send.mock.calls.at(-1)![0]
   expect(payload).toMatchObject({ chatId: target.msg.chatId, replyToMessageId: target.msg.messageId,
     replyMode: target.decision.replyMode })
@@ -413,16 +415,16 @@ function expectProtectedBatch(h: ReturnType<typeof mergedQuestions>, useCard: bo
 }
 
 describe.each(replyPaths)('merged natural questions via %s', path => {
-  it.each([true, false])('delivers only the public page answer to the original audience (card %s)', async useCard => {
+  it.each([true, false])('delivers only the redacted public answer to the original audience (card %s)', async useCard => {
     const h = mergedQuestions(useCard)
-    await deliverAutomaticReply(h, path, pageSession())
+    await deliverAutomaticReply(h, path, answerSession())
     expect(h.send).toHaveBeenCalledOnce()
     expectProtectedBatch(h, useCard)
   })
 
   it.each([true, false])('keeps the configured session link on an ordinary answer (card %s)', async useCard => {
     const h = mergedQuestions(useCard)
-    await deliverAutomaticReply(h, path, pageSession(undefined, 'completed', pageMessage(2, '普通结论')))
+    await deliverAutomaticReply(h, path, answerSession(undefined, 'completed', appsMessage(2, '普通结论')))
     expect(h.send).toHaveBeenCalledOnce()
     expect(h.prepare).not.toHaveBeenCalled()
     expect(h.url).toHaveBeenCalledExactlyOnceWith(h.acquired.sessionId)
@@ -432,8 +434,8 @@ describe.each(replyPaths)('merged natural questions via %s', path => {
   })
 })
 
-async function persistedMergedPage(h: ReturnType<typeof mergedQuestions>) {
-  await collectAutomaticReply(h, 'submit', pageSession())
+async function persistedMergedApps(h: ReturnType<typeof mergedQuestions>) {
+  await collectAutomaticReply(h, 'submit', answerSession())
   const saved = new Map(vi.mocked(h.host.store.upsertPendingTurn).mock.calls.map(([turn]) => [turn.id, turn]))
   const turns = h.batchItems.map(item => saved.get(item.activeTurn.id)!)
   expect(JSON.stringify(turns)).not.toMatch(/workmate-page|<script>|<button>/)
@@ -443,7 +445,7 @@ async function persistedMergedPage(h: ReturnType<typeof mergedQuestions>) {
 it.each(['complete', 'interrupted'] as const)(
   'recovers the public merged reply from saved turns alone after %s persistence', async state => {
     const h = mergedQuestions(true)
-    const turns = await persistedMergedPage(h)
+    const turns = await persistedMergedApps(h)
     const lead = turns.at(-1)!
     // A restart between the two writes can leave the original inbound envelope on the final row.
     const turn = state === 'interrupted' ? { ...lead, inboundMsg: h.latestItem.msg } : lead
@@ -458,15 +460,15 @@ it.each(['complete', 'interrupted'] as const)(
 
 it('keeps the combined input text-only when only one record remains by submission', async () => {
   const h = { ...automaticReply(true, ['估算变化趋势，再比较两个方案']), mergedInput: true }
-  await deliverAutomaticReply(h, 'submit', pageSession())
+  await deliverAutomaticReply(h, 'submit', answerSession())
   expect(h.send).toHaveBeenCalledOnce()
   expectProtectedBatch(h, true)
 })
 
 it.each([0, 1])('keeps a merged reply text-only when just member %i reattaches and emits a program', async index => {
   const h = mergedQuestions(false)
-  const lead = (await persistedMergedPage(h))[index]!
-  const { agent, ctx, listeners } = pageSession()
+  const lead = (await persistedMergedApps(h))[index]!
+  const { agent, ctx, listeners } = answerSession()
   Object.assign(h.host.ctx, ctx)
   Object.assign(h.host.sessions, {
     markTurnRegistered: vi.fn(), markTurnFinished: vi.fn(), acquireTurnSlot: async () => vi.fn(),
@@ -481,11 +483,11 @@ it.each([0, 1])('keeps a merged reply text-only when just member %i reattaches a
   expectProtectedBatch(h, false, h.batchItems[index]!)
 })
 
-function reloadFixture(h: ReturnType<typeof automaticReply>) {
+function reloadFixture(h: ReturnType<typeof automaticReply>, generate?: import('../src/apps/jobs.js').AppsGenerator) {
   const { host, acquired, effectiveDecision, latestItem, bot, transport } = h
-  const dir = mkdtempSync(join(tmpdir(), 'wm-page-reload-'))
+  const dir = mkdtempSync(join(tmpdir(), 'wm-apps-reload-'))
   const store = new LarkBridgeStore(dir)
-  const validate = vi.spyOn(pageSandbox, 'checkPage')
+  const validate = vi.spyOn(appsSandbox, 'checkApps')
   onTestFinished(() => {
     validate.mockRestore()
     store.close()
@@ -498,9 +500,9 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
     workingDir: dir, agentPreset: effectiveDecision.agentPreset, trigger: effectiveDecision.trigger,
     createdAtMs: Date.now(), lastActivityMs: Date.now(),
   })
-  const liveAnswers = new LiveService({ store, origin: () => 'https://example.org', signal: host.shutdownSignal })
-  const preparePage = vi.spyOn(liveAnswers, 'prepare')
-  const { ctx, session, listeners, emit } = pageEventStream()
+  const appsAnswers = new AppsService({ store, generate, origin: () => 'https://example.org', signal: host.shutdownSignal })
+  const prepareApps = vi.spyOn(appsAnswers, 'prepare')
+  const { ctx, session, listeners, emit } = appsEventStream()
   const started = Promise.withResolvers<{ id: string; pending: ReturnType<typeof store.listPendingTurns> }>()
   const followup = vi.fn((user: { id: string; content: unknown }) => {
     started.resolve({ id: user.id, pending: store.listPendingTurns() })
@@ -508,7 +510,7 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
     emit({ type: 'user/message', seq: 2, data: { turn: 1, ...user } } as SessionEvent)
   })
   const agent = { session, status: 'running', followup } as unknown as AcquiredAgent['agent']
-  Object.assign(host, { store, liveAnswers })
+  Object.assign(host, { store, appsAnswers })
   for (const item of h.batchItems) h.registry.persistActiveTurn(item.activeTurn)
   Object.assign(host.ctx, ctx)
   Object.assign(host.triage!.context, { removeMessage: vi.fn() })
@@ -519,7 +521,7 @@ function reloadFixture(h: ReturnType<typeof automaticReply>) {
   })
   const routing = { resolveDecisionForMessage: () => effectiveDecision }
   const recover = new TurnRecoveryCoordinator(host, h.registry, h.hydrator, h.delivery, routing as never, vi.fn())
-  return { ...h, store, recover, liveAnswers, validate, preparePage, started, emit, runtime: { agent, ctx, listeners } }
+  return { ...h, store, recover, appsAnswers, validate, prepareApps, started, emit, runtime: { agent, ctx, listeners } }
 }
 
 type ReloadFixture = ReturnType<typeof reloadFixture>
@@ -541,12 +543,12 @@ async function suspendBeforeReply(h: ReloadFixture) {
   for (const row of submitted) {
     expect(row.userMessageId).toBe(id)
     expect(row.inboundMsg?.mergedInput).toBe(input.mergedInput || undefined)
-    expect(row.inboundMsg?.pageDelivery).toBeUndefined()
+    expect(row.inboundMsg?.appsDelivery).toBeUndefined()
   }
   const pending = h.store.listPendingTurns()
   expect(pending).toHaveLength(h.batchItems.length)
   for (const row of pending) expect(row).toMatchObject({ userMessageId: id, targetTurn: 1, interruptKind: 'hot_reload' })
-  expect(h.preparePage).not.toHaveBeenCalled()
+  expect(h.prepareApps).not.toHaveBeenCalled()
 }
 
 function recallDuringReload(h: ReloadFixture, index: number, actor: string) {
@@ -597,7 +599,7 @@ async function interruptReattach(h: ReloadFixture) {
   write.mockRestore()
   const rows = h.store.listPendingTurns()
   expect(rows.map(row => row.status)).toEqual(['running', 'interrupted'])
-  expect(rows.every(row => row.inboundMsg?.mergedInput && !row.inboundMsg.pageDelivery)).toBe(true)
+  expect(rows.every(row => row.inboundMsg?.mergedInput && !row.inboundMsg.appsDelivery)).toBe(true)
 }
 
 it('preserves a merged survivor on replay without marking separate queued follow-ups', async () => {
@@ -623,7 +625,7 @@ it('preserves a merged survivor on replay without marking separate queued follow
   expect(h.store.listPendingTurns().map(row => row.inboundMsg?.mergedInput)).toEqual([true, undefined, undefined])
 })
 
-describe.each([true, false])('hot reload before page detection (card %s)', useCard => {
+describe.each([true, false])('hot reload before historical redaction (card %s)', useCard => {
   it.each([
     'single', 'both', 'ordinary', 'local-first', 'local-last', 'peer-first', 'peer-last', 'twice',
     'interrupted-first', 'interrupted-last',
@@ -647,7 +649,7 @@ describe.each([true, false])('hot reload before page detection (card %s)', useCa
         expect(h.store.listPendingTurns()).toHaveLength(1)
       }
       await reattachBeforeReply(h)
-      h.emit(ordinary ? pageMessage(3, '普通结论') : { ...pageConclusion, seq: 3 })
+      h.emit(ordinary ? appsMessage(3, '普通结论') : { ...appsConclusion, seq: 3 })
       h.emit({ type: 'turn/end', seq: 4, data: { turn: 1, reason: { kind: 'completed' } } } as SessionEvent)
       await h.recover.waitForRecoveries()
       expect(h.runtime.listeners.size).toBe(0)
@@ -663,26 +665,21 @@ describe.each([true, false])('hot reload before page detection (card %s)', useCa
       expect(h.url).toHaveBeenCalledTimes(ordinary ? 1 : 0)
       expect(body.includes('接管会话')).toBe(ordinary)
       if (!ordinary) expect(JSON.stringify(payload)).not.toMatch(/sessions\/|ticket=/)
-      expect.soft(h.preparePage).toHaveBeenCalledTimes(single ? 1 : 0)
-      expect.soft(h.validate).toHaveBeenCalledTimes(single ? 1 : 0)
-      expect.soft(body.includes('打开交互页')).toBe(single)
-      const rows = h.store.db.prepare('SELECT id FROM live_answers').all()
-      expect(rows).toHaveLength(single ? 1 : 0)
-      if (single) {
-        const id = String(rows[0]!.id)
-        expect(body).toContain(id)
-        expect((await h.liveAnswers.sidebar({ op: 'read', id })).page?.html).toContain('<button>点我</button>')
-      }
+      expect(h.prepareApps).not.toHaveBeenCalled()
+      expect(h.validate).not.toHaveBeenCalled()
+      expect(body).not.toContain('打开 Apps')
+      expect(h.appsAnswers.answers(h.acquired.sessionId)).toEqual([])
+      expect(h.store.db.prepare('SELECT id FROM apps_answers').all()).toHaveLength(0)
     })
 })
 
-describe.each(['submit', 'reattach'] as const)('merged page delivery via %s', path => {
+describe.each(['submit', 'reattach'] as const)('merged redacted answer delivery via %s', path => {
   it.each(['question', 'fallback', 'recall-first', 'recall-last', 'recall-all', 'mixed', 'app-changed'] as const)(
     'keeps the original access boundary after %s', async mode => {
       const h = mergedQuestions(true)
       const first = h.batchItems[0]!
       if (mode === 'mixed') {
-        first.activeTurn.pageDelivery = { mode: 'explicit', agentPreset: 'standard' }
+        first.activeTurn.appsDelivery = { mode: 'explicit', agentPreset: 'standard' }
       }
       if (mode === 'question') Object.assign(h.host, {
         pendingQuestionForTurn: () => ({ executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE }),
@@ -691,7 +688,7 @@ describe.each(['submit', 'reattach'] as const)('merged page delivery via %s', pa
         options.onAttemptState?.('rejected')
         throw CARD_REJECTED()
       })
-      await deliverAutomaticReply(h, path, pageSession(), () => {
+      await deliverAutomaticReply(h, path, answerSession(), () => {
         if (mode === 'app-changed') h.setBot({ ...h.bot, larkAppId: 'another-app' })
         if (mode === 'recall-first' || mode === 'recall-all') first.activeTurn.cancelledByRecall = true
         if (mode === 'recall-last' || mode === 'recall-all') h.latestItem.activeTurn.cancelledByRecall = true
@@ -709,52 +706,87 @@ describe.each(['submit', 'reattach'] as const)('merged page delivery via %s', pa
     })
 })
 
-it.each([0, 1])('protects a recovered page only while its intermediate reply is still owed (sent %i)', async count => {
-  const { ctx } = pageSession(pageMessage(3, '<no_reply/>'))
+it.each([0, 1])('protects a recovered answer only while its intermediate reply is still owed (sent %i)', async count => {
+  const { ctx } = answerSession(appsMessage(3, '<no_reply/>'))
   const result = await inspectPersistedTurnCompletion(ctx, 'sess_1', 'om_source', {
     targetTurn: 1, includeIntermediate: true, skipFirstIntermediates: count,
   })
   if (result.state !== 'completed') throw Error('expected completed turn')
   expect(result.missedIntermediates).toEqual(count ? [] : ['公开结论'])
-  expect(!!result.pageDetected).toBe(!count)
+  expect(!!result.appsDetected).toBe(!count)
 })
 
-it('keeps session access out of a failed page prefix retried with a later ordinary reply', async () => {
+it('keeps session access out of a failed private prefix retried with a later ordinary reply', async () => {
   const tracker = new TurnFinalReplyTracker({ onStandaloneReply: async () => { throw Error('send failed') } })
-  tracker.onEvent(pageConclusion)
-  tracker.onEvent(pageMessage(3, '新结论'))
+  tracker.onEvent(appsConclusion)
+  tracker.onEvent(appsMessage(3, '新结论'))
   await tracker.flush()
   expect(tracker.result()).toBe('公开结论\n\n新结论')
-  expect(tracker.liveProposal()).toEqual({ seq: 2 })
+  expect(tracker.answerRef()).toEqual({ seq: undefined, redacted: true })
 })
 
-it('discards executable page code but retains the marker at the token limit', async () => {
-  const { agent, ctx } = pageSession(undefined, 'max-tokens')
-  const onLive = vi.fn()
-  expect(await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '估算' }], { onLive })).toBe('公开结论')
-  expect(onLive).toHaveBeenCalledExactlyOnceWith({ seq: 2 })
+it('withholds an answer sequence but keeps redaction at the token limit', async () => {
+  const { agent, ctx } = answerSession(undefined, 'max-tokens')
+  const onAnswer = vi.fn()
+  expect(await runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '估算' }], { onAnswer })).toBe('公开结论')
+  expect(onAnswer).toHaveBeenCalledExactlyOnceWith({ redacted: true })
 })
 
-describe('single page delivery', () => {
-  it.each(['explicit', 'auto', 'empty', 'invalid', 'question', 'stopped', 'unknown', 'rejected', 'disabled'])(
-    'keeps session access separate and only publishes acknowledged entries (%s)', async mode => {
-      const bot = makeBot({ experimental: { live: true }, dshSessionLinkInCard: true })
+describe('single Apps delivery', () => {
+  it.each([true, false])('only publishes after separate body and entry receipts (card %s)', async useCard => {
+    const result = Promise.withResolvers<string>()
+    const generate = vi.fn(() => result.promise)
+    const h = reloadFixture(automaticReply(useCard, ['先设计一个任务页让我确认']), generate)
+    h.latestItem.activeTurn.appsDelivery = { mode: 'explicit', agentPreset: h.effectiveDecision.agentPreset }
+    Object.assign(h.effectiveDecision, { model: 'stale-default', runtimeProfileId: 'selected' })
+    Object.assign(h.acquired.agent, { model: { current: () => ({ provider: 'selected-provider', model: 'active-model' }) } })
+    const receipt = { rootId: 'root', threadId: 'omt_demo', chatId: h.latestItem.msg.chatId, larkAppId: h.bot.larkAppId }
+    const entry = Promise.withResolvers<typeof receipt & { messageId: string }>()
+    h.send.mockResolvedValueOnce({ ...receipt, messageId: 'answer' })
+    h.send.mockImplementationOnce(() => entry.promise)
+    await deliverAutomaticReply(h, 'submit', answerSession(undefined, 'completed', appsMessage(2, '完整的设计说明')))
+    expect(h.send).toHaveBeenCalledOnce()
+    expect(JSON.stringify(h.send.mock.calls)).toContain('完整的设计说明')
+    expect(JSON.stringify(h.send.mock.calls)).not.toMatch(/打开 Apps|接管会话|<script>/)
+    expect(generate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      agentPreset: h.effectiveDecision.agentPreset, runtimeProfileId: 'selected',
+      model: 'active-model', provider: 'selected-provider',
+    }))
+    const source = '<button>原型</button><script>document.querySelector("button").addEventListener("click", e => { e.target.textContent = "已点" })</script>'
+    result.resolve(source)
+    await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2))
+    const body = JSON.stringify(h.send.mock.calls[1])
+    expect(body).toContain('打开 Apps')
+    expect(body).not.toMatch(/完整的设计说明|<button>|<script>|接管会话/)
+    expect(h.store.db.prepare('SELECT id FROM apps_answers').all()).toHaveLength(0)
+    entry.resolve({ ...receipt, messageId: 'entry' })
+    await vi.waitFor(() => expect(h.store.db.prepare('SELECT id FROM apps_answers').all()).toHaveLength(1))
+    const { id } = h.store.db.prepare('SELECT id FROM apps_answers').get()!
+    expect(body).toContain(String(id))
+    expect((await h.appsAnswers.sidebar({ op: 'read', id })).apps?.html).toContain('<button>原型</button>')
+    h.appsAnswers.revoke(h.bot.id, 'answer', receipt.chatId)
+    expect((await h.appsAnswers.sidebar({ op: 'read', id })).unavailable).toBe(true)
+    expect(h.url).not.toHaveBeenCalled()
+  })
+
+  it.each(['explicit', 'natural', 'empty', 'redacted', 'question', 'stopped', 'unknown', 'rejected', 'disabled', 'unbound'])(
+    'starts an independent job only after acknowledged public text (%s)', async mode => {
+      const bot = makeBot({ experimental: { apps: true }, dshSessionLinkInCard: true })
       const h = createHarness({ bot })
       const sessionUrl = vi.spyOn(h.host, 'sessionWebUrl')
       const item = h.makeItem()
-      Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
-      Object.assign(item.decision, { userText: mode === 'auto' ? '估算' : mode === 'empty' ? '/page' : '/page 估算', useCard: true })
-      item.activeTurn.live = { seq: 9, program: 'private-program' }
-      if (mode === 'disabled') {
-        item.activeTurn.pageDelivery = { mode: 'auto', agentPreset: 'standard' }
-        item.activeTurn.live = undefined
-        h.setBot({ ...bot, experimental: { live: false } })
+      const userText = mode === 'natural' ? '设计任务页给我确认' : mode === 'empty' ? '/apps' : '/apps 估算'
+      Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId, text: userText })
+      Object.assign(item.decision, { userText, useCard: true })
+      if (mode !== 'unbound') item.activeTurn.appsDelivery = {
+        mode: mode === 'empty' ? 'empty' : 'explicit', agentPreset: item.decision.agentPreset,
       }
-      const delivered = vi.fn(() => true)
-      const prepare = vi.fn(async () => mode === 'invalid' ? undefined :
-        { entry: { origin: 'https://example.org', id: 'p'.repeat(32) }, delivered, available: () => true })
+      item.activeTurn.answer = { seq: 9, redacted: mode === 'redacted' }
+      if (mode === 'disabled') h.setBot({ ...bot, experimental: { apps: false } })
+      const start = vi.fn(() => true)
+      const prepare = vi.fn()
       Object.assign(h.host, {
-        liveAnswers: { prepare, hasRecalled: () => false },
+        appsAnswers: { prepare, jobs: { start }, hasRecalled: () => false },
         pendingQuestionForTurn: () => mode === 'question'
           ? { executionId: 'current', delivered: false, notice: UNCONFIRMED_NOTICE } : undefined,
       })
@@ -766,6 +798,7 @@ describe('single page delivery', () => {
       const receipt = { messageId: 'delivered', rootId: item.msg.messageId, threadId: 'omt_demo',
         chatId: item.msg.chatId, larkAppId: bot.larkAppId }
       send.mockImplementation(async () => {
+        expect(start).not.toHaveBeenCalled()
         if (mode === 'stopped') item.cancelController.abort()
         return mode === 'unknown' ? {} : receipt
       })
@@ -777,34 +810,32 @@ describe('single page delivery', () => {
       await settle()
       expect(send).toHaveBeenCalledTimes(mode === 'rejected' ? 2 : 1)
       expect(sessionUrl).not.toHaveBeenCalled()
-      expect(JSON.stringify(send.mock.calls)).not.toMatch(/private-program|接管会话|ticket=/)
+      expect(prepare).not.toHaveBeenCalled()
+      expect(JSON.stringify(send.mock.calls)).not.toMatch(/打开 Apps|接管会话|ticket=|<script>|<button>/)
       const payload = send.mock.calls.at(-1)![0]
-      if (mode === 'question') {
-        expect(prepare).not.toHaveBeenCalled()
-        expect(JSON.stringify(payload.card).split(UNCONFIRMED_NOTICE)).toHaveLength(2)
-        return
-      }
       const body = JSON.stringify(mode === 'rejected' ? payload.post : payload.card)
-      expect(body).toContain(mode === 'empty' ? '想用交互页探索什么？请在 /page 后写下问题。' : '公开说明')
-      if (['explicit', 'auto', 'rejected'].includes(mode)) {
-        expect(body).toContain('打开交互页')
-        expect(delivered).toHaveBeenCalledExactlyOnceWith([receipt])
+      expect(body).toContain(mode === 'empty' ? '请在 /apps 后写下想试用的内容。' : '公开说明')
+      if (mode === 'question') expect(body.split(UNCONFIRMED_NOTICE)).toHaveLength(2)
+      if (mode === 'redacted') expect(body).toContain('未能确认')
+      if (['explicit', 'natural', 'rejected'].includes(mode)) {
+        expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          seq: 9, target: expect.objectContaining({ userText }), receipts: [receipt], preview: false,
+        }))
       } else {
-        expect(delivered).not.toHaveBeenCalled()
-        if (mode === 'stopped' || mode === 'unknown') {
-          expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
-            kind: mode === 'stopped' ? 'lifecycle' : 'error',
-          }))
-          return
-        }
-        expect(body).not.toContain('打开交互页')
+        expect(start).not.toHaveBeenCalled()
+      }
+      if (mode === 'stopped' || mode === 'unknown' || mode === 'question') {
+        expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+          kind: mode === 'unknown' ? 'error' : 'lifecycle',
+        }))
+        return
       }
       expect(h.mocks.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ kind: 'reply' }))
     })
 
   it.each(['explicit', 'empty', 'auto', 'detected'] as const)('pins recovered %s replies to the original recipient without a session URL', async mode => {
     const bot = makeBot({ dshSessionLinkInCard: true, replyFooterEnabled: true, replyFooterSignature: true,
-      signature: '署名', replyFooterModel: true, useInteractiveCard: true, receivedReactionEmoji: 'NONE', experimental: { live: false } })
+      signature: '署名', replyFooterModel: true, useInteractiveCard: true, receivedReactionEmoji: 'NONE', experimental: { apps: false } })
     const h = createHarness({ bot })
     Object.assign(h.host.runtimes, { resolveAgentLaunch: async () => ({ model: 'test-model', provider: 'test' }) })
     const url = vi.spyOn(h.host, 'sessionWebUrl')
@@ -812,7 +843,7 @@ describe('single page delivery', () => {
     Object.assign(item.msg, { botId: bot.id, larkAppId: bot.larkAppId })
     item.activeTurn.sessionId = 'session'
     Object.assign(item.activeTurn, { trigger: 'active-thread' })
-    if (mode !== 'detected') item.activeTurn.pageDelivery = { mode, agentPreset: 'standard', model: 'test-model' }
+    if (mode !== 'detected') item.activeTurn.appsDelivery = { mode, agentPreset: 'standard', model: 'test-model' }
     h.registry.persistActiveTurn(item.activeTurn)
     const turn = vi.mocked(h.host.store.upsertPendingTurn).mock.calls.at(-1)![0]
     expect(JSON.stringify(turn)).not.toContain('program')
@@ -825,16 +856,16 @@ describe('single page delivery', () => {
         threadId: 'omt_demo' }
     })
     const recover = () => deliverRecoveredCompletedTurn(h.host, h.hydrator, {
-      bot, transport: h.transport, groupConfig: undefined, turn, targets, pageDetected: mode === 'detected',
-      replyText: mode === 'empty' ? '' : '完整正文 https://example.org/workmate-live#private',
+      bot, transport: h.transport, groupConfig: undefined, turn, targets, appsDetected: mode === 'detected',
+      replyText: mode === 'empty' ? '' : '完整正文 https://example.org/workmate-apps#private',
       silencedByTool: mode === 'empty',
     })
     await recover()
     const content = JSON.stringify(send.mock.calls)
-    expect(content).toContain(mode === 'empty' ? '想用交互页探索什么？' : '完整正文')
+    expect(content).toContain(mode === 'empty' ? '请在 /apps 后写下想试用的内容。' : '完整正文')
     expect(content).toContain('署名')
     if (mode !== 'detected') expect(content).toContain('test-model')
-    expect(content).not.toMatch(/接管会话|private|ticket=|打开交互页/)
+    expect(content).not.toMatch(/接管会话|private|ticket=|打开 Apps/)
     targets.reject(turn)
     await recover()
     expect(send).toHaveBeenCalledOnce()
@@ -1974,7 +2005,7 @@ describe('ordinary final reply receipts', () => {
 
   it('records an unconfirmed final reply once after hot reload and releases the live turn', async () => {
     const h = createHarness()
-    const { agent, ctx, listeners } = pageSession(undefined, 'completed', pageMessage(2, 'answer'))
+    const { agent, ctx, listeners } = answerSession(undefined, 'completed', appsMessage(2, 'answer'))
     const release = vi.fn()
     Object.assign(h.host.ctx, ctx)
     Object.assign(h.host.sessions, {
@@ -2485,7 +2516,7 @@ describe('TurnReplyDelivery batch settlement and failure handling contracts', ()
   })
 })
 
-describe('Live Feishu delivery', () => {
+describe('Apps Feishu delivery', () => {
   const raw = ['可按时清空。', '```workmate-live', '{"v":1}', '```'].join('\n')
   const bot = makeBot({ dshSessionLinkInCard: true })
   it('publishes only the readable answer and the existing session footer on explicit card rejection', async () => {
@@ -2511,13 +2542,13 @@ describe('Live Feishu delivery', () => {
   const privateBlock = ['```workmate-history', 'internal-data', '```'].join('\n')
 
   it.each([
-    { live: false, mode: 'post', indent: '    ', name: 'live', split: false },
-    { live: true, mode: 'card', indent: '\t', name: 'history', split: true },
-    { live: false, mode: 'fallback', indent: '\t', name: 'live', split: false },
-    { live: true, mode: 'fallback', indent: '    ', name: 'history', split: true },
-    { live: true, mode: 'timeout', indent: '    ', name: 'live', split: true },
-  ])('collects and delivers a leading $name example via $mode with Live $live', async ({ live, mode, indent, name, split }) => {
-    const bot = makeBot({ experimental: { ...makeBot().experimental, live } })
+    { apps: false, mode: 'post', indent: '    ', name: 'live', split: false },
+    { apps: true, mode: 'card', indent: '\t', name: 'history', split: true },
+    { apps: false, mode: 'fallback', indent: '\t', name: 'live', split: false },
+    { apps: true, mode: 'fallback', indent: '    ', name: 'history', split: true },
+    { apps: true, mode: 'timeout', indent: '    ', name: 'live', split: true },
+  ])('collects and delivers a leading $name example via $mode with Apps $apps', async ({ apps, mode, indent, name, split }) => {
+    const bot = makeBot({ experimental: { ...makeBot().experimental, apps } })
     const sendReply = vi.fn().mockResolvedValue({ messageId: 'reply' })
     if (mode === 'fallback') sendReply.mockRejectedValueOnce(Object.assign(new Error('invalid card'), { code: 230099 }))
     if (mode === 'timeout') sendReply.mockRejectedValueOnce(new Error('network timeout'))
@@ -2584,6 +2615,6 @@ describe('Live Feishu delivery', () => {
     await expect(delivery.deliverReply(makeBot({ dshSessionLinkInCard: false }), transport, makeMsg(),
       makeDecision({ useCard: true }), 'test-session', raw)).rejects.toThrow('network timeout')
     expect(sendReply).toHaveBeenCalledTimes(1)
-    expect(JSON.stringify(sendReply.mock.calls)).not.toMatch(/workmate-live|test-session/)
+    expect(JSON.stringify(sendReply.mock.calls)).not.toMatch(/workmate-apps|test-session/)
   })
 })

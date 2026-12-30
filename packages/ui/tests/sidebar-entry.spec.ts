@@ -2,19 +2,19 @@ import { createWindow } from '@mixmark-io/domino'
 import { act, createElement } from 'react'
 import { expect, it, vi } from 'vitest'
 
-vi.mock('../src/live/SandboxPage.js', () => ({
-  SandboxPage: ({ frame }: { frame: { markup: string } }) => createElement('iframe', { title: frame.markup }),
+vi.mock('../src/apps/SandboxApps.js', () => ({
+  SandboxApps: ({ frame, html }: { frame?: { markup: string }; html?: string }) => createElement('iframe', { title: html ?? frame?.markup }),
 }))
 
 it('isolates the active card from previous streams, delayed reads and cleared entries', async () => {
   vi.useFakeTimers()
   const win = createWindow('<html><body><main></main></body></html>')
-  const location = new URL('https://example.org/workmate-live')
+  const location = new URL('https://example.org/workmate-apps')
   let render!: (hash?: string) => void
   vi.stubGlobal('window', win)
   vi.stubGlobal('document', win.document)
   vi.stubGlobal('location', location)
-  vi.stubGlobal('connectWorkMatePage', (mount: typeof render) => { render = mount })
+  vi.stubGlobal('connectWorkMateApps', (mount: typeof render) => { render = mount })
   vi.stubGlobal('navigator', { onLine: true, userAgent: 'test' })
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   Object.defineProperty(win, 'innerHeight', { value: 800 })
@@ -23,10 +23,9 @@ it('isolates the active card from previous streams, delayed reads and cleared en
   const final = 'a'.repeat(32)
   const preview = 'preview.' + id
   const late = Promise.withResolvers<Response>()
-  const answer = () => Response.json({ snapshot: { tree: '正式页' }, expires: Date.now() + 60_000 })
+  const answer = () => Response.json({ apps: { format: 'html-sandbox-v1', html: '正式页', expires: Date.now() + 60_000 } })
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
     const { op, id: target } = JSON.parse(String(init.body))
-    if (op === 'follow') return Response.json({})
     if (op === 'read') return target === final ? answer() : late.promise
     const frame = { kind: 'streaming', markup: '<div>草稿</div>', styles: '', hasScriptPending: false }
     const wire = 'data: ' + JSON.stringify({ type: 'snapshot', frame }) + '\n\n'
@@ -39,7 +38,7 @@ it('isolates the active card from previous streams, delayed reads and cleared en
   const open = (hash?: string) => act(async () => render(hash))
   const status = () => document.querySelector('[role=status]')?.textContent
   try {
-    await act(async () => { await import('../src/live/page.js') })
+    await act(async () => { await import('../src/apps/apps.js') })
     await open('')
     expect(status()).toContain('原会话的本题回复')
     expect(fetch).not.toHaveBeenCalled()
@@ -70,12 +69,13 @@ it('isolates the active card from previous streams, delayed reads and cleared en
     expect(fetch).toHaveBeenCalledTimes(4)
 
     await open(final + '~once')
-    expect(requests().slice(-2)).toEqual([{ op: 'follow', id: final, ticket: 'once' }, { op: 'read', id: final }])
+    expect(fetch).toHaveBeenCalledTimes(4)
+    expect(status()).toContain('重新打开')
     await open('')
     await open(final)
-    expect(fetch).toHaveBeenCalledTimes(7)
+    expect(fetch).toHaveBeenCalledTimes(5)
     expect(requests().at(-1)).toEqual({ op: 'read', id: final })
-    expect(document.body.textContent).toContain('正式页')
+    expect(document.querySelector('iframe')?.title).toBe('正式页')
   } finally {
     await open()
     vi.useRealTimers()

@@ -1,3 +1,4 @@
+import { appsUnsupported, type AppsGeneration } from '@workmate/runtime-codex'
 import {
   ExternalCatalogLlmAdapter,
   normalizeCatalogModels,
@@ -90,7 +91,7 @@ export class ExternalRuntimeRegistry {
   constructor(options: { readonly processEnv?: NodeJS.ProcessEnv } = {}) {
     this.processEnv = options.processEnv ?? process.env
     this.quotaService = new RuntimeSubscriptionQuotaService({
-      getTargets: () => this.collectSubscriptionQuotaTargets(),
+      getTargets: refreshDiscovery => this.collectSubscriptionQuotaTargets(refreshDiscovery),
     })
   }
 
@@ -235,6 +236,19 @@ export class ExternalRuntimeRegistry {
     return this.runtimes.get(presetId) ?? this.exposedPresets.get(presetId)
   }
 
+  async generateApps(input: AppsGeneration & { agentPreset: string; runtimeProfileId?: string; provider?: string }): Promise<string> {
+    const def = this.resolve(input.agentPreset)
+    const base = def?.parentRuntimeId ? this.runtimes.get(def.parentRuntimeId) : def
+    const profileId = input.runtimeProfileId || def?.profileId
+    const profile = base && profileId ? this.profileStore?.get(base.id, profileId) : undefined
+    if (!base?.generateApps || (profileId && !profile) || (def?.profileId && def.profileId !== profileId) ||
+        (input.provider && input.provider !== def?.providerId &&
+          (!profile || input.provider !== profileProviderId(base.id, profile.id)))) {
+      throw appsUnsupported()
+    }
+    return base.generateApps(input, profile)
+  }
+
   definitions(): readonly ExternalRuntimeDefinition[] {
     return [...this.runtimes.values()]
   }
@@ -356,11 +370,12 @@ export class ExternalRuntimeRegistry {
     return await this.quotaService.list(options)
   }
 
-  private collectSubscriptionQuotaTargets(): RuntimeQuotaTarget[] {
+  private collectSubscriptionQuotaTargets(refreshDiscovery = false): RuntimeQuotaTarget[] {
     const targets: RuntimeQuotaTarget[] = []
     for (const def of this.runtimes.values()) {
       if (typeof def.probeSubscriptionQuota !== 'function') continue
       targets.push({ runtime: def })
+      if (refreshDiscovery) this.profileStore?.invalidateDiscoveryCache(def.id)
       for (const profile of this.profileStore?.list(def.id) ?? []) {
         targets.push({ runtime: def, profile })
       }

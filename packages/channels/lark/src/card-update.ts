@@ -1,6 +1,6 @@
 import { stripCapabilityLinks } from './capability-links.js'
 import { replyRequest } from './lark-contact-request.js'
-import { pageRecallScope, type PreviewCardReceipt } from './page-card.js'
+import { appsRecallScope, type PreviewCardReceipt } from './apps-card.js'
 import { matchesCardRecall, type CardRecallScope, type OutboundMessageContentStore } from './outbound-card-content.js'
 
 export interface CardPatchOptions {
@@ -9,7 +9,7 @@ export interface CardPatchOptions {
   readonly throwOnError?: boolean
   readonly signal?: AbortSignal
   readonly httpDeadlineMs?: number
-  readonly pageReceipt?: PreviewCardReceipt
+  readonly appsReceipt?: PreviewCardReceipt
 }
 
 // Multiple transports can share the same cache. A newer PATCH or a recall
@@ -27,18 +27,18 @@ export function recallCard(store: OutboundMessageContentStore, id: string, bot: 
 }
 
 function checkReceipt(result: unknown, id: string, options: CardPatchOptions): void {
-  const page = options.pageReceipt
+  const apps = options.appsReceipt
   if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, 'code') ||
       !('code' in result) || !Number.isSafeInteger(result.code)) {
     throw new Error('patchMessageCard: 未收到有效业务回执')
   }
   if (result.code === 0) {
     const data = 'data' in result ? result.data : undefined
-    if ((!page && !options.privateCard) || data === undefined) return
+    if ((!apps && !options.privateCard) || data === undefined) return
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('卡片更新回执格式无效')
     const expected = {
       message_id: id, msg_type: 'interactive', deleted: false,
-      ...(page ? { chat_id: page.chatId, root_id: page.rootId, thread_id: page.threadId, parent_id: page.parentId } : {}),
+      ...(apps ? { chat_id: apps.chatId, root_id: apps.rootId, thread_id: apps.threadId, parent_id: apps.parentId } : {}),
     }
     for (const [key, value] of Object.entries(expected)) {
       if (key in data && Reflect.get(data, key) !== value) throw Error('卡片更新回执与原消息不一致')
@@ -62,7 +62,7 @@ export async function confirmCardPatch(
   const update = new AbortController()
   const signal = options.signal ? AbortSignal.any([options.signal, update.signal]) : update.signal
   signal.throwIfAborted()
-  const scope = pageRecallScope(options.pageReceipt)
+  const scope = appsRecallScope(options.appsReceipt)
   if (store.isRecalled(id, scope)) throw Object.assign(new Error('卡片已撤回'), { code: 230006 })
 
   const pending = updates.get(store) ?? new Map<string, PendingCard>()

@@ -5,6 +5,7 @@ import {
   type InboundLarkMessage,
   type LarkBotConfig,
 } from '@workmate/channel-lark'
+import { isExplicitApps, type AppsTurn } from '../apps/turn.js'
 import { isQuestionReply } from '../ask-user-resume.js'
 import { classifyExecutingTurnActor } from '../identity/turn-actor.js'
 import type { PeerCollabOriginHuman } from '../peer/types.js'
@@ -16,6 +17,8 @@ import {
 } from './origin-human.js'
 
 export interface ExecutingTurnContext {
+  /** Server-side restriction for the Apps prose turn, including reattach and steer. */
+  readonly appsTextOnly?: true
   /** Topic bookkeeping only. Does not affect attribution or permission decisions. */
   hasLiveTopicMember?: () => boolean
   /** Unique token identifying this executing batch so mid-turn steer clones still clean up safely. */
@@ -79,6 +82,7 @@ export interface BatchTurnItemLike {
   readonly senderName?: string
   readonly originHuman?: PeerCollabOriginHuman
   readonly activeTurn: SilenceEligibleTurnLike & {
+    readonly appsDelivery?: Pick<AppsTurn, 'mode'>
     readonly id: string
     readonly silencedByControl: boolean
     readonly intermediateSentCount: number
@@ -373,7 +377,11 @@ export function assembleBatchExecutionEnvelope<T extends BatchTurnItemLike>(
   return {
     effectiveDecision,
     batchOrigin,
-    executingTurnCtx,
+    // Coalescing is disabled for Apps. If a recovered batch does contain a
+    // restricted turn, a different tail item must not restore tool access.
+    executingTurnCtx: batchItems.some(({ activeTurn }) => isExplicitApps(activeTurn.appsDelivery?.mode))
+      ? { ...executingTurnCtx, appsTextOnly: true }
+      : executingTurnCtx,
     activeTurnIds,
     isSilenced,
     shouldSilentSkip,

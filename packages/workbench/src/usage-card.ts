@@ -92,7 +92,7 @@ function accountLines(item: RuntimeSubscriptionQuotaItem, label: string): string
   return lines.join('\n')
 }
 
-type UsageResult = RuntimeSubscriptionQuotasPayload | 'error' | 'timeout' | 'cancelled'
+type UsageResult = RuntimeSubscriptionQuotasPayload | 'error' | 'timeout' | 'cancelled' | 'invalidated'
 
 function publicName(item: RuntimeSubscriptionQuotaItem): string | undefined {
   const name = item.publicRuntimeName
@@ -104,8 +104,8 @@ function publicName(item: RuntimeSubscriptionQuotaItem): string | undefined {
 function usageContent(result: UsageResult): string[] {
   if (result === 'cancelled') return ['本次查询已取消。']
   if (result === 'timeout') return ['查询超时，请稍后重试 /usage。']
-  if (typeof result === 'string') return ['暂时无法查询订阅额度，请稍后重试 /usage。']
-  if (result.invalidated) return ['本次查询已失效，请重新发送 /usage。']
+  if (result === 'error') return ['暂时无法查询订阅额度，请稍后重试 /usage。']
+  if (result === 'invalidated' || result.invalidated) return ['本次查询已失效，请重新发送 /usage。']
   if (!result.items.length) return [result.nextCursor ? '正在查询订阅额度…' : '暂无可查询的订阅额度。']
 
   const visible = result.items.slice(0, MAX_ACCOUNTS)

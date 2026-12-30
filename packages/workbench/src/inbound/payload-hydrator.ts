@@ -22,7 +22,7 @@ import {
   type RecentContextImageRef,
   type TriageHistoryEntry,
 } from '@workmate/channel-lark'
-import { liveReminder } from '../live.js'
+import { appsReminder } from '../apps.js'
 import {
   quoteRecalled,
   type ImageRefTarget,
@@ -759,9 +759,8 @@ export class InboundPayloadHydrator {
       if (item.recoveryReminder) reminders.push(item.recoveryReminder)
     }
 
-    const live = liveReminder(bot, sessionId, effectiveDecision.trigger, primary.decision.userText,
+    const apps = items.length === 1 && primary.activeTurn?.appsDelivery && appsReminder(bot, sessionId, effectiveDecision.trigger, primary.decision.userText,
       primary.msg, this.host.store)
-    if (live) reminders.push(live)
     reminders.push(
       composeLarkContextReminder({
         bot,
@@ -774,7 +773,7 @@ export class InboundPayloadHydrator {
         allowSilentEmptyReply: effectiveDecision.allowSilentEmptyReply,
         replyMode: effectiveDecision.replyMode,
         useCard: effectiveDecision.useCard,
-        includeFullGuide: isNewSession,
+        includeFullGuide: isNewSession && !apps,
         finalCollabRound: isFinalCollabRound,
         ...(collabHints.followupNote ? { collabFollowupNote: collabHints.followupNote } : {}),
         ...(primaryQuoteAlreadyInSession ? { quoteAlreadyInSession: true } : {}),
@@ -802,6 +801,7 @@ export class InboundPayloadHydrator {
       reminders.push(...staticListenerReminders)
     }
     reminders.push(...dynamicTurnReminders)
+    if (apps) reminders.push(apps)
 
     // Source eligibility comes from hydration, never from model-supplied prose.
     if (primary.activeTurn) primary.activeTurn.previewInput = items.length === 1 && isNewSession &&

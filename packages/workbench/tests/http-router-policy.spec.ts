@@ -151,6 +151,28 @@ describe('declarative HTTP router and fail-closed route policy table', () => {
     }
   })
 
+  it.each([
+    { isCliAuthenticated: true, isOperatorAuthenticated: false },
+    { isCliAuthenticated: true, isOperatorAuthenticated: true },
+    { isCliAuthenticated: false, isOperatorAuthenticated: true },
+  ])('does not grant a session tool to an Apps prose execution through any registered route %#', async auth => {
+    const { manager } = makeStubManager()
+    Object.assign(manager, { inbound: {
+      getExecutingTurnContext: (sessionId: string) => sessionId === 'apps' ? { appsTextOnly: true } : undefined,
+    } })
+    for (const def of ALL_LARK_ROUTES) {
+      for (const method of Array.isArray(def.method) ? def.method : [def.method]) {
+        const result = await dispatchLarkApiRequest({} as Context, manager, {
+          ...auth, method, path: samplePathForPattern(def.pattern), sessionId: 'apps',
+          principalKind: auth.isOperatorAuthenticated ? 'operator' : 'cli',
+        })
+        expect(result, method + ' ' + def.pattern).toMatchObject({
+          status: 403, payload: { ok: false, code: 'apps_text_only' },
+        })
+      }
+    }
+  })
+
   it('enforces exact error codes across principal matrices', async () => {
     const { manager } = makeStubManager()
     const ctx = {} as Context

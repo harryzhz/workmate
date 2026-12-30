@@ -63,6 +63,29 @@ describe('subscription quota read retries', () => {
     expect((await service.list(start)).cached).toBeUndefined()
   })
 
+  it('keeps delivery checks local to each view and never probes again to validate a cached item', async () => {
+    const probe = vi.fn(async () => sample(52))
+    const entry = target('sample', probe)
+    service = new RuntimeSubscriptionQuotaService({ getTargets: () => [entry] })
+    const first = await service.list()
+    const checks: Array<() => boolean> = []
+    const readCached = () => service.list({ progress: 'start', onValidityCheck: check => checks.push(check) })
+    const cached = await readCached()
+    expect(structuredClone(cached)).toEqual({ ...first, cached: true })
+    expect(Object.keys(cached).sort()).toEqual(['cached', 'generatedAtMs', 'items', 'ttlMs'])
+    expect(checks[0]!()).toBe(true)
+    service.invalidate()
+    expect(checks[0]!()).toBe(false)
+    expect(probe).toHaveBeenCalledOnce()
+    await service.list()
+    await readCached()
+    expect(checks[0]!()).toBe(false)
+    expect(checks[1]!()).toBe(true)
+    service.dispose()
+    expect(checks[1]!()).toBe(false)
+    expect(probe).toHaveBeenCalledTimes(2)
+  })
+
   it('replays the lost response without changing its cursor or disturbing another tab', async () => {
     const { middle, slow, fast } = staggered()
     const [tab, sibling] = await Promise.all([service.list(start), service.list(start)])
