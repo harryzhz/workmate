@@ -178,6 +178,54 @@ afterEach(() => {
 })
 
 describe('ObservabilityService.getPayload assembly contracts', () => {
+  it('uses the same error codes for live metrics and backfilled audits, preserving explicit codes', async () => {
+    const { dataDir, store } = makeStoreFixture()
+    const nowMs = store.getObservabilityInstalledAtMs()
+    const svc = makeService(dataDir, store, nowMs)
+    const event = { botId: 'bot-a', kind: 'error' } as const
+    const cases = [
+      ['author', 'Author not found', 'turn_error'],
+      ['notice', 'Only authorized changes can be published', 'turn_error'],
+      ['expired', 'Access token expired', 'auth_error'],
+      ['limited', 'HTTP 429 during authentication', 'rate_limited'],
+    ] as const
+    for (const [id, summary] of cases) {
+      store.recordMetric({ ...event, sessionId: `live-${id}`, now: nowMs, errorSummary: summary })
+      insertAuditEventRow(store, {
+        ...event,
+        id,
+        sessionId: `past-${id}`,
+        timestampMs: nowMs - 1000,
+        summary,
+      })
+    }
+    store.recordMetric({
+      ...event,
+      sessionId: 'explicit',
+      now: nowMs,
+      errorCode: 'delivery_error',
+      errorSummary: 'HTTP 401',
+    })
+
+    const payload = await svc.getPayload({ window: '24h', nowMs: nowMs + 1 })
+    const rows = store.db.prepare(
+      "SELECT session_id, error_code FROM telemetry_usage_events WHERE outcome = 'error'",
+    ).all()
+    expect(rows).toHaveLength(2 * cases.length + 1)
+    const codes = Object.fromEntries(rows.map((row) => [row.session_id, row.error_code]))
+    for (const [id, , code] of cases) {
+      expect(codes[`live-${id}`]).toBe(code)
+      expect(codes[`past-${id}`]).toBe(code)
+    }
+    expect(codes.explicit).toBe('delivery_error')
+    expect(Object.fromEntries(payload.technical.errors.breakdown.map((e) => [e.code, e.count]))).toEqual({
+      turn_error: 4,
+      auth_error: 2,
+      rate_limited: 2,
+      delivery_error: 1,
+    })
+  })
+
   it('pre-aggregates activeBindings accurately per bot and per (botId, chatId) and filters liveBindings', async () => {
     const { dataDir, store } = makeStoreFixture()
     const nowMs = Date.UTC(2026, 11, 17, 10, 0, 0)
