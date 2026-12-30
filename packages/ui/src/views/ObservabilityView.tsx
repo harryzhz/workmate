@@ -25,7 +25,6 @@ import type {
   ObservabilityPayload,
   ObservabilityWindow,
   RuntimeOption,
-  RuntimeSubscriptionQuotasPayload,
 } from '../types.js'
 import {
   KpiCard,
@@ -60,10 +59,7 @@ import { OverviewView } from './OverviewView.js'
 import { ListenerRulesPanel } from './ListenerRulesPanel.js'
 import { PeerCollabPanel } from './PeerCollabPanel.js'
 import { ProactiveMemoryPanel } from './ProactiveMemoryPanel.js'
-import {
-  resolveRuntimeQuotaFetchPlan,
-  type RuntimeQuotaFetchMode,
-} from './runtime-quota-model.js'
+import { useRuntimeQuotas } from './use-runtime-quotas.js'
 
 export type CockpitPane = 'overview' | 'insights' | 'monitor'
 type ConsumptionTab = 'models' | 'agents'
@@ -75,7 +71,6 @@ const MAX_SWR_CACHE_ENTRIES = 24
 const OBSERVABILITY_SWR_CACHE = new Map<string, ObservabilityPayload>()
 const ACTIVITY_MATRIX_SWR_CACHE = new Map<string, ObservabilityActivityMatrixPayload>()
 const OVERVIEW_24H_SWR_KEY = '24h|||'
-let runtimeQuotasSwrCache: RuntimeSubscriptionQuotasPayload | null = null
 
 function setBoundedCache<T>(cache: Map<string, T>, key: string, value: T): void {
   if (cache.has(key)) cache.delete(key)
@@ -1326,11 +1321,8 @@ export function ObservabilityView({
   const [activityLoading, setActivityLoading] = useState(
     () => !ACTIVITY_MATRIX_SWR_CACHE.has('year'),
   )
-  const [runtimeQuotas, setRuntimeQuotas] = useState<RuntimeSubscriptionQuotasPayload | null>(
-    () => runtimeQuotasSwrCache,
-  )
-  const [runtimeQuotasLoading, setRuntimeQuotasLoading] = useState(true)
-  const [runtimeQuotasError, setRuntimeQuotasError] = useState('')
+  const quotas = useRuntimeQuotas(pane === 'overview', onToast)
+  const loadRuntimeQuotas = quotas.load
   const [loading, setLoading] = useState(() => !OBSERVABILITY_SWR_CACHE.has(swrKey))
   const [refreshing, setRefreshing] = useState(false)
   const [compacting, setCompacting] = useState(false)
@@ -1339,18 +1331,6 @@ export function ObservabilityView({
   const reqSeqRef = useRef(0)
   const overview24hSeqRef = useRef(0)
   const activitySeqRef = useRef(0)
-  const runtimeQuotaSeqRef = useRef(0)
-  const runtimeQuotaInFlightRef = useRef(false)
-  const mountedRef = useRef(true)
-  const onToastRef = useRef(onToast)
-  onToastRef.current = onToast
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   const loadData = useCallback(
     async (opts: { readonly refreshStorage?: boolean; readonly silent?: boolean } = {}) => {
@@ -1431,53 +1411,11 @@ export function ObservabilityView({
     }
   }, [])
 
-  const loadRuntimeQuotas = useCallback(async (mode: RuntimeQuotaFetchMode) => {
-    if (mode === 'background' && runtimeQuotaInFlightRef.current) return
-    const plan = resolveRuntimeQuotaFetchPlan(mode)
-    const seq = ++runtimeQuotaSeqRef.current
-    runtimeQuotaInFlightRef.current = true
-
-    if (runtimeQuotasSwrCache && !plan.refresh) {
-      setRuntimeQuotas(runtimeQuotasSwrCache)
-    }
-    if (plan.showLoading) {
-      setRuntimeQuotasError('')
-      setRuntimeQuotasLoading(true)
-    }
-
-    try {
-      const res = await bridgeApi.observabilityRuntimeQuotas({
-        ...(plan.refresh ? { refresh: true } : {}),
-      })
-      if (!runtimeQuotasSwrCache || res.generatedAtMs >= runtimeQuotasSwrCache.generatedAtMs) {
-        runtimeQuotasSwrCache = res
-      }
-      if (!mountedRef.current || seq !== runtimeQuotaSeqRef.current) return
-      setRuntimeQuotas(res)
-      setRuntimeQuotasError('')
-    } catch (err) {
-      if (!mountedRef.current || seq !== runtimeQuotaSeqRef.current) return
-      const message = (err instanceof Error ? err.message : String(err)).trim() || '请求失败'
-      setRuntimeQuotasError(message)
-      if (plan.toastErrorWhenCached && (runtimeQuotasSwrCache?.items.length ?? 0) > 0) {
-        onToastRef.current(`订阅额度刷新失败：${message}`, false)
-      }
-    } finally {
-      if (seq === runtimeQuotaSeqRef.current) {
-        runtimeQuotaInFlightRef.current = false
-        if (mountedRef.current) {
-          setRuntimeQuotasLoading(false)
-        }
-      }
-    }
-  }, [])
-
   useEffect(() => {
     if (pane !== 'overview') return
     void loadOverview24h({ silent: OBSERVABILITY_SWR_CACHE.has(OVERVIEW_24H_SWR_KEY) })
     void loadActivityMatrix({ silent: ACTIVITY_MATRIX_SWR_CACHE.has('year') })
-    void loadRuntimeQuotas('enter')
-  }, [pane, loadOverview24h, loadActivityMatrix, loadRuntimeQuotas])
+  }, [pane, loadOverview24h, loadActivityMatrix])
 
   useEffect(() => {
     if (pane === 'overview') return
@@ -1495,13 +1433,7 @@ export function ObservabilityView({
         if (pane === 'overview') {
           void loadOverview24h({ silent: true })
           void loadActivityMatrix({ silent: true })
-          // Only re-fetch subscription quotas in background after the server TTL expires.
-          if (
-            runtimeQuotasSwrCache &&
-            Date.now() >= runtimeQuotasSwrCache.generatedAtMs + runtimeQuotasSwrCache.ttlMs
-          ) {
-            void loadRuntimeQuotas('background')
-          }
+          void loadRuntimeQuotas('background')
         } else {
           void loadData({ silent: true })
         }
@@ -1567,21 +1499,13 @@ export function ObservabilityView({
     }
   }
 
-  const handlePaneChange = (nextPane: CockpitPane) => {
-    if (nextPane === 'overview' && pane !== 'overview') {
-      setRuntimeQuotasError('')
-      setRuntimeQuotasLoading(true)
-    }
-    setPane(nextPane)
-  }
-
   const handleManualRefresh = () => {
     void Promise.all([
       pane === 'overview'
         ? Promise.all([
+            loadRuntimeQuotas('manual'),
             loadOverview24h(),
             loadActivityMatrix(),
-            loadRuntimeQuotas('manual'),
           ])
         : loadData({ refreshStorage: true }),
       onRefreshOverview ? onRefreshOverview() : Promise.resolve(),
@@ -1605,7 +1529,7 @@ export function ObservabilityView({
               { value: 'insights' as const, label: '洞察' },
               { value: 'monitor' as const, label: '监控' },
             ]}
-            onChange={handlePaneChange}
+            onChange={setPane}
           />
           {payload?.backfill.running && pane !== 'overview' && (
             <span className="fb-obs-status-chip fb-mono">
@@ -1699,9 +1623,9 @@ export function ObservabilityView({
           overview24h={overview24h}
           activityMatrix={activityMatrix}
           activityLoading={activityLoading}
-          runtimeQuotas={runtimeQuotas}
-          runtimeQuotasLoading={runtimeQuotasLoading}
-          runtimeQuotasError={runtimeQuotasError}
+          runtimeQuotas={quotas.data}
+          runtimeQuotasLoading={quotas.loading}
+          runtimeQuotasError={quotas.error}
           onRefreshRuntimeQuotas={() => {
             void loadRuntimeQuotas('manual')
           }}

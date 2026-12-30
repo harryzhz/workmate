@@ -761,10 +761,16 @@ export const bridgeApi = {
       `/observability/activity-matrix${suffix ? `?${suffix}` : ''}`,
     )
   },
-  observabilityRuntimeQuotas: (params: { refresh?: boolean; signal?: AbortSignal } = {}) => {
-    const suffix = params.refresh ? '?refresh=1' : ''
+  observabilityRuntimeQuotas: (params: {
+    refresh?: boolean
+    progress?: string
+    signal?: AbortSignal
+  } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.refresh) qs.set('refresh', '1')
+    if (params.progress) qs.set('progress', params.progress)
     return request<import('./types.js').RuntimeSubscriptionQuotasPayload>(
-      `/observability/runtime-quotas${suffix}`,
+      `/observability/runtime-quotas${qs.size ? `?${qs}` : ''}`,
       params.signal ? { signal: params.signal } : undefined,
     )
   },

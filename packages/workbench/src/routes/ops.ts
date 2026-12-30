@@ -141,8 +141,13 @@ export const opsRoutes: readonly LarkRouteDefinition[] = [
       const refresh =
         url.searchParams.get('refresh') === '1' ||
         url.searchParams.get('refresh') === 'true'
+      const progress = url.searchParams.get('progress')
+      if (progress !== null && (!progress || progress.length > 80)) {
+        return ok({ ok: false, error: '无效的额度刷新游标' }, 400)
+      }
       const payload = await manager.getRuntimeSubscriptionQuotas({
         refresh,
+        ...(progress ? { progress } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
       })
       return ok({ ok: true, ...payload })
