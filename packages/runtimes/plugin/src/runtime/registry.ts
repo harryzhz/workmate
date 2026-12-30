@@ -1,3 +1,4 @@
+import { appsUnsupported, type AppsGeneration } from '@workmate/runtime-codex'
 import {
   ExternalCatalogLlmAdapter,
   normalizeCatalogModels,
@@ -233,6 +234,19 @@ export class ExternalRuntimeRegistry {
   resolve(presetId: string | undefined): ExternalRuntimeDefinition | undefined {
     if (!presetId) return undefined
     return this.runtimes.get(presetId) ?? this.exposedPresets.get(presetId)
+  }
+
+  async generateApps(input: AppsGeneration & { agentPreset: string; runtimeProfileId?: string; provider?: string }): Promise<string> {
+    const def = this.resolve(input.agentPreset)
+    const base = def?.parentRuntimeId ? this.runtimes.get(def.parentRuntimeId) : def
+    const profileId = input.runtimeProfileId || def?.profileId
+    const profile = base && profileId ? this.profileStore?.get(base.id, profileId) : undefined
+    if (!base?.generateApps || (profileId && !profile) || (def?.profileId && def.profileId !== profileId) ||
+        (input.provider && input.provider !== def?.providerId &&
+          (!profile || input.provider !== profileProviderId(base.id, profile.id)))) {
+      throw appsUnsupported()
+    }
+    return base.generateApps(input, profile)
   }
 
   definitions(): readonly ExternalRuntimeDefinition[] {

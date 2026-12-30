@@ -1,17 +1,17 @@
 import { createWindow } from '@mixmark-io/domino'
 import { act, createElement } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { PreviewSidebar } from '../src/live/PreviewSidebar.js'
-import { observePreview, type PreviewState } from '../src/live/sidebar-stream.js'
+import { PreviewSidebar } from '../src/apps/PreviewSidebar.js'
+import { observePreview, type PreviewState } from '../src/apps/sidebar-stream.js'
 
-vi.mock('../src/live/SandboxPage.js', () => ({
-  SandboxPage: ({ frame, html }: { frame: { markup: string }; html?: string }) =>
+vi.mock('../src/apps/SandboxApps.js', () => ({
+  SandboxApps: ({ frame, html }: { frame: { markup: string }; html?: string }) =>
     createElement('iframe', { title: html ?? frame.markup }),
 }))
 
 const id = 'x'.repeat(32)
 const origin = 'https://example.org'
-const path = '/workmate-live'
+const path = '/workmate-apps'
 const encoder = new TextEncoder()
 const frame = { kind: 'streaming', markup: '<div>进度 🌒</div>', styles: '', hasScriptPending: true }
 const event = (type: string, data?: unknown) => 'data: ' + JSON.stringify({ type, frame: data }) + '\r\n\r\n'
@@ -99,7 +99,7 @@ it.each(terminal)('unmounts the sole draft on %s and never upgrades its capabili
   expect(iframe.title).toBe(frame.markup)
   await act(async () => send(event('frame', { ...frame, markup: '<div>已更新</div>' })))
   expect(document.querySelector('iframe')).toBe(iframe)
-  expect(document.querySelector('.wm-page-tools, button, a, input')).toBeFalsy()
+  expect(document.querySelector('.wm-apps-tools, button, a, input')).toBeFalsy()
   await act(async () => send(event(type) + snapshot))
   expect(document.querySelector('iframe')).toBeFalsy()
   expect(document.body.textContent).toContain(type === 'commit' ? '终稿已就绪' : '预览已结束')

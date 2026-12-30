@@ -533,20 +533,20 @@ export function GroupConfigDialog({
       )}
 
       {section === 'experimental' && <>
-        <GroupTitle>交互式回答</GroupTitle>
-        <div className="fb-page-overrides">
-          <SettingRow title="WorkMate 交互页" desc="仅对这位数字伙伴在本群生效。关闭后，已有回答保留文字。">
+        <GroupTitle>交互原型</GroupTitle>
+        <div className="fb-apps-overrides">
+          <SettingRow title="WorkMate Apps" desc="仅对这位数字伙伴在本群生效。关闭后，已有回答保留文字。">
             <SelectMenu
-              value={draft.liveEnabled ?? 'inherit'}
-              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.live ? 'on' : 'off')}
-              onChange={(liveEnabled) => patch({ liveEnabled })}
+              value={draft.appsEnabled ?? 'inherit'}
+              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.apps ? 'on' : 'off')}
+              onChange={(appsEnabled) => patch({ appsEnabled })}
             />
           </SettingRow>
-          <SettingRow title="生成时实时预览" desc="开启后，本群的交互页卡片会向本题接收者分享生成中的内容。">
+          <SettingRow title="飞书实时预览" desc="仅在本群启用 Apps 时，允许本题接收者查看生成中的草稿。">
             <SelectMenu
-              value={draft.livePreviewEnabled ?? 'inherit'}
-              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.livePreview ? 'on' : 'off')}
-              onChange={(livePreviewEnabled) => patch({ livePreviewEnabled })}
+              value={draft.appsPreviewEnabled ?? 'inherit'}
+              options={withInherit(BINARY_SWITCH_MODES, bot?.experimental?.appsPreview ? 'on' : 'off')}
+              onChange={(appsPreviewEnabled) => patch({ appsPreviewEnabled })}
             />
           </SettingRow>
         </div>

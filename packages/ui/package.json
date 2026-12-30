@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@workmate/brand": "workspace:*",
-    "@workmate/live": "workspace:*"
+    "@workmate/apps": "workspace:*"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.2",

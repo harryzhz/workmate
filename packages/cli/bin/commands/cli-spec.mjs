@@ -768,10 +768,10 @@ export const CLI_COMMAND_SPECS = Object.freeze({
     },
   },
 
-  page: {
-    summary: '离线预检单题交互页',
-    help: `用法：workmate page check < reply.md
-从标准输入读取 UTF-8 公开正文和唯一末尾交互页围栏。可用示例正文代替私有内容。
+  apps: {
+    summary: '离线预检 WorkMate Apps 源码',
+    help: `用法：workmate apps check < app.html
+从标准输入读取单个 UTF-8 HTML 片段，最多 48 KiB。不要包含正文或 Markdown 围栏。
 仅在本地检查格式、隐私、安全和交互线索，不执行脚本、写文件、发布或回显输入。
 通过时返回 repairs（发布前可自动纠正的项目）。失败时返回 reason 和修正建议，退出码为 1。
 通过预检仍需在浏览器确认首屏和操作。`,

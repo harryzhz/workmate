@@ -43,7 +43,7 @@ function serializeSafeInlineJson(value: unknown): string {
     .replaceAll('\u2029', '\\u2029')
 }
 
-// Like the isolated Live page, this document cannot load the authenticated host's CSS.
+// This isolated document cannot load the authenticated host's CSS.
 const PAGE_THEME = `
 :root {
   color-scheme: light dark;

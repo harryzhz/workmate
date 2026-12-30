@@ -18,7 +18,7 @@
   "dependencies": {
     "@workmate/brand": "workspace:*",
     "@workmate/channel-lark": "workspace:*",
-    "@workmate/live": "workspace:*"
+    "@workmate/apps": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0 || ^4.2.0-alpha.2",

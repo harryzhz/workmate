@@ -510,7 +510,7 @@ describe('Feishu history and PATCH receipts', () => {
   })
 
   it('keeps public links but strips page, follow and session grants from post history, raw replies, cache and logs', async () => {
-    const page = 'https://example.org/workmate-live#grantMarker~followMarker'
+    const page = 'https://example.org/workmate-apps#grantMarker~followMarker'
     const viewer = 'https://example.org/api/workmate/open?session=grantMarker&ticket=grantMarker'
     const wrapped = 'https://example.org/open?url=' + encodeURIComponent(encodeURIComponent(page))
     const publicUrl = 'https://example.org/guide?q=a%20b'

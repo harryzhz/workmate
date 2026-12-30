@@ -610,6 +610,7 @@ function buildSecurityHarness() {
     cliAuth,
     operatorAuth,
     handler,
+    executingTurns,
     cliAuthHeader,
     ownerAuthHeader,
     sendCalls,
@@ -623,6 +624,38 @@ function buildSecurityHarness() {
 }
 
 describe('CLI session security hardening, scope enforcement, and v2 viewer tickets', () => {
+  it('rejects session tools on an Apps prose turn, including admin and external identities, before side effects', async () => {
+    const h = buildSecurityHarness()
+    const sessionId = 'sess-admin-live'
+    const normal = h.executingTurns.get(sessionId)!
+    h.executingTurns.set(sessionId, { ...normal, appsTextOnly: true })
+    const authorization = h.cliAuthHeader
+    const send = { method: 'POST', path: '/agent/send', authorization, sessionId, body: { text: 'sample' } }
+    for (const path of ['/agent/send', '/agent/ask-user', '/agent/identity/resolve', '/agent/peer/handoff',
+      '/agent/approval/request', '/reminders', '/schedules', '/lifecycle/drain']) {
+      const result = await h.handler({ ...send, path })
+      expect(result, path).toMatchObject({ status: 403, body: { ok: false, code: 'apps_text_only' } })
+    }
+    expect(h.sendCalls).toHaveLength(0)
+    expect(h.manager.agentRequestApproval).not.toHaveBeenCalled()
+    const bound = 'sess-alpha-chat1'
+    h.executingTurns.set(bound, { ...normal, appsTextOnly: true })
+    for (const identity of [
+      { sessionId: bound, sessionProof: h.cliAuth.signSessionProof(bound) },
+      { sessionId: 'ext:ext-conv-alpha-1' }, { externalSessionId: 'ext-conv-alpha-1' },
+    ]) {
+      const result = await h.handler({ method: 'GET', path: '/agent/history', authorization, ...identity })
+      expect(result).toMatchObject({ status: 403, body: { code: 'apps_text_only' } })
+    }
+    expect(h.historyCalls).toHaveLength(0)
+    expect((await h.handler({ ...send, sessionId: bound })).body).toMatchObject({ code: 'session_proof_required' })
+    expect((await h.handler({ ...send, sessionProof: 'wrong' })).body).toMatchObject({ code: 'session_proof_invalid' })
+    expect((await h.handler({ method: 'GET', path: '/bots', sessionId, authorization: h.ownerAuthHeader })).status).toBe(200)
+    h.executingTurns.set(sessionId, normal)
+    expect((await h.handler(send)).status).toBe(200)
+    expect(h.sendCalls).toHaveLength(1)
+  })
+
   it('blocks bare-sessionId spoofing on external_session_links sessions unless valid proof or matching externalSessionId is provided', async () => {
     const h = buildSecurityHarness()
 

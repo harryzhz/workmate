@@ -1,6 +1,7 @@
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { TurnAbortedError } from '../turn-runner.js'
+import type { LarkPendingTurn } from '../types.js'
 import type { TurnReplyDelivery } from './reply-delivery.js'
 import {
   closePendingTurnOrphanCot,
@@ -39,15 +40,14 @@ export interface UserCancelTurnResult {
   readonly closedCotBubbles?: number
 }
 
-interface TurnMatchCandidate {
-  readonly botId: string
-  readonly chatId?: string
-  readonly routeKey?: string
-  readonly sessionId?: string
-  readonly messageId?: string
-  readonly threadId?: string
-  readonly rootId?: string
-  readonly cotMessageId?: string
+type TurnMatchCandidate = Pick<InflightCancelEntry,
+  'botId' | 'chatId' | 'routeKey' | 'sessionId' | 'messageId' | 'threadId' | 'rootId' |
+  'cotMessageId' | 'senderOpenId' | 'startedAtMs'>
+
+function turnTarget(turn: ActiveTurnRecord | LarkPendingTurn): TurnMatchCandidate {
+  const { botId, chatId, routeKey, sessionId, messageId, cotMessageId, startedAtMs, inboundMsg } = turn
+  return { botId, chatId, routeKey, sessionId, messageId, cotMessageId, startedAtMs,
+    threadId: inboundMsg?.threadId, rootId: inboundMsg?.rootId, senderOpenId: inboundMsg?.senderOpenId }
 }
 
 function matchesExactTarget(
@@ -76,67 +76,35 @@ function matchesExactTarget(
   return false
 }
 
-function resolveScopedFallbackMatches(
-  registry: TurnStateRegistry,
+function scopedFallback(
   request: UserCancelTurnRequest,
-): {
-  readonly turns: ActiveTurnRecord[]
-  readonly inflight: InflightCancelEntry[]
-} {
-  if (!request.chatId) return { turns: [], inflight: [] }
+  candidates: readonly TurnMatchCandidate[],
+): (candidate: TurnMatchCandidate) => boolean {
+  const sameChat = (target: TurnMatchCandidate) =>
+    target.botId === request.botId && target.chatId === request.chatId
+  if (!request.chatId) return () => false
+  if (request.chatType === 'p2p') return sameChat
 
-  if (request.chatType === 'p2p') {
-    const turns = [...registry.activeTurns.values()].filter(
-      (t) => !t.settled && t.botId === request.botId && t.chatId === request.chatId,
-    )
-    const inflight = registry
-      .listInflightCancels()
-      .filter((e) => e.botId === request.botId && e.chatId === request.chatId)
-    return { turns, inflight }
+  // Mobile Feishu can send a thread's stop action at group top level. Rank by
+  // original turn start, not when its reply happened to launch a background job.
+  if (request.chatType !== 'group' || request.threadId || request.rootId || request.parentId ||
+      !request.senderOpenId) return () => false
+  const sameSender = (target: TurnMatchCandidate) =>
+    sameChat(target) && target.senderOpenId === request.senderOpenId
+  // A waiting controller is registered before its route is finalized. Prefer
+  // the original start and resolved route from its active turn or Apps job.
+  const runs = new Map<string, TurnMatchCandidate>()
+  for (const target of candidates) {
+    if (sameSender(target)) runs.set(target.messageId, target)
   }
-
-  // Group top-level fallback: handles `per_message` sessions and Feishu mobile clients
-  // where clicking the CoT stop button inside a thread sends `@bot /stop` to top-level.
-  // Scoped strictly to the same sender's most recent active run so other users' threads stay safe.
-  if (
-    request.chatType === 'group' &&
-    !request.threadId &&
-    !request.rootId &&
-    request.senderOpenId
-  ) {
-    const senderTurns = [...registry.activeTurns.values()].filter(
-      (t) =>
-        !t.settled &&
-        t.botId === request.botId &&
-        t.chatId === request.chatId &&
-        t.inboundMsg?.senderOpenId === request.senderOpenId,
-    )
-    if (senderTurns.length > 0) {
-      senderTurns.sort((a, b) => b.startedAtMs - a.startedAtMs)
-      const latest = senderTurns[0]!
-      const related = senderTurns.filter(
-        (t) =>
-          t.routeKey === latest.routeKey ||
-          (latest.sessionId !== undefined && t.sessionId === latest.sessionId),
-      )
-      return { turns: related, inflight: [] }
-    }
-
-    const senderInflight = registry
-      .listInflightCancels()
-      .filter(
-        (e) =>
-          e.botId === request.botId &&
-          e.chatId === request.chatId &&
-          e.senderOpenId === request.senderOpenId,
-      )
-    if (senderInflight.length > 0) {
-      const latest = senderInflight[senderInflight.length - 1]!
-      return { turns: [], inflight: [latest] }
-    }
+  let latest: TurnMatchCandidate | undefined
+  for (const target of runs.values()) {
+    if (!latest || target.startedAtMs >= latest.startedAtMs) latest = target
   }
-
-  return { turns: [], inflight: [] }
+  if (!latest) return () => false
+  const { routeKey, sessionId, messageId } = latest
+  return target => sameSender(target) && (target.messageId === messageId ||
+    (!!routeKey && target.routeKey === routeKey) || (!!sessionId && target.sessionId === sessionId))
 }
 
 /**
@@ -162,35 +130,19 @@ export async function cancelTurnsByUserRequest(
     }
   }
 
-  let matchedTurns = [...registry.activeTurns.values()].filter(
-    (turn) =>
-      !turn.settled &&
-      matchesExactTarget(
-        {
-          botId: turn.botId,
-          chatId: turn.chatId,
-          routeKey: turn.routeKey,
-          ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
-          messageId: turn.messageId,
-          ...(turn.inboundMsg?.threadId ? { threadId: turn.inboundMsg.threadId } : {}),
-          ...(turn.inboundMsg?.rootId ? { rootId: turn.inboundMsg.rootId } : {}),
-          ...(turn.cotMessageId ? { cotMessageId: turn.cotMessageId } : {}),
-        },
-        request,
-        routeKeys,
-        knownSessionId,
-      ),
-  )
-
-  let matchedInflight = registry.listInflightCancels().filter((entry) =>
-    matchesExactTarget(entry, request, routeKeys, knownSessionId),
-  )
-
-  if (matchedTurns.length === 0 && matchedInflight.length === 0) {
-    const fallback = resolveScopedFallbackMatches(registry, request)
-    matchedTurns = fallback.turns
-    matchedInflight = fallback.inflight
-  }
+  // Choose one scope before aborting anything. An exact Apps or recovery hit
+  // must prevent a separate fallback from stopping a different ordinary turn.
+  const exact = (candidate: TurnMatchCandidate) => matchesExactTarget(candidate, request, routeKeys, knownSessionId)
+  const turns = [...registry.activeTurns.values()].filter(turn =>
+    !turn.settled && !turn.cancelledByUser && !turn.cancelController?.signal.aborted)
+  const inflight = registry.listInflightCancels().filter(entry => !entry.controller.signal.aborted)
+  const pendingTurns = host.store.listPendingTurns().filter(turn =>
+    !registry.activeTurns.has(turn.id) && exact(turnTarget(turn)))
+  const jobs = host.appsAnswers?.jobs
+  const candidates = [...inflight, ...turns.map(turnTarget), ...(jobs?.cancellationTargets() ?? [])]
+  const matches = pendingTurns.length || candidates.some(exact) ? exact : scopedFallback(request, candidates)
+  const matchedTurns = turns.filter(turn => matches(turnTarget(turn)))
+  const matchedInflight = inflight.filter(matches)
 
   const abortError = createUserCancelAbortError()
   const abortedControllers = new Set<AbortController>()
@@ -199,7 +151,7 @@ export async function cancelTurnsByUserRequest(
   const cotCloseTasks: Array<Promise<void>> = []
   if (knownSessionId) targetSessionIds.add(knownSessionId)
 
-  let cancelledTurns = 0
+  const cancelledMessages = new Set<string>()
   let closedCotBubbles = 0
 
   for (const turn of matchedTurns) {
@@ -208,7 +160,7 @@ export async function cancelTurnsByUserRequest(
     if (hadHandoff) {
       registry.persistActiveTurn(turn)
     }
-    cancelledTurns += 1
+    cancelledMessages.add(turn.messageId)
     if (turn.sessionId) {
       targetSessionIds.add(turn.sessionId)
       matchedTurnSessionIds.add(turn.sessionId)
@@ -238,31 +190,20 @@ export async function cancelTurnsByUserRequest(
     if (abortedControllers.has(entry.controller) || entry.controller.signal.aborted) continue
     abortedControllers.add(entry.controller)
     entry.controller.abort(abortError)
-    cancelledTurns += 1
+    cancelledMessages.add(entry.messageId)
   }
 
-  // Also clear any non-active persisted pending turns matching exact route/session (e.g. mid-recovery).
-  const activeTurnIds = new Set(registry.activeTurns.keys())
+  // An Apps job can briefly overlap both the main turn and its inbound
+  // controller. Signal each live owner, count the original request only once.
+  jobs?.cancel(candidate => {
+    if (!matches(candidate)) return false
+    cancelledMessages.add(candidate.messageId)
+    return true
+  })
+
   const transport = host.connections.getTransport(request.botId)
-  for (const pending of host.store.listPendingTurns()) {
-    if (activeTurnIds.has(pending.id)) continue
-    const matchesPending = matchesExactTarget(
-      {
-        botId: pending.botId,
-        chatId: pending.chatId,
-        routeKey: pending.routeKey,
-        ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
-        messageId: pending.messageId,
-        ...(pending.inboundMsg?.threadId ? { threadId: pending.inboundMsg.threadId } : {}),
-        ...(pending.inboundMsg?.rootId ? { rootId: pending.inboundMsg.rootId } : {}),
-        ...(pending.cotMessageId ? { cotMessageId: pending.cotMessageId } : {}),
-      },
-      request,
-      routeKeys,
-      knownSessionId,
-    )
-    if (!matchesPending) continue
-    cancelledTurns += 1
+  for (const pending of pendingTurns) {
+    cancelledMessages.add(pending.messageId)
     host.store.deletePendingTurn(pending.id)
     if (pending.reactionId && transport) {
       void transport.removeReaction(pending.messageId, pending.reactionId).catch(() => {
@@ -292,6 +233,7 @@ export async function cancelTurnsByUserRequest(
     })
   }
 
+  const cancelledTurns = cancelledMessages.size
   let cancelledAgent = false
   let cancelledAsks = host.cancelQuestions?.({
     botId: request.botId,

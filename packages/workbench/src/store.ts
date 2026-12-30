@@ -21,6 +21,7 @@ import {
   type ResolveEffectiveGroupResult,
   type SeenMessageEntry,
 } from '@workmate/channel-lark'
+import { revokeUnavailableOrigins, type AppsMessageOrigin } from './apps/message-origin.js'
 import { recallWrites } from './storage/recall-writes.js'
 import { summarizeBotRole } from './peer/helpers.js'
 import { LocalPeerOpenIdCache } from './peer/local-peer-openid-cache.js'
@@ -358,6 +359,7 @@ export class LarkBridgeStore {
     options?: { readonly preserveUninitializedAdmins?: boolean },
   ): LarkBotConfig {
     const bot = this.configRepo.upsertBot(raw, options)
+    revokeUnavailableOrigins(this, bot.id)
     this.previewAccess?.recheck()
     return bot
   }
@@ -378,6 +380,7 @@ export class LarkBridgeStore {
     const deleted = this.configRepo.deleteBot(id)
     if (deleted) {
       this.localPeerOpenIdCache.deleteBot(id)
+      revokeUnavailableOrigins(this, id)
       this.previewAccess?.recheck()
     }
     return deleted
@@ -624,6 +627,7 @@ export class LarkBridgeStore {
 
   upsertGroup(raw: unknown): LarkGroupConfig {
     const group = this.configRepo.upsertGroup(raw)
+    revokeUnavailableOrigins(this, group.botId, group.chatId)
     this.previewAccess?.recheck()
     return group
   }
@@ -635,7 +639,10 @@ export class LarkBridgeStore {
   deleteGroup(botId: string, chatId: string): boolean {
     const deleted = this.configRepo.deleteGroup(botId, chatId)
     this.localPeerOpenIdCache.deleteGroup(botId, chatId)
-    if (deleted) this.previewAccess?.recheck()
+    if (deleted) {
+      revokeUnavailableOrigins(this, botId, chatId)
+      this.previewAccess?.recheck()
+    }
     return deleted
   }
 
@@ -763,8 +770,8 @@ export class LarkBridgeStore {
     return this.runtimeRepo.getManagedSession(sessionId)
   }
 
-  upsertManagedSession(entry: LarkManagedSession): void {
-    this.runtimeRepo.upsertManagedSession(entry)
+  upsertManagedSession(entry: LarkManagedSession, origin?: AppsMessageOrigin): void {
+    this.runtimeRepo.upsertManagedSession(entry, origin)
     this.previewAccess?.recheck()
   }
 
@@ -897,21 +904,21 @@ export class LarkBridgeStore {
     return false
   }
 
-  retirePageTurn(id: string): void {
+  retireAppsTurn(id: string): void {
     // Never queue a pre-registration event or an already claimed delivery.
     if (this.recallWrites.previews.withdrawn(id)) return this.recallWrites.previews.flush()
     if (this.runtimeRepo.hasPendingTurn(id)) this.recallWrites.pending_turns.apply([id])
   }
 
-  recallPendingPages(confirmed: readonly string[], undecided: readonly string[]): void {
+  recallPendingApps(confirmed: readonly string[], undecided: readonly string[]): void {
     if (confirmed.length) this.recallWrites.pending_turns.apply(confirmed)
     if (undecided.length) this.recallWrites.source.apply(undecided)
   }
 
-  pendingPageSourceRecalled(id: string): boolean {
+  pendingAppsSourceRecalled(id: string): boolean {
     if (this.recallWrites.previews.withdrawn(id) || this.recallWrites.pending_turns.has(id) ||
         this.recallWrites.source.has(id)) return true
-    return this.runtimeRepo.pendingPageSourceRecalled(id)
+    return this.runtimeRepo.pendingAppsSourceRecalled(id)
   }
 
   deletePendingTurn(id: string): boolean {

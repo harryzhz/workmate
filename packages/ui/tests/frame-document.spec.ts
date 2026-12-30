@@ -1,8 +1,8 @@
 import { runInNewContext } from 'node:vm'
 import { afterEach, expect, it, vi } from 'vitest'
-import { frameDocument, type PageTheme } from '../src/live/frame-document.js'
+import { frameDocument, type AppsTheme } from '../src/apps/frame-document.js'
 
-const theme: PageTheme = {
+const theme: AppsTheme = {
   bg: 'Canvas', ink: 'CanvasText', border: 'ButtonBorder', accent: 'Highlight',
   muted: 'GrayText', surface: 'Canvas', ok: 'Highlight', warn: 'Highlight', danger: 'Highlight',
   font: 'system-ui', mono: 'monospace', colorScheme: 'light', reducedMotion: false,
@@ -26,7 +26,7 @@ it('emits a fixed policy first and never interpolates theme strings as executabl
   expect(html.match(/<script\b/g)).toHaveLength(1)
   expect(html).toContain('<script nonce="shell-nonce">')
   expect(html).not.toContain('unsafe-eval')
-  expect(() => frameDocument('<iframe></iframe>', 'channel', theme)).toThrow('Invalid page')
+  expect(() => frameDocument('<iframe></iframe>', 'channel', theme)).toThrow('Invalid Apps')
 })
 
 // Run only these fixed test fixtures. Isolating the generated bootstrap from
@@ -86,7 +86,7 @@ it.each(['while (true) {}', 'for (;;) ;', 'do {} while (1)', 'for (let i=0;i<500
   'const again=()=>again();again()', 'let i=0; while(i<500) i++'])(
   'stops a runaway handler and withholds subsequent heartbeats %#', body => {
     const { posted, button, send } = fixture('document.querySelector("button").onclick=()=>{' + body + '}')
-    expect(button.onclick).toThrow('Page budget exceeded')
+    expect(button.onclick).toThrow('Apps budget exceeded')
     send('ping')
     expect(posted).toHaveLength(2)
   })

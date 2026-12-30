@@ -1,6 +1,6 @@
 import { STATUS_CODES } from 'node:http'
 import { matchErrorSignal, type ErrorSignal } from '@workmate/errors'
-import { isPagePublic } from '@workmate/live/page-privacy'
+import { isAppsPublic } from '@workmate/apps/apps-privacy'
 import { asRecord, type JsonRecord } from '@workmate/runtime-shared-stdio'
 
 const MAX_INPUT = 8192
@@ -191,11 +191,11 @@ function safeProse(line: string): string | undefined {
   if (!line || /[{}\[\]<>\\\p{Cc}\p{Cf}]|"[^"]+"\s*:/u.test(prose)) return undefined
   const words: string[] = []
   for (const word of line.split(/\s+/)) {
-    if (!isPagePublic(word) || /^~?\/|\b(?:sk-|glpat-|eyJ[\w-]+\.|ya29\.)/.test(word)) break
+    if (!isAppsPublic(word) || /^~?\/|\b(?:sk-|glpat-|eyJ[\w-]+\.|ya29\.)/.test(word)) break
     words.push(word)
   }
   const reason = words.join(' ').trim().replace(/[，,;；:：（(\s]+$/, '')
-  return reason && isPagePublic(reason) ? reason : undefined
+  return reason && isAppsPublic(reason) ? reason : undefined
 }
 
 function parseEnvelope(text: string): unknown {

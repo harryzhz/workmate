@@ -1,0 +1,37 @@
+{
+  "name": "@workmate/apps",
+  "version": "0.1.175",
+  "private": true,
+  "sideEffects": false,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./sandbox": {
+      "types": "./dist/sandbox.d.ts",
+      "import": "./dist/sandbox.js"
+    },
+    "./apps-privacy": {
+      "types": "./dist/apps-privacy.d.ts",
+      "import": "./dist/apps-privacy.js"
+    },
+    "./stream-apps": {
+      "types": "./dist/stream-apps.d.ts",
+      "import": "./dist/stream-apps.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "node -e \"import('node:fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('tsconfig.tsbuildinfo', { force: true }) })\""
+  },
+  "dependencies": {
+    "acorn": "8.19.0",
+    "acorn-walk": "8.3.5",
+    "parse5": "8.0.0"
+  }
+}

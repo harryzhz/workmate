@@ -11,6 +11,7 @@ import {
   type InboundLarkMessage,
   type LarkBotConfig,
 } from '@workmate/channel-lark'
+import { appsMessageOrigin } from './apps/message-origin.js'
 import {
   claimDetachedAgentHandle,
   resolveHostAgents,
@@ -663,7 +664,7 @@ export class SessionCoordinator {
           createdAtMs: now,
           lastActivityMs: now,
           ...(idleCloseMs ? { idleCloseMs } : {}),
-        })
+        }, reuseSession ? undefined : appsMessageOrigin(bot, msg, decision, this.host.store))
         if (reuseSession) {
           this.host.store.upsertBinding(
             this.createBinding(bot, msg, decision, sessionId, resolvedCwd, options?.senderName),

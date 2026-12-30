@@ -1,8 +1,8 @@
 import { runInNewContext } from 'node:vm'
 import { createWindow } from '@mixmark-io/domino'
 import { afterEach, expect, it, vi } from 'vitest'
-import { compileStreamingPage } from '@workmate/live/stream-page'
-import { compileFrame, frameDocument, type PageTheme } from '../src/live/frame-document.js'
+import { compileStreamingApps } from '@workmate/apps/stream-apps'
+import { compileFrame, frameDocument, type AppsTheme } from '../src/apps/frame-document.js'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -10,7 +10,7 @@ afterEach(() => vi.unstubAllGlobals())
 // callback so the guest boots through the very same document as the preview.
 function stream(initialHtml?: string) {
   vi.stubGlobal('document', { querySelector: () => ({ nonce: 'host-policy' }) })
-  const markup = frameDocument(initialHtml, 'channel', { colorScheme: 'light' } as PageTheme)
+  const markup = frameDocument(initialHtml, 'channel', { colorScheme: 'light' } as AppsTheme)
   const win = createWindow(markup)
   const doc = win.document
   const bootstrap = doc.querySelector('script')!
@@ -108,15 +108,14 @@ it('retains the instrumented execution budget and shuts down after a runaway ter
   const { doc, send, posted } = stream()
   const compiled = compileFrame('<button>开始</button><script>document.querySelector("button").onclick=()=>{while(true){}}</script>')
   send({ type: 'stream-commit', ...compiled })
-  expect(() => doc.querySelector('button')!.onclick!({} as MouseEvent)).toThrow('Page budget exceeded')
+  expect(() => doc.querySelector('button')!.onclick!({} as MouseEvent)).toThrow('Apps budget exceeded')
   send({ type: 'ping' })
   expect(posted).not.toHaveBeenCalled()
 })
 
 const meter = '<div><output for="pct">40</output>%<input id="pct" type="range" data-wm-range min="0" max="100" step="1" value="40"><small id="left">剩余 60%</small></div>'
-const streamPrefix = '完整正文\n```workmate-page\n'
 const draft = (source: string) => {
-  const frame = compileStreamingPage(streamPrefix + source)
+  const frame = compileStreamingApps(source)
   if (frame?.kind !== 'streaming') throw Error('Expected a static preview')
   return frame
 }
@@ -154,9 +153,7 @@ it('keeps range edits local across chunks and recomputes all readings on authori
   expect(input.disabled).toBe(false)
   expect(input.value).toBe('41')
   expect(doc.querySelector('output')!.textContent).toBe('41')
-  const result = compileStreamingPage(streamPrefix + source + '\n```')
-  if (result?.kind !== 'complete' || !result.preview) throw Error('Expected a compiled page with preview')
-  send(result.preview)
+  send(draft(source))
   expect(doc.querySelector('input')).toBe(input)
   expect(input.value).toBe('41')
   expect(label.textContent).toBe('41')
@@ -392,9 +389,7 @@ it('retains the edited radio when a later namesake disables the group until auth
   expect(selected.disabled).toBe(false)
   selected.checked = true
   selected.dispatchEvent(new win.Event('change', { bubbles: true }))
-  const full = compileStreamingPage(streamPrefix + source + '\n```')
-  if (full?.kind !== 'complete' || !full.preview) throw Error('Expected a complete page with preview')
-  for (const frame of [draft(start + extra), full.preview]) {
+  for (const frame of [draft(start + extra), draft(source)]) {
     send(frame)
     expect(doc.getElementById('b')).toBe(selected)
     expect(selected.checked).toBe(true)

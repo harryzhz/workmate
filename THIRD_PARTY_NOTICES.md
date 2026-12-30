@@ -7,7 +7,7 @@ WorkMate is built on top of open-source software, including:
 - License: MIT License
 - Usage: Runtime kernel providing session persistence, plugin container (Cordis), Web/Desktop host transport, and base workspace shell.
 
-## WorkMate Pages
+## WorkMate Apps
 - parse5 and entities (MIT) parse page markup and HTML character references.
 - Acorn and acorn-walk (MIT) check JavaScript syntax and identify loop and function boundaries.
 - React and React DOM (MIT) render the standalone answer page.

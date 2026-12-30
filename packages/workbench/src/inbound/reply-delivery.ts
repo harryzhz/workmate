@@ -1,8 +1,8 @@
-import { isExplicitPage, isPinnedPage, samePageRecipient } from '../live/turn.js'
+import { isExplicitApps, isPinnedApps, sameAppsRecipient } from '../apps/turn.js'
 import { formatReplyModelLabel } from './reply-model-label.js'
-import { directLive } from '../live.js'
-import { discardPreview, finishPage } from '../live/preview-turn.js'
-import { LiveDeliveryError } from '../live/delivery.js'
+import { directApps } from '../apps.js'
+import { discardPreview, finishApps } from '../apps/preview-turn.js'
+import { AppsDeliveryError } from '../apps/delivery.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import {
   buildLarkPostPayload,
@@ -11,8 +11,8 @@ import {
   buildRouteKey,
   extractRouteScope,
   isSilentReplySentinel,
-  liveReplyText,
-  pageFooter,
+  appsReplyText,
+  appsFooter,
   normalizeReplyText,
   reconcileAskUserNotice,
   resolveEffectiveCardBot,
@@ -644,7 +644,7 @@ export class TurnReplyDelivery {
     if (surviving.deliveryItem !== latestItem) pending = undefined
     const outcome = resolveBatchReplyOutcome(input, intermediateSentCount, pending)
     if (outcome.isSilentSkip || outcome.silencedItem || pending || !outcome.hasFinalText) {
-      for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
+      for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.appsAnswers)
     }
     const replySender = this.hydrator.resolveTelemetrySender(
       bot.id,
@@ -931,6 +931,7 @@ export class TurnReplyDelivery {
         {
           startedMs,
           preparedModelLabel: input.preparedModelLabel,
+          appsModel: deliveryItem.activeTurn.appsDelivery ? acquired.agent.model?.current?.() : undefined,
           pendingQuestion: outcome.pendingQuestion,
           notice: this.watchNotice(outcome.notice, acquired.sessionId, deliveryItem, { batchItems }),
           finalInterruption: () => {
@@ -968,7 +969,7 @@ export class TurnReplyDelivery {
       }
     } catch (err) {
       this.clearBatchPendingHandoffs(batchItems)
-      if (!(err instanceof FinalReplyError || err instanceof LiveDeliveryError)) throw err
+      if (!(err instanceof FinalReplyError || err instanceof AppsDeliveryError)) throw err
       // The batch was claimed before sending. Do not re-enter runtime failure handling.
       const result = recordClaimedReplyFailure(this.host, this.hydrator, params, err)
       if (result === 'cancelled') {
@@ -1224,7 +1225,7 @@ export class TurnReplyDelivery {
     if (err instanceof TurnAbortedError && (err.kind === 'disposed' || err.kind === 'interrupted')) {
       return this.handleRestartAbortFailure(input, targetCtx, err)
     }
-    for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
+    for (const item of batchItems) await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.appsAnswers)
     const controlledAbort = this.resolveControlledAbortSpec(input, targetCtx)
     if (controlledAbort) {
       return this.handleControlledAbortFailure(input, targetCtx, controlledAbort)
@@ -1594,6 +1595,7 @@ export class TurnReplyDelivery {
     collabMeta?: {
       readonly notice?: ReplyNotice
       readonly finalInterruption?: ReplyNotice['interruption']
+      readonly appsModel?: { provider?: string; model?: string }
       readonly preparedModelLabel?: string
       readonly pendingQuestion?: boolean
       readonly startedMs?: number
@@ -1646,34 +1648,35 @@ export class TurnReplyDelivery {
         : ''
     const batch = collabMeta?.batchItems
     const item = batch?.length === 1 ? batch[0] : undefined
-    const request = directLive(bot, msg, decision, this.host.store)
-    const page = item?.activeTurn.pageDelivery
-    const mixed = !item && batch?.some(member => isPinnedPage(member.activeTurn.pageDelivery))
-    const textOnly = batch?.some(member => member.activeTurn.pageDelivery?.mode === 'batch-text')
-    const protectedReply = textOnly || !!page || !!item?.activeTurn.live || isExplicitPage(request)
+    const request = directApps(bot, msg, decision, this.host.store)
+    const apps = item?.activeTurn.appsDelivery
+    const mixed = !item && batch?.some(member => isPinnedApps(member.activeTurn.appsDelivery))
+    const textOnly = batch?.some(member => member.activeTurn.appsDelivery?.mode === 'batch-text')
+    const protectedReply = textOnly || !!apps || !!item?.activeTurn.answer?.redacted || isExplicitApps(request)
     const recipient = item ?? (textOnly ? batch?.find(member => member.msg === msg) : undefined)
-    if (mixed || ((page || textOnly) && (!recipient ||
-        !samePageRecipient(recipient.activeTurn, this.host.store.getBot(bot.id), msg, decision.replyMode)))) {
-      throw new LiveDeliveryError('交互页原受众已变化，停止投递', true)
+    if (mixed || ((apps || textOnly) && (!recipient ||
+        !sameAppsRecipient(recipient.activeTurn, this.host.store.getBot(bot.id), msg, decision.replyMode)))) {
+      throw new AppsDeliveryError('Apps原受众已变化，停止投递', true)
     }
     const labels = { bot: cardBot, topicTitle, modelLabel }
-    const sendPage = item && !textOnly && item.msg === msg && protectedReply && request && !collabMeta?.pendingQuestion
-    const footer = protectedReply ? pageFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
-    if (!sendPage && item && !collabMeta?.pendingQuestion) {
-      await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.liveAnswers)
+    const sendApps = item && !textOnly && item.msg === msg && !!apps && !item.activeTurn.mergedInput && request && !collabMeta?.pendingQuestion
+    const footer = protectedReply ? appsFooter(labels) : { ...labels, sessionUrl: this.host.sessionWebUrl(sessionId) }
+    if (!sendApps && item && !collabMeta?.pendingQuestion) {
+      await discardPreview(item.activeTurn, text => this.host.ctx.logger.warn(text), this.host.appsAnswers)
     }
-    if (!sendPage && item && protectedReply && this.registry.isPageTurnRecalled(item.activeTurn)) {
-      throw new LiveDeliveryError('交互页已撤回，停止投递', true)
+    if (!sendApps && item && protectedReply && this.registry.isAppsTurnRecalled(item.activeTurn)) {
+      throw new AppsDeliveryError('Apps已撤回，停止投递', true)
     }
-    const transmission = sendPage ? await finishPage({
-      service: this.host.liveAnswers, proposal: item.activeTurn.live, msg, session: sessionId,
-      transport, replyMode: decision.replyMode, text, empty: (page?.mode ?? request) === 'empty',
+    const transmission = sendApps ? await finishApps({
+      service: this.host.appsAnswers, msg, session: sessionId,
+      transport, replyMode: decision.replyMode, text, empty: (apps?.mode ?? request) === 'empty',
       useCard: decision.useCard, footer: labels,
       signal: AbortSignal.any([item.cancelController.signal, this.host.shutdownSignal]),
       cancelled: () => this.registry.isTurnRecalled(bot.id, item),
       record: id => this.hydrator.recordSentLarkMessage(sessionId, session, id),
       warn: message => this.host.ctx.logger.warn(message),
-    }, item.activeTurn) : await sendReplyWithCardFallback({
+    }, item.activeTurn, { ...decision, provider: collabMeta?.appsModel?.provider ?? bot.provider,
+      model: collabMeta?.appsModel?.model ?? decision.model }) : await sendReplyWithCardFallback({
       notice: collabMeta?.notice,
       finalInterruption: collabMeta?.finalInterruption,
       botId: bot.id,
@@ -1681,7 +1684,7 @@ export class TurnReplyDelivery {
       chatId: msg.chatId,
       replyToMessageId: msg.replyAnchorMessageId || msg.messageId,
       replyMode: decision.replyMode,
-      text: protectedReply ? liveReplyText(text) : text,
+      text: protectedReply ? appsReplyText(text) : text,
       render: markdown => decision.useCard
         ? { card: buildReplyCard({ markdown, ...footer }) }
         : { text: markdown, post: buildReplyPost({ markdown, ...footer }) },

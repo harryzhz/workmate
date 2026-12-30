@@ -24,6 +24,7 @@ import type {
   LarkSessionBinding,
   LarkTriageSession,
 } from '../types.js'
+import type { AppsMessageOrigin } from '../apps/message-origin.js'
 import type { BridgeDatabase } from './database.js'
 
 export const MANAGED_SESSION_DREAM_PROTECT_MS = 72 * 60 * 60_000
@@ -524,7 +525,7 @@ export class RuntimeRepo {
     return row ? this.hydrateManagedSession(row) : undefined
   }
 
-  upsertManagedSession(entry: LarkManagedSession): void {
+  upsertManagedSession(entry: LarkManagedSession, origin?: AppsMessageOrigin): void {
     this.db.transaction(() => {
       const existing = this.getManagedSession(entry.sessionId)
       const merged: LarkManagedSession = {
@@ -536,9 +537,10 @@ export class RuntimeRepo {
         .prepare(
           `INSERT INTO managed_sessions (
              session_id, bot_id, chat_id, route_key, trigger, created_at_ms,
-             last_activity_ms, idle_close_ms, archived_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             last_activity_ms, idle_close_ms, archived_at_ms, apps_origin
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(session_id) DO UPDATE SET
+             apps_origin = NULL,
              bot_id = excluded.bot_id,
              chat_id = excluded.chat_id,
              route_key = excluded.route_key,
@@ -558,6 +560,7 @@ export class RuntimeRepo {
           merged.lastActivityMs ?? now,
           merged.idleCloseMs ?? null,
           merged.archivedAtMs ?? null,
+          origin ? JSON.stringify(origin) : null,
         )
       this.pruneManagedSessions()
     })
@@ -574,7 +577,7 @@ export class RuntimeRepo {
   markSessionArchived(sessionId: string, now = Date.now()): void {
     this.db
       .prepare(
-        'UPDATE managed_sessions SET archived_at_ms = ? WHERE session_id = ? AND archived_at_ms IS NULL',
+        'UPDATE managed_sessions SET archived_at_ms = ?, apps_origin = NULL WHERE session_id = ? AND archived_at_ms IS NULL',
       )
       .run(now, sessionId)
   }
@@ -1344,9 +1347,9 @@ export class RuntimeRepo {
     }
   }
 
-  pendingPageSourceRecalled(id: string): boolean {
+  pendingAppsSourceRecalled(id: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM pending_turns WHERE id = ?
-      AND json_valid(inbound_msg_json) AND json_extract(inbound_msg_json, '$.pageSourceRecalled') = 1`).get(id)
+      AND json_valid(inbound_msg_json) AND json_extract(inbound_msg_json, '$.appsSourceRecalled') = 1`).get(id)
   }
 
   hasPendingTurn(id: string): boolean {

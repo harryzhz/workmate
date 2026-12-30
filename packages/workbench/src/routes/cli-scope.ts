@@ -70,6 +70,7 @@ function extractBodySessionId(pathname: string, body: unknown): string | undefin
  *    or a valid `x-workmate-session-proof` is rejected fail-closed with `403 session_proof_required`.
  * 3. Non-privileged CLI callers MUST NOT override `x-workmate-session-id` (or mix conflicting
  *    `query.sessionId` / `body.sessionId` values), rejected upfront with `403 session_identity_mismatch`.
+ * 4. A text-only Apps turn cannot invoke session tools, even with administrator privileges.
  */
 export function verifyCliSessionProofGuard(
   manager: LarkBridgeManager,
@@ -77,9 +78,7 @@ export function verifyCliSessionProofGuard(
   parsed: { readonly url: URL; readonly pathname: string },
   auth: ResolvedCallerAuth,
 ): LarkApiResponse | undefined {
-  if (!auth.isCliAuthenticated || auth.isHostOperator || auth.isOwnerWebSession) {
-    return undefined
-  }
+  if (auth.isOwnerWebSession || auth.isHostOperator || !auth.isValidCaller) return undefined
 
   const headerSessionId = request.sessionId?.trim() || undefined
   const extSessionId = request.externalSessionId?.trim() || undefined
@@ -117,6 +116,7 @@ export function verifyCliSessionProofGuard(
       }
 
   const canonicalSessionId = identity.canonicalSessionId?.trim()
+  if (auth.isPureOperatorSession) return denyAppsTools(manager, canonicalSessionId)
   if (canonicalSessionId) {
     let proofVerified = false
     if (sessionProof) {
@@ -182,7 +182,20 @@ export function verifyCliSessionProofGuard(
     )
   }
 
-  return undefined
+  return denyAppsTools(manager, canonicalSessionId)
+}
+
+// Generation runs outside the agent and never needs a CLI route. Check the
+// executing turn after proof verification, before any approval or side effect.
+// The public Apps reader and the offline validator do not use this session.
+function denyAppsTools(manager: LarkBridgeManager, sessionId?: string): LarkApiResponse | undefined {
+  if (!sessionId || !manager.inbound?.getExecutingTurnContext?.(sessionId)?.appsTextOnly) return
+  return ok({
+    ok: false,
+    allowed: false,
+    code: 'apps_text_only',
+    error: '本轮只生成 Apps 的文字答复，已停用会话工具。',
+  }, 403)
 }
 
 /**

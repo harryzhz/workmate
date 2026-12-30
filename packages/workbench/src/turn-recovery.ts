@@ -26,7 +26,7 @@ const MAX_PERSISTENCE_SCAN_EVENTS = 50_000
 export type PersistedTurnInspection =
   | {
       readonly state: 'completed'
-      readonly pageDetected?: true
+      readonly appsDetected?: true
       readonly replyText: string
       readonly missedIntermediates: readonly string[]
       readonly silencedByTool: boolean
@@ -217,7 +217,7 @@ export async function inspectPersistedTurnCompletion(
         await tracker.flush()
         return {
           state: 'completed',
-          ...(tracker.hasPageOutput ? { pageDetected: true as const } : {}),
+          ...(tracker.hasAppsOutput ? { appsDetected: true as const } : {}),
           replyText: tracker.result(),
           missedIntermediates,
           silencedByTool: silenceTracker.silencedByTool,

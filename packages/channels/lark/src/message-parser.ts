@@ -10,6 +10,7 @@ const SLASH_COMMANDS = new Set([
   'stop',
   'steer',
   'swarm',
+  'apps',
   'status',
   'model',
   'agent',
@@ -47,10 +48,12 @@ function collectPostText(node: unknown, texts: string[], imageKeys: string[]): v
   if (typeof rec.title === 'string' && rec.title.trim()) {
     texts.push(rec.title.trim())
   }
-  if (
-    (rec.tag === 'text' || rec.tag === 'md' || rec.tag === 'code_block') &&
-    typeof rec.text === 'string'
-  ) {
+  if (rec.tag === 'code_block' && typeof rec.text === 'string') {
+    // A rich-post example must never be promoted to an agent request or command.
+    texts.push('\n```\n' + rec.text + '\n```\n')
+    return
+  }
+  if ((rec.tag === 'text' || rec.tag === 'md') && typeof rec.text === 'string') {
     texts.push(rec.text)
     return
   }

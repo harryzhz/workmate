@@ -12,7 +12,7 @@ import {
   Toast,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { applyWorkmateBrandClient } from '@workmate/brand/client'
-import { installLiveAnswers } from './host-compat/live-answer.js'
+import { installAppsAnswers } from './host-compat/apps-answer.js'
 import { bridgeApi, configureBridgeTransport, type BridgeConnectionRpcLike } from './api.js'
 import { BotConfigDialog } from './components/BotConfigDialog.js'
 import { ConfirmDialog, type ConfirmRequest } from './components/ConfirmDialog.js'
@@ -1306,7 +1306,7 @@ export function apply(ctx: ClientContext): void {
   applyWorkmateBrandClient(ctx)
 
   const readOnly = isReadOnlyViewerPage()
-  installLiveAnswers(ctx, readOnly)
+  installAppsAnswers(ctx, readOnly)
   if (readOnly) {
     applyReadOnlyViewerMode(ctx)
     return

@@ -31,7 +31,7 @@ const DEFAULT_REATTACH_IDLE_GRACE_MS = 1_500
 const DEFAULT_REATTACH_UNBOUND_TIMEOUT_MS = 5_000
 
 export interface RunTurnOptions extends AssistantStreamOptions {
-  readonly onLive?: (proposal: import('./turn-stream-collector.js').LiveProposal) => void
+  readonly onAnswer?: (answer: import('./turn-stream-collector.js').AppsAnswerRef) => void
   readonly onIntermediate?: (text: string) => void | Promise<void>
   readonly onStandaloneReply?: (text: string) => void | Promise<void>
   readonly onActivity?: (timestampMs: number) => void
@@ -135,9 +135,8 @@ export function runTurnAndCollectReply(
       ...(options.cancelFallbackTimeoutMs !== undefined
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
-      onComplete: ({ replyText, live }) => {
-        if (!live?.program) options.onPreviewInvalidated?.()
-        if (live) options.onLive?.(live)
+      onComplete: ({ replyText, answer }) => {
+        if (answer) options.onAnswer?.(answer)
         stopAdmission?.()
         resolve(replyText)
       },
@@ -292,8 +291,7 @@ export function reattachTurnAndCollectReply(
         ? { cancelFallbackTimeoutMs: options.cancelFallbackTimeoutMs }
         : {}),
       onComplete: (payload) => {
-        if (!payload.live?.program) options.onPreviewInvalidated?.()
-        if (payload.live) options.onLive?.(payload.live)
+        if (payload.answer) options.onAnswer?.(payload.answer)
         resolve({
           outcome: 'completed',
           replyText: payload.replyText,

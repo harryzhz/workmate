@@ -22,7 +22,7 @@ export const VERSIONED_PACKAGE_PATHS = [
   'packages/brand/package.json',
   'packages/channels/lark/package.json',
   'packages/errors/package.json',
-  'packages/live/package.json',
+  'packages/apps/package.json',
   'packages/runtimes/shared-stdio/package.json',
   'packages/runtimes/codex/package.json',
   'packages/runtimes/acp/package.json',

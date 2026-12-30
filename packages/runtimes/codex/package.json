@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@workmate/errors": "workspace:*",
-    "@workmate/live": "workspace:*",
+    "@workmate/apps": "workspace:*",
     "@workmate/runtime-shared-stdio": "workspace:*"
   },
   "scripts": {
