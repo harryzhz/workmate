@@ -89,7 +89,22 @@ export function OverviewView({
     [overview24h, cockpit?.hourlySeries],
   )
 
-  if (!cockpit) return <div className="fb-card fb-empty">加载中…</div>
+  const quotaPanel = (
+    <RuntimeQuotaPanel
+      data={runtimeQuotas ?? null}
+      {...(runtimeQuotasLoading ? { loading: true } : {})}
+      {...(runtimeQuotasError ? { error: runtimeQuotasError } : {})}
+      {...(onRefreshRuntimeQuotas ? { onRefresh: onRefreshRuntimeQuotas } : {})}
+    />
+  )
+  if (!cockpit) {
+    return (
+      <>
+        <div className="fb-card fb-empty">加载中…</div>
+        {quotaPanel}
+      </>
+    )
+  }
   const { summary, botRows, topGroups, recentEvents } = cockpit
   const visibleAlerts = (cockpit.alerts ?? []).filter(
     (a) => a.severity !== 'info' && !dismissedAlertIds[a.id],
@@ -297,12 +312,7 @@ export function OverviewView({
         {...(activityLoading ? { loading: true } : {})}
       />
 
-      <RuntimeQuotaPanel
-        data={runtimeQuotas ?? null}
-        {...(runtimeQuotasLoading ? { loading: true } : {})}
-        {...(runtimeQuotasError ? { error: runtimeQuotasError } : {})}
-        {...(onRefreshRuntimeQuotas ? { onRefresh: onRefreshRuntimeQuotas } : {})}
-      />
+      {quotaPanel}
 
       <div className="fb-obs-grid-2">
         <section className="fb-card fb-obs-panel">

@@ -27,6 +27,7 @@ import { readCodexUsageLedger } from './codex-usage-ledger.js'
 import {
   contextWindowFor,
   expandRuntimeCwd,
+  findRunnableBinary,
   resolveRuntimeSkillDirs,
   type ExternalRuntimeSpec,
 } from './config.js'
@@ -45,7 +46,8 @@ import {
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
-import { probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import { isCodexFamilyApiOrProxyMode, probeCodexFamilySubscriptionQuota } from './quota/codex-quota.js'
+import { TraeQuotaTransport } from './quota/trae-quota-transport.js'
 import {
   appendSwarmOrchestrationGuidance,
   type RuntimeSwarmCapability,
@@ -287,8 +289,16 @@ class CodexDriverAdapter implements ExternalRuntimeDriver {
 }
 
 /** `codex app-server` JSON-RPC runtime. */
-export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDefinition {
+export function createCodexRuntime(
+  spec: ExternalRuntimeSpec,
+  onWarn?: (message: string) => void,
+): ExternalRuntimeDefinition {
+  const standby = TraeQuotaTransport.forBuiltin(spec, onWarn)
   return {
+    ...(standby ? {
+      dispose: () => standby.dispose(),
+      invalidateProfile: () => standby.dispose(),
+    } : {}),
     ...toRuntimeSummary(spec),
     fallbackModels: spec.fallbackModels,
     getProfileCapabilities: () => resolveProfileCapabilities(spec),
@@ -299,6 +309,10 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
       const tomlResolution = profile
         ? resolveCodexProfileToml(spec, profile, plan.env, false)
         : undefined
+      if (standby && !profile && !isCodexFamilyApiOrProxyMode(spec, profile, plan, tomlResolution)) {
+        const cliBin = findRunnableBinary(plan.command, plan.env)
+        if (cliBin) standby.prepare({ cwd: process.cwd(), cliBin, args: plan.args, env: plan.env })
+      }
       const proxyEndpoint = resolveCodexProxyEndpoint(profile, plan.env, tomlResolution)
       const isolated = prepareIsolatedCodexProbeEnv(spec, profile, plan, tomlResolution)
       try {
@@ -352,6 +366,6 @@ export function createCodexRuntime(spec: ExternalRuntimeSpec): ExternalRuntimeDe
         ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
       }),
     probeSubscriptionQuota: (profile, opts) =>
-      probeCodexFamilySubscriptionQuota(spec, profile, opts),
+      probeCodexFamilySubscriptionQuota(spec, profile, opts, { standby }),
   }
 }

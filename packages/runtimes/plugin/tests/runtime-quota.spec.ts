@@ -1377,6 +1377,211 @@ describe('RuntimeSubscriptionQuotaService (cache, singleflight, dedup, stale, co
     }
   }
 
+  const success = (fetchedAtMs: number, accountFingerprint?: string): RuntimeQuotaProbeOutcome => ({
+    status: 'ok', fetchedAtMs, accountFingerprint,
+    groups: [{ id: 'g', name: '', windows: [
+      { id: 'w', label: '周额度', kind: 'weekly', remainingPct: 70 },
+    ] }],
+  })
+  const alternate: ExternalRuntimeProfile = {
+    id: 'other', name: 'Other', runtimeId: 'one', source: 'user',
+  }
+
+  it('starts different runtimes before extra profiles, publishes verified data before cleanup and commits only the final TTL', async () => {
+    const slow = Promise.withResolvers<RuntimeQuotaProbeOutcome>()
+    const cleanup = Promise.withResolvers<void>()
+    const starts: string[] = []
+    const one = makeStubRuntime('one', 'One', async profile => {
+      starts.push(profile?.id ?? 'one')
+      return profile ? undefined : slow.promise
+    })
+    const two = makeStubRuntime('two', 'Two', async (_, opts) => {
+      starts.push('two')
+      const reading = success(500, 'private-account')
+      opts?.onReading?.(reading)
+      await cleanup.promise
+      return reading
+    })
+    const svc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime: one }, { runtime: one, profile: alternate }, { runtime: two }],
+      maxConcurrency: 2, now: () => 600,
+    })
+    const early = await svc.list({ refresh: true, progress: 'start' })
+    expect(starts).toEqual(['one', 'two'])
+    expect(early.nextCursor).toBeTruthy()
+    expect(early.items).toMatchObject([{ runtimeId: 'two', fetchedAtMs: 500 }])
+    expect(JSON.stringify(early)).not.toContain('private-account')
+    let complete = false
+    const blocking = svc.list().then(value => { complete = true; return value })
+    cleanup.resolve()
+    await Promise.resolve()
+    expect(complete).toBe(false)
+    slow.resolve(success(600, 'private-account'))
+    const final = await blocking
+    expect(final.items.map(i => i.key)).toEqual(['one', 'two'])
+    expect(final.nextCursor).toBeUndefined()
+    expect(await svc.list({ progress: early.nextCursor })).toEqual(final)
+    expect(await svc.list()).toEqual(final)
+    expect(starts).toEqual(['one', 'two', 'other'])
+    svc.dispose()
+  })
+
+  it('preserves original sample times, removes skipped slots and never carries a sibling profile into a stale default', async () => {
+    let clock = 100
+    const slow = Promise.withResolvers<RuntimeQuotaProbeOutcome>()
+    const one = makeStubRuntime('one', 'One', async (profile) => {
+      if (clock === 100) return success(clock, 'same')
+      if (profile) return undefined
+      return slow.promise
+    })
+    const two = makeStubRuntime('two', 'Two', async () => success(clock))
+    const svc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime: one }, { runtime: one, profile: alternate }, { runtime: two }],
+      now: () => clock,
+    })
+    const original = await svc.list()
+    clock = 200
+    const prior = await svc.list({ refresh: true, progress: 'start' })
+    expect(prior.items.map(i => [i.key, i.fetchedAtMs, i.refreshing])).toEqual([
+      ['one', 100, true], ['two', 100, true],
+    ])
+    const partial = await svc.list({ progress: prior.nextCursor })
+    expect(partial.items.map(i => [i.key, i.fetchedAtMs, i.refreshing])).toEqual([
+      ['one', 100, true], ['two', 200, undefined],
+    ])
+    expect(await svc.list()).toEqual(original)
+    const next = svc.list({ progress: partial.nextCursor })
+    slow.resolve({ status: 'error', error: 'offline', fetchedAtMs: clock })
+    const done = await next
+    expect(done.nextCursor).toBeUndefined()
+    expect(done.items[0]).toMatchObject({ key: 'one', fetchedAtMs: 100, stale: true, error: 'offline' })
+    expect(done.items[0]).not.toHaveProperty('profileId')
+    expect(done.items[0]).not.toHaveProperty('profileName')
+    svc.dispose()
+  })
+
+  it('does not cancel a different tab between reads and aborts the last active reader immediately', async () => {
+    const slow = Promise.withResolvers<RuntimeQuotaProbeOutcome>()
+    let signal!: AbortSignal
+    const one = makeStubRuntime('one', 'One', async (_, opts) => {
+      signal = opts!.signal!
+      return slow.promise
+    })
+    const two = makeStubRuntime('two', 'Two', async () => success(100))
+    const svc = new RuntimeSubscriptionQuotaService({ getTargets: () => [{ runtime: one }, { runtime: two }] })
+    const a = await svc.list({ progress: 'start' })
+    const b = await svc.list({ progress: 'start' })
+    const controller = new AbortController()
+    const tabB = svc.list({ progress: b.nextCursor, signal: controller.signal })
+    controller.abort()
+    await expect(tabB).rejects.toMatchObject({ name: 'AbortError' })
+    expect(signal.aborted).toBe(false)
+    const tabA = svc.list({ progress: a.nextCursor })
+    slow.resolve(success(200))
+    expect((await tabA).items).toHaveLength(2)
+    expect(signal.aborted).toBe(false)
+    const c = await svc.list({ refresh: true, progress: 'start' })
+    const last = new AbortController()
+    const wait = svc.list({ progress: c.nextCursor, signal: last.signal })
+    last.abort(new Error('left overview'))
+    await expect(wait).rejects.toThrow('left overview')
+    expect(signal.aborted).toBe(true)
+    svc.dispose()
+  })
+
+  it('expires abandoned handoffs but keeps a connected long poll alive without fabricating a quota', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal!: AbortSignal
+      const one = makeStubRuntime('one', 'One', async (_, opts) => {
+        signal = opts!.signal!
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        return undefined
+      })
+      const svc = new RuntimeSubscriptionQuotaService({ getTargets: () => [{ runtime: one }] })
+      const read = svc.list({ progress: 'start' })
+      await vi.advanceTimersByTimeAsync(10_000)
+      const heartbeat = await read
+      expect(heartbeat.items).toEqual([])
+      expect(heartbeat.nextCursor).toBeTruthy()
+      const next = svc.list({ progress: heartbeat.nextCursor })
+      await vi.advanceTimersByTimeAsync(10_000)
+      const again = await next
+      expect(again.nextCursor).toBeTruthy()
+      expect(signal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(signal.aborted).toBe(true)
+      expect(await svc.list({ progress: again.nextCursor })).toMatchObject({ invalidated: true, items: [] })
+      expect(vi.getTimerCount()).toBe(0)
+      svc.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears partial readings and stale fallbacks on a configuration change, even with identical slot names', async () => {
+    const late = Promise.withResolvers<RuntimeQuotaProbeOutcome>()
+    let old = true
+    const runtime = makeStubRuntime('one', 'One', async (profile) => {
+      if (old) return profile ? late.promise : success(100)
+      return profile ? undefined : { status: 'error', fetchedAtMs: 200, error: 'offline' }
+    })
+    const svc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime }, { runtime, profile: alternate }], now: () => 200,
+    })
+    const prior = await svc.list({ progress: 'start' })
+    const pending = svc.list({ progress: prior.nextCursor })
+    svc.invalidate()
+    old = false
+    expect(await pending).toMatchObject({ invalidated: true, items: [] })
+    expect(await svc.list({ progress: prior.nextCursor })).toMatchObject({ invalidated: true, items: [] })
+    late.resolve(success(190))
+    const current = await svc.list()
+    expect(current.items).toMatchObject([{ status: 'error', groups: [], fetchedAtMs: 200 }])
+    expect(await svc.list()).toEqual(current)
+    svc.dispose()
+  })
+
+  it('keeps a profile named default separate and forgets unconfirmed accounts after sign-out', async () => {
+    let phase = 0
+    const runtime = makeStubRuntime('one', 'One', async profile => {
+      if (phase === 0) return success(profile ? 20 : 10)
+      if (phase === 1 || profile) return undefined
+      return { status: 'error', fetchedAtMs: 50, error: 'offline' }
+    })
+    const svc = new RuntimeSubscriptionQuotaService({
+      getTargets: () => [{ runtime }, { runtime, profile: { ...alternate, id: 'default' } }],
+      now: () => 50,
+    })
+    expect((await svc.list()).items.map(i => i.fetchedAtMs)).toEqual([10, 20])
+    phase++
+    expect((await svc.list({ refresh: true })).items).toEqual([])
+    phase++
+    const after = await svc.list({ refresh: true })
+    expect(after.items).toMatchObject([{ key: 'one', status: 'error', groups: [] }])
+    svc.dispose()
+  })
+
+  it('does not return an expired final cursor as a fresh reading', async () => {
+    let clock = 100
+    const gate = Promise.withResolvers<void>()
+    const runtime = makeStubRuntime('one', 'One', async (_, opts) => {
+      const result = success(clock)
+      opts?.onReading?.(result)
+      await gate.promise
+      return result
+    })
+    const svc = new RuntimeSubscriptionQuotaService({ getTargets: () => [{ runtime }], now: () => clock })
+    const early = await svc.list({ progress: 'start' })
+    const full = svc.list()
+    gate.resolve()
+    await full
+    clock += 6_000
+    expect(await svc.list({ progress: early.nextCursor })).toMatchObject({ items: [], invalidated: true })
+    expect((await svc.list()).items[0]?.fetchedAtMs).toBe(100)
+    svc.dispose()
+  })
+
   it('caches within TTL, coalesces concurrent requests via singleflight, and bypasses TTL on refresh', async () => {
     let clock = 1_000_000
     let probeCalls = 0

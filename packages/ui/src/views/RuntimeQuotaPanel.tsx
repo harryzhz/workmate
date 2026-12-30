@@ -37,6 +37,7 @@ import {
   reduceQuotaPopoverState,
   resolveRuntimeQuotaPanelState,
   resolveRuntimeQuotaTone,
+  runtimeQuotaItemState,
   shouldRenderQuotaGroupHeader,
   sortRuntimeQuotaWindows,
   summarizeRuntimeQuotaItem,
@@ -279,7 +280,10 @@ export function QuotaPopoverContent({
       </div>
 
       {fetchedClock && (
-        <div className="fb-obs-quota-popover-foot fb-mono">快照更新于 {fetchedClock}</div>
+        <div className="fb-obs-quota-popover-foot fb-mono">
+          {item.status === 'error' ? '查询失败于' : 'CLI 返回于'} {fetchedClock}
+          {item.refreshing && ' · 更新中'}
+        </div>
       )}
     </>
   )
@@ -495,12 +499,16 @@ function QuotaCompactTile({
       ? formatRuntimeQuotaResetCountdown(summary.primaryWindow.resetsAtMs, nowMs, pct)
       : { text: '', title: '' }
   const foot = resolveTileFootMeta(item, summary)
+  const clock = formatRuntimeQuotaClock(item.fetchedAtMs)
+  const state = runtimeQuotaItemState(item)
 
   return (
     <button
       ref={buttonRef}
       type="button"
       className="fb-obs-quota-tile"
+      data-fetched-at-ms={item.fetchedAtMs}
+      data-quota-state={state}
       aria-haspopup="dialog"
       aria-expanded={isOpen}
       aria-controls={isOpen ? popoverId : undefined}
@@ -523,7 +531,6 @@ function QuotaCompactTile({
           {summary.totalWindows > 1 && (
             <span className="fb-obs-quota-count fb-mono">{summary.totalWindows} 项</span>
           )}
-          {item.stale && <span className="fb-obs-quota-stale">缓存</span>}
         </span>
         <QuotaTileMetric summary={summary} />
       </div>
@@ -539,6 +546,15 @@ function QuotaCompactTile({
             {countdown.text}
           </span>
         )}
+      </div>
+      <div className="fb-obs-quota-tile-foot fb-obs-quota-sample fb-mono">
+        {clock && (
+          <time title={new Date(item.fetchedAtMs).toLocaleString()}>
+            {item.status === 'error' ? '查询于' : 'CLI 返回于'} {clock}
+          </time>
+        )}
+        {state === 'refreshing' && <span>更新中</span>}
+        {state === 'stale' && <span title={item.error}>刷新失败 · 缓存</span>}
       </div>
     </button>
   )
@@ -719,18 +735,19 @@ export function RuntimeQuotaPanel({
   if (state === 'hidden') return null
 
   const nowMs = Date.now()
-  const subtitle =
-    state === 'ready'
-      ? formatRuntimeQuotaPanelSub(data!)
-      : state === 'loading'
-        ? '正在检测订阅额度…'
-        : '加载失败'
+  const subtitle = state === 'loading'
+    ? '正在检测订阅额度…'
+    : state === 'error'
+      ? '加载失败'
+      : error && !loading
+        ? '刷新失败，已保留可用结果'
+        : formatRuntimeQuotaPanelSub(data!)
 
   return (
     <section
       className="fb-card fb-obs-panel"
       aria-label="订阅额度"
-      aria-busy={state === 'loading' ? true : undefined}
+      aria-busy={loading || undefined}
     >
       <div className="fb-obs-panel-head">
         <div className="fb-obs-panel-title-wrap">

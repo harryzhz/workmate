@@ -686,7 +686,7 @@ export class CodexRuntimeClient {
   static async probeAccountQuota(
     options: CodexAccountQuotaProbeOptions,
   ): Promise<CodexAccountQuotaProbeResult | undefined> {
-    const { signal, ...runtimeOptions } = options
+    const { signal, onResult, ...runtimeOptions } = options
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error('Account quota probe aborted')
     }
@@ -709,9 +709,11 @@ export class CodexRuntimeClient {
     }, timeoutMs)
     timer.unref?.()
     try {
-      return await client.readAccountQuota((info) => {
+      const result = await client.readAccountQuota((info) => {
         confirmed = info
       })
+      if (result && !signal?.aborted) onResult?.(result)
+      return result
     } catch (err) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error
@@ -763,7 +765,7 @@ export class CodexRuntimeClient {
 
     if (accountType === 'chatgpt' && root?.requiresOpenaiAuth === true) {
       onConfirmed?.({ mode: 'chatgpt', accountRead, method: 'account/rateLimits/read' })
-      const rateLimits = await this.request('account/rateLimits/read', {})
+      const rateLimits = await this.readSubscriptionLimits()
       return { mode: 'chatgpt', accountRead, rateLimits }
     }
     if (accountType === 'trae') {
@@ -772,6 +774,21 @@ export class CodexRuntimeClient {
       return { mode: 'trae', accountRead, internalUsage }
     }
     return undefined
+  }
+
+  private async readSubscriptionLimits(): Promise<unknown> {
+    const method = 'account/rateLimits/read'
+    try {
+      return await this.request(method, { excludeResetCreditDetails: true })
+    } catch (error) {
+      // Only retry clients explicitly rejecting the new field, never auth or upstream errors.
+      if (
+        !(error instanceof CodexRpcError) || error.code !== -32602 ||
+        !/\bexcludeResetCreditDetails\b/i.test(error.message) ||
+        !/unknown|unexpected|unrecognized|unsupported|not supported|not allowed/i.test(error.message)
+      ) throw error
+      return await this.request(method, {})
+    }
   }
 
   private request(method: string, params: unknown): Promise<unknown> {

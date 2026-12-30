@@ -84,7 +84,10 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
    */
   probeSubscriptionQuota?(
     profile?: ExternalRuntimeProfile,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal
+      readonly onReading?: (reading: RuntimeQuotaProbeOutcome) => void
+    },
   ): Promise<RuntimeQuotaProbeOutcome | undefined>
   invalidateProfile?(profileId?: string): Promise<void>
   /** Park stateful pooled processes for in-place handoff across `workmate-runtimes` hot-reload. */

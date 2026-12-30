@@ -578,7 +578,7 @@ function createRuntimeDefinition(
 ): ExternalRuntimeDefinition {
   switch (spec.kind) {
     case 'codex-app-server':
-      return createCodexRuntime(spec)
+      return createCodexRuntime(spec, options.onWarn)
     case 'acp':
       return createAcpRuntime(spec, {
         ...(options.dataDir ? { dataDir: options.dataDir } : {}),

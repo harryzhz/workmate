@@ -1,5 +1,6 @@
 import type { ExternalRuntimeProfile } from '../../types.js'
 import type { ExternalRuntimeDefinition } from '../definition.js'
+import { QuotaProbeRun, RECONNECT_MS } from './probe-run.js'
 import type {
   RuntimeQuotaProbeOutcome,
   RuntimeSubscriptionQuotaItem,
@@ -25,80 +26,38 @@ export interface RuntimeSubscriptionQuotaServiceOptions {
   readonly now?: () => number
 }
 
-interface StaleSnapshotEntry {
+interface Reading {
+  readonly accountKey: string
   readonly item: RuntimeSubscriptionQuotaItem
-  readonly savedAtMs: number
 }
 
-interface ActiveProbeRun {
-  readonly promise: Promise<RuntimeSubscriptionQuotasPayload>
-  readonly abortController: AbortController
-  readonly generation: number
-  waiters: number
-  settled: boolean
-}
-
-interface TargetProbeResult {
+interface ProbeSlot {
   readonly target: RuntimeQuotaTarget
-  readonly outcome: RuntimeQuotaProbeOutcome
+  readonly key: string
+  reading?: Reading
 }
 
-function makeItemKey(runtimeId: string, profileId?: string): string {
-  return profileId ? `${runtimeId}:${profileId}` : runtimeId
+function remember<T>(map: Map<string, T>, key: string, entry: T): void {
+  map.delete(key)
+  map.set(key, entry)
+  if (map.size > MAX_STALE_SNAPSHOT_ENTRIES) map.delete(map.keys().next().value!)
 }
 
-function makeDedupKey(runtimeId: string, profileId: string | undefined, fingerprint?: string): string {
-  return fingerprint ? `${runtimeId}::fp:${fingerprint}` : `${runtimeId}::slot:${profileId ?? 'default'}`
+function priority(item: RuntimeSubscriptionQuotaItem): number {
+  if (item.refreshing) return 0
+  return item.status === 'ok' && !item.stale ? 2 : 1
 }
 
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return []
-  const results = new Array<R>(items.length)
-  const cap = Math.max(1, Math.min(limit, items.length))
-  let nextIdx = 0
-
-  const runners = Array.from({ length: cap }, async () => {
-    while (true) {
-      const idx = nextIdx++
-      if (idx >= items.length) return
-      results[idx] = await worker(items[idx]!, idx)
-    }
-  })
-  await Promise.all(runners)
-  return results
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Subscription quota query aborted'),
-    )
+/** Preserve catalog order even when a later profile finishes first. */
+function collectItems(slots: readonly ProbeSlot[]): RuntimeSubscriptionQuotaItem[] {
+  const byAccount = new Map<string, RuntimeSubscriptionQuotaItem>()
+  for (const { reading } of slots) {
+    if (!reading) continue
+    const { accountKey, item } = reading
+    const existing = byAccount.get(accountKey)
+    if (!existing || priority(item) > priority(existing)) byAccount.set(accountKey, item)
   }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(
-        signal.reason instanceof Error
-          ? signal.reason
-          : new Error('Subscription quota query aborted'),
-      )
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (val) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(val)
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(err)
-      },
-    )
-  })
+  return [...byAccount.values()]
 }
 
 /**
@@ -114,11 +73,10 @@ export class RuntimeSubscriptionQuotaService {
   private readonly maxConcurrency: number
   private readonly now: () => number
 
-  private generation = 0
-  private cached?: RuntimeSubscriptionQuotasPayload
-  private activeRun?: ActiveProbeRun
-  private readonly lastSuccessByKey = new Map<string, StaleSnapshotEntry>()
-  private readonly lastFingerprintBySlot = new Map<string, string>()
+  private cached?: { runId: string; payload: RuntimeSubscriptionQuotasPayload }
+  private activeRun?: QuotaProbeRun
+  private readonly lastSuccessByKey = new Map<string, RuntimeSubscriptionQuotaItem>()
+  private readonly lastBySlot = new Map<string, Reading>()
   private disposed = false
 
   constructor(options: RuntimeSubscriptionQuotaServiceOptions) {
@@ -139,233 +97,189 @@ export class RuntimeSubscriptionQuotaService {
   async list(
     options: RuntimeSubscriptionQuotaQueryOptions = {},
   ): Promise<RuntimeSubscriptionQuotasPayload> {
-    if (this.disposed) {
-      return { generatedAtMs: this.now(), ttlMs: this.ttlMs, items: [] }
+    const { progress, signal } = options
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Subscription quota query aborted')
     }
-    if (options.signal?.aborted) {
-      throw options.signal.reason instanceof Error
-        ? options.signal.reason
-        : new Error('Subscription quota query aborted')
-    }
+    if (this.disposed) return this.empty(Boolean(progress))
 
-    const nowMs = this.now()
-    if (!options.refresh && this.cached && nowMs < this.cached.generatedAtMs + this.ttlMs) {
-      return this.cached
-    }
-
-    const run = this.getOrStartRun()
-    run.waiters += 1
-    let released = false
-    const releaseWaiter = () => {
-      if (released) return
-      released = true
-      run.waiters = Math.max(0, run.waiters - 1)
-      if (run.waiters === 0 && !run.settled && this.activeRun === run) {
-        this.activeRun = undefined
-        run.abortController.abort(new Error('All subscription quota callers cancelled'))
+    if (progress !== undefined && progress !== 'start') {
+      // A continuation may arrive just after the last provider finishes. Never start
+      // another run or return a different generation to an expired cursor.
+      const id = /^([^.]+)\.\d+\.\d+$/.exec(progress)?.[1]
+      if (!id) return this.empty(true)
+      if (this.cached?.runId === id && this.now() - this.cached.payload.generatedAtMs <= RECONNECT_MS) {
+        return this.cached.payload
       }
+      if (!this.activeRun?.hasCursor(progress)) return this.empty(true)
+      return this.activeRun.read(options)
     }
 
-    const onCallerAbort = () => releaseWaiter()
-    options.signal?.addEventListener('abort', onCallerAbort, { once: true })
+    const cached = this.cached?.payload
+    if (!options.refresh && cached && this.now() < cached.generatedAtMs + this.ttlMs) return cached
+    const run = this.activeRun ?? this.startRun()
+    return run.read(options)
+  }
 
-    try {
-      return await awaitWithSignal(run.promise, options.signal)
-    } finally {
-      options.signal?.removeEventListener('abort', onCallerAbort)
-      releaseWaiter()
+  private empty(invalidated: boolean): RuntimeSubscriptionQuotasPayload {
+    return {
+      generatedAtMs: this.now(), ttlMs: this.ttlMs, items: [],
+      ...(invalidated ? { invalidated } : {}),
     }
   }
 
   invalidate(): void {
-    this.generation += 1
     this.cached = undefined
-    this.lastFingerprintBySlot.clear()
+    this.lastBySlot.clear()
+    this.lastSuccessByKey.clear()
+    this.activeRun?.cancel(this.empty(true))
     this.activeRun = undefined
   }
 
   dispose(): void {
     this.disposed = true
-    this.generation += 1
-    this.cached = undefined
-    this.lastSuccessByKey.clear()
-    this.lastFingerprintBySlot.clear()
-    if (this.activeRun) {
-      this.activeRun.settled = true
-      this.activeRun.abortController.abort(new Error('RuntimeSubscriptionQuotaService disposed'))
-      this.activeRun = undefined
-    }
+    this.invalidate()
   }
 
-  private getOrStartRun(): ActiveProbeRun {
-    if (
-      this.activeRun &&
-      !this.activeRun.settled &&
-      !this.activeRun.abortController.signal.aborted &&
-      this.activeRun.generation === this.generation
-    ) {
-      return this.activeRun
-    }
-    const abortController = new AbortController()
-    const runGeneration = this.generation
-    let run!: ActiveProbeRun
-    const promise = this.executeProbe(abortController.signal, runGeneration)
-      .then((payload) => {
-        if (
-          !this.disposed &&
-          !abortController.signal.aborted &&
-          runGeneration === this.generation
-        ) {
-          this.cached = payload
+  private startRun(): QuotaProbeRun {
+    const slots = this.getTargets()
+      .filter((target) => typeof target.runtime.probeSubscriptionQuota === 'function')
+      .map((target): ProbeSlot => {
+        const key = target.profile ? `${target.runtime.id}:${target.profile.id}` : target.runtime.id
+        const previous = this.lastBySlot.get(key)
+        if (!previous || this.now() - previous.item.fetchedAtMs > this.staleMaxAgeMs) {
+          return { target, key }
         }
-        return payload
+        const reading = { ...previous, item: { ...previous.item, refreshing: true } }
+        return { target, key, reading }
       })
-      .finally(() => {
-        run.settled = true
-        if (this.activeRun === run) {
-          this.activeRun = undefined
-        }
-      })
-    run = {
-      promise,
-      abortController,
-      generation: runGeneration,
-      waiters: 0,
-      settled: false,
-    }
+
+    const snapshot = (): RuntimeSubscriptionQuotasPayload => ({
+      generatedAtMs: this.now(),
+      ttlMs: this.ttlMs,
+      items: collectItems(slots),
+    })
+    const run = new QuotaProbeRun(snapshot)
     this.activeRun = run
+    run.signal.addEventListener('abort', () => {
+      if (this.activeRun === run) this.activeRun = undefined
+    }, { once: true })
+
+    void this.executeProbe(run, slots).then(
+      () => {
+        if (this.activeRun !== run) return
+        const payload = snapshot()
+        this.cached = { runId: run.id, payload }
+        this.activeRun = undefined
+        run.finish(payload)
+      },
+      (error) => {
+        if (this.activeRun === run) this.activeRun = undefined
+        run.fail(error)
+      },
+    )
     return run
   }
 
-  private async executeProbe(
-    signal: AbortSignal,
-    runGeneration: number,
-  ): Promise<RuntimeSubscriptionQuotasPayload> {
-    const targets = this.getTargets().filter((t) => typeof t.runtime.probeSubscriptionQuota === 'function')
-    const rawResults = await mapWithConcurrency(
-      targets,
-      this.maxConcurrency,
-      async (target): Promise<TargetProbeResult | undefined> => {
-        if (signal.aborted) return undefined
-        try {
-          const outcome = await target.runtime.probeSubscriptionQuota?.(target.profile, { signal })
-          return outcome ? { target, outcome } : undefined
-        } catch {
-          // Unexpected probe error is isolated per-target so healthy runtimes still render.
-          return undefined
-        }
-      },
-    )
-
-    const nowMs = this.now()
-    const canPersist = !this.disposed && !signal.aborted && runGeneration === this.generation
-
-    // First pass: learn slot -> accountFingerprint mappings from fresh ok results so
-    // errors within the same or future runs match the real account fingerprint.
-    if (canPersist) {
-      for (const entry of rawResults) {
-        if (!entry || entry.outcome.status !== 'ok' || !entry.outcome.accountFingerprint) continue
-        const slotKey = makeItemKey(entry.target.runtime.id, entry.target.profile?.id)
-        this.recordSlotFingerprint(slotKey, entry.outcome.accountFingerprint)
+  private async executeProbe(run: QuotaProbeRun, slots: readonly ProbeSlot[]): Promise<void> {
+    // Probe defaults first: a runtime with many slow profiles must not starve other defaults.
+    const queue = [
+      ...slots.filter(slot => !slot.target.profile),
+      ...slots.filter(slot => slot.target.profile),
+    ]
+    let next = 0
+    let remaining = queue.length
+    const worker = async () => {
+      while (!run.signal.aborted && next < queue.length) {
+        const slot = queue[next++]!
+        const changed = await this.probeSlot(run, slot)
+        if (--remaining > 0 && changed) run.changed()
       }
     }
+    await Promise.all(Array.from({ length: Math.min(this.maxConcurrency, slots.length) }, worker))
+  }
 
-    const deduped = new Map<
-      string,
-      { readonly target: RuntimeQuotaTarget; readonly outcome: RuntimeQuotaProbeOutcome }
-    >()
-    for (const entry of rawResults) {
-      if (!entry) continue
-      const slotKey = makeItemKey(entry.target.runtime.id, entry.target.profile?.id)
-      const effectiveFingerprint =
-        entry.outcome.accountFingerprint ?? this.lastFingerprintBySlot.get(slotKey)
-      const dedupKey = makeDedupKey(
-        entry.target.runtime.id,
-        entry.target.profile?.id,
-        effectiveFingerprint,
-      )
-      const existing = deduped.get(dedupKey)
-      if (!existing) {
-        deduped.set(dedupKey, entry)
-      } else if (existing.outcome.status === 'error' && entry.outcome.status === 'ok') {
-        deduped.set(dedupKey, entry)
+  private async probeSlot(run: QuotaProbeRun, slot: ProbeSlot): Promise<boolean> {
+    const { runtime, profile } = slot.target
+    let published: RuntimeQuotaProbeOutcome | undefined
+    const record = (outcome: RuntimeQuotaProbeOutcome) => {
+      slot.reading = this.resolveReading(slot, outcome)
+      remember(this.lastBySlot, slot.key, slot.reading)
+    }
+    const onReading = (outcome: RuntimeQuotaProbeOutcome) => {
+      if (this.activeRun !== run || published) return
+      published = outcome
+      record(outcome)
+      run.changed()
+    }
+    let outcome: RuntimeQuotaProbeOutcome | undefined
+    try {
+      outcome = await runtime.probeSubscriptionQuota!(profile, { signal: run.signal, onReading })
+    } catch {
+      // Only a provider can confirm a subscription and supply a sanitized error tile.
+      // Isolate unexpected exceptions like an unconfirmed account.
+      outcome = undefined
+    }
+    if (this.activeRun !== run || published) return false
+    if (outcome) {
+      record(outcome)
+      return true
+    }
+    this.lastBySlot.delete(slot.key)
+    if (!slot.reading) return false
+    slot.reading = undefined
+    return true
+  }
+
+  private resolveReading(slot: ProbeSlot, outcome: RuntimeQuotaProbeOutcome): Reading {
+    const { runtime, profile } = slot.target
+    const fallback = `${runtime.id}::slot:${profile?.id ?? ''}`
+    const accountKey = outcome.accountFingerprint
+      ? `${runtime.id}::fp:${outcome.accountFingerprint}`
+      : outcome.status === 'error'
+        ? this.lastBySlot.get(slot.key)?.accountKey ?? fallback
+        : fallback
+    const identity = {
+      key: slot.key,
+      runtimeId: runtime.id,
+      runtimeName: runtime.displayName,
+      ...(profile ? { profileId: profile.id, profileName: profile.name } : {}),
+    }
+    if (outcome.status === 'ok') {
+      const item: RuntimeSubscriptionQuotaItem = {
+        ...identity,
+        status: 'ok',
+        ...(outcome.planName ? { planName: outcome.planName } : {}),
+        ...(outcome.credits ? { credits: outcome.credits } : {}),
+        groups: outcome.groups,
+        fetchedAtMs: outcome.fetchedAtMs,
       }
+      remember(this.lastSuccessByKey, accountKey, item)
+      return { accountKey, item }
     }
 
-    const items: RuntimeSubscriptionQuotaItem[] = []
-    for (const [dedupKey, { target, outcome }] of deduped) {
-      if (outcome.status === 'ok') {
-        const item: RuntimeSubscriptionQuotaItem = {
-          key: makeItemKey(target.runtime.id, target.profile?.id),
-          runtimeId: target.runtime.id,
-          runtimeName: target.runtime.displayName,
-          ...(target.profile ? { profileId: target.profile.id, profileName: target.profile.name } : {}),
-          ...(outcome.planName ? { planName: outcome.planName } : {}),
-          ...(outcome.credits ? { credits: outcome.credits } : {}),
+    // A sign-out (skipped slot) breaks continuity for accounts with no fingerprint.
+    const last = accountKey === fallback && this.lastBySlot.get(slot.key)?.accountKey !== fallback
+      ? undefined
+      : this.lastSuccessByKey.get(accountKey)
+    if (last && this.now() - last.fetchedAtMs <= this.staleMaxAgeMs) {
+      return {
+        accountKey,
+        item: {
+          ...identity,
           status: 'ok',
-          groups: outcome.groups,
-          fetchedAtMs: outcome.fetchedAtMs,
-        }
-        if (canPersist) {
-          this.recordSuccessSnapshot(dedupKey, item, nowMs)
-        }
-        items.push(item)
-        continue
-      }
-
-      const staleEntry = this.lastSuccessByKey.get(dedupKey)
-      if (staleEntry && nowMs - staleEntry.savedAtMs <= this.staleMaxAgeMs) {
-        items.push({
-          ...staleEntry.item,
           stale: true,
           error: outcome.error,
-        })
-      } else {
-        items.push({
-          key: makeItemKey(target.runtime.id, target.profile?.id),
-          runtimeId: target.runtime.id,
-          runtimeName: target.runtime.displayName,
-          ...(target.profile ? { profileId: target.profile.id, profileName: target.profile.name } : {}),
-          status: 'error',
-          error: outcome.error,
-          groups: [],
-          fetchedAtMs: outcome.fetchedAtMs,
-        })
+          groups: last.groups,
+          fetchedAtMs: last.fetchedAtMs,
+          ...(last.credits ? { credits: last.credits } : {}),
+          ...(last.planName ? { planName: last.planName } : {}),
+        },
       }
     }
-
     return {
-      generatedAtMs: nowMs,
-      ttlMs: this.ttlMs,
-      items,
-    }
-  }
-
-  private recordSlotFingerprint(slotKey: string, fingerprint: string): void {
-    if (this.lastFingerprintBySlot.has(slotKey)) {
-      this.lastFingerprintBySlot.delete(slotKey)
-    }
-    this.lastFingerprintBySlot.set(slotKey, fingerprint)
-    while (this.lastFingerprintBySlot.size > MAX_STALE_SNAPSHOT_ENTRIES) {
-      const oldest = this.lastFingerprintBySlot.keys().next().value
-      if (oldest === undefined) break
-      this.lastFingerprintBySlot.delete(oldest)
-    }
-  }
-
-  private recordSuccessSnapshot(
-    key: string,
-    item: RuntimeSubscriptionQuotaItem,
-    savedAtMs: number,
-  ): void {
-    if (this.lastSuccessByKey.has(key)) {
-      this.lastSuccessByKey.delete(key)
-    }
-    this.lastSuccessByKey.set(key, { item, savedAtMs })
-    while (this.lastSuccessByKey.size > MAX_STALE_SNAPSHOT_ENTRIES) {
-      const oldest = this.lastSuccessByKey.keys().next().value
-      if (oldest === undefined) break
-      this.lastSuccessByKey.delete(oldest)
+      accountKey,
+      item: { ...identity, status: 'error', error: outcome.error, groups: [], fetchedAtMs: outcome.fetchedAtMs },
     }
   }
 }

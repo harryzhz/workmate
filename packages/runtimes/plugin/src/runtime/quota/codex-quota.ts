@@ -7,6 +7,7 @@ import {
   type CodexAccountQuotaProbeOptions,
   type CodexAccountQuotaProbeResult,
 } from '@workmate/runtime-codex'
+import type { TraeQuotaTransport } from './trae-quota-transport.js'
 import type { ExternalRuntimeProfile } from '../../types.js'
 import type { ExternalRuntimeSpec } from '../config.js'
 import {
@@ -54,6 +55,7 @@ export type CodexQuotaProbeFn = (
 ) => Promise<CodexAccountQuotaProbeResult | undefined>
 
 export interface CodexQuotaProbeDeps {
+  readonly standby?: TraeQuotaTransport
   readonly probeAccountQuota?: CodexQuotaProbeFn
   readonly findBinary?: (command: string, env: NodeJS.ProcessEnv) => string | undefined
   readonly now?: () => number
@@ -416,7 +418,10 @@ export function parseTraeInternalUsage(
 export async function probeCodexFamilySubscriptionQuota(
   spec: ExternalRuntimeSpec,
   profile?: ExternalRuntimeProfile,
-  options: { readonly signal?: AbortSignal } = {},
+  options: {
+    readonly signal?: AbortSignal
+    readonly onReading?: (reading: RuntimeQuotaProbeOutcome) => void
+  } = {},
   deps: CodexQuotaProbeDeps = {},
 ): Promise<RuntimeQuotaProbeOutcome | undefined> {
   const now = deps.now ?? Date.now
@@ -442,20 +447,31 @@ export async function probeCodexFamilySubscriptionQuota(
   if (!binary) return undefined
 
   const isolated = prepareIsolatedCodexProbeEnv(spec, profile, plan, tomlResolution)
+  const parse = (result: CodexAccountQuotaProbeResult) => result.mode === 'chatgpt'
+    ? parseCodexRateLimits(spec.id, result.accountRead, result.rateLimits, now())
+    : parseTraeInternalUsage(spec.id, result.accountRead, result.internalUsage, now())
+  const launch = {
+    cwd: process.cwd(),
+    cliBin: binary,
+    args: isolated?.args ?? plan.args,
+    env: isolated?.env ?? plan.env,
+  }
+  const standby = !profile ? deps.standby : undefined
+  let reading: RuntimeQuotaProbeOutcome | undefined
   try {
     const probed = await probeAccountQuota({
-      cwd: process.cwd(),
-      cliBin: binary,
-      args: isolated?.args ?? plan.args,
-      env: isolated?.env ?? plan.env,
+      ...launch,
+      ...(standby ? { transportFactory: standby.take.bind(standby) } : {}),
+      onResult: (result) => {
+        reading = parse(result)
+        if (reading) options.onReading?.(reading)
+      },
       requestTimeoutMs: CODEX_QUOTA_TIMEOUT_MS,
       ...(options.signal ? { signal: options.signal } : {}),
     })
-    if (!probed) return undefined
-    if (probed.mode === 'chatgpt') {
-      return parseCodexRateLimits(spec.id, probed.accountRead, probed.rateLimits, now())
-    }
-    return parseTraeInternalUsage(spec.id, probed.accountRead, probed.internalUsage, now())
+    const result = reading ?? (probed ? parse(probed) : undefined)
+    if (result?.status === 'ok') standby?.prepare(launch, options.signal)
+    return result
   } catch (err) {
     if (options.signal?.aborted) throw err
     const message = err instanceof Error ? err.message : String(err)

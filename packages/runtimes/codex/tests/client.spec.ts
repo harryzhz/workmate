@@ -1371,6 +1371,35 @@ describe('CodexRuntimeClient', () => {
     await client.close()
   })
 
+  it.each([
+    [-32602, 'unknown field `excludeResetCreditDetails`', true],
+    [-32602, 'unsupported field other', false],
+    [-32602, 'invalid params', false],
+    [401, 'unauthorized', false],
+    [429, 'rate limit exceeded', false],
+  ] as const)('only retries an explicitly unsupported lightweight quota field (%s, %s)', async (code, message, retry) => {
+    const requests: unknown[] = []
+    const tx = new MockTransport((msg, transport) => {
+      if (msg.id === undefined) return
+      if (msg.method === 'account/rateLimits/read') {
+        requests.push(msg.params)
+        if (requests.length === 1) {
+          transport.emit({ id: msg.id, error: { code, message } })
+          return
+        }
+      }
+      const result = msg.method === 'account/read'
+        ? { account: { type: 'chatgpt' }, requiresOpenaiAuth: true }
+        : {}
+      transport.emit({ id: msg.id, result })
+    })
+    const pending = CodexRuntimeClient.probeAccountQuota({ cwd: '/tmp', transportFactory: () => tx })
+    if (retry) await expect(pending).resolves.toMatchObject({ mode: 'chatgpt' })
+    else await expect(pending).rejects.toBeInstanceOf(CodexQuotaProbeError)
+    expect(requests).toEqual([{ excludeResetCreditDetails: true }, ...(retry ? [{}] : [])])
+    expect(tx.closed).toBe(true)
+  })
+
   it('probeAccountQuota reads ChatGPT rateLimits, TRAE internalUsage, skips API-key mode, and cancels on AbortSignal', async () => {
     // 1. ChatGPT subscription account -> calls account/rateLimits/read and closes transport
     const chatgptTransport = new MockTransport((msg, t) => {
@@ -1394,6 +1423,8 @@ describe('CodexRuntimeClient', () => {
       cwd: '/tmp',
       transportFactory: () => chatgptTransport,
     })
+    expect(chatgptTransport.sent.find(m => m.method === 'account/rateLimits/read')?.params)
+      .toEqual({ excludeResetCreditDetails: true })
     expect(chatgptRes?.mode).toBe('chatgpt')
     expect(chatgptRes?.rateLimits).toBeDefined()
     expect(chatgptTransport.closed).toBe(true)
@@ -1436,10 +1467,13 @@ describe('CodexRuntimeClient', () => {
         })
       }
     })
+    const reported = vi.fn(() => { expect(traeTransport.closed).toBe(false) })
     const traeRes = await CodexRuntimeClient.probeAccountQuota({
       cwd: '/tmp',
       transportFactory: () => traeTransport,
+      onResult: reported,
     })
+    expect(reported).toHaveBeenCalledExactlyOnceWith(traeRes)
     expect(traeRes?.mode).toBe('trae')
     expect(traeRes?.internalUsage).toEqual({ usage: { usage_percent: 25 } })
     expect(traeTransport.closed).toBe(true)
