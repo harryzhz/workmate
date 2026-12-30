@@ -67,7 +67,9 @@ export class TraeQuotaTransport {
     const off = transport.onClose(discard)
     signal?.addEventListener('abort', discard, { once: true })
     this.idle = {
-      options, version, transport,
+      // Match the values passed at spawn, even when a caller mutates its launch plan.
+      options: { ...options, args: [...options.args], env: { ...options.env } },
+      version, transport,
       detach: () => {
         clearTimeout(timer)
         signal?.removeEventListener('abort', discard)

@@ -699,13 +699,21 @@ export class CodexRuntimeClient {
     let confirmed:
       | { readonly mode: 'chatgpt' | 'trae'; readonly accountRead: unknown; readonly method: string }
       | undefined
-    const onAbort = () => {
-      void client.close().catch(() => {})
+    const close = async () => {
+      try {
+        await client.close()
+      } catch {
+        // Cleanup must not replace the verified reading, RPC error or cancellation.
+        const warning = 'Failed to close the subscription quota process'
+        if (runtimeOptions.logger) runtimeOptions.logger(warning)
+        else process.emitWarning(warning)
+      }
     }
+    const onAbort = () => { void close() }
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
-      void client.close().catch(() => {})
+      onAbort()
     }, timeoutMs)
     timer.unref?.()
     try {
@@ -740,7 +748,7 @@ export class CodexRuntimeClient {
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      await client.close()
+      await close()
     }
   }
 
@@ -782,11 +790,12 @@ export class CodexRuntimeClient {
       return await this.request(method, { excludeResetCreditDetails: true })
     } catch (error) {
       // Only retry clients explicitly rejecting the new field, never auth or upstream errors.
-      if (
-        !(error instanceof CodexRpcError) || error.code !== -32602 ||
-        !/\bexcludeResetCreditDetails\b/i.test(error.message) ||
-        !/unknown|unexpected|unrecognized|unsupported|not supported|not allowed/i.test(error.message)
-      ) throw error
+      if (!(error instanceof CodexRpcError) || error.code !== -32602) throw error
+      const message = error.message.replace(/['"`]/g, '')
+      const rejected =
+        /\b(?:unknown|unexpected|unrecognized|unsupported)\s+(?:(?:field|param(?:eter)?|argument|option|property):?\s+)?excludeResetCreditDetails\b/i.test(message) ||
+        /\bexcludeResetCreditDetails\b\s+(?:is\s+)?(?:unsupported|not supported|not allowed)\b/i.test(message)
+      if (!rejected) throw error
       return await this.request(method, {})
     }
   }

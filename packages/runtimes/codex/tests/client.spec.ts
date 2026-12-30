@@ -1373,6 +1373,9 @@ describe('CodexRuntimeClient', () => {
 
   it.each([
     [-32602, 'unknown field `excludeResetCreditDetails`', true],
+    [-32602, 'parameter "excludeResetCreditDetails" is not supported', true],
+    [-32602, 'unknown field "other", expected "excludeResetCreditDetails"', false],
+    [-32602, 'unexpected upstream response while reading excludeResetCreditDetails', false],
     [-32602, 'unsupported field other', false],
     [-32602, 'invalid params', false],
     [401, 'unauthorized', false],
@@ -1398,6 +1401,24 @@ describe('CodexRuntimeClient', () => {
     else await expect(pending).rejects.toBeInstanceOf(CodexQuotaProbeError)
     expect(requests).toEqual([{ excludeResetCreditDetails: true }, ...(retry ? [{}] : [])])
     expect(tx.closed).toBe(true)
+  })
+
+  it('reports a cleanup failure without discarding a confirmed quota or exposing diagnostics', async () => {
+    const logger = vi.fn()
+    const tx = new MockTransport((msg, transport) => {
+      if (msg.id === undefined) return
+      const result = msg.method === 'account/read'
+        ? { account: { type: 'trae' } }
+        : { usage: { usage_percent: 25 } }
+      transport.emit({ id: msg.id, result })
+    })
+    const close = vi.spyOn(tx, 'close').mockRejectedValue(new Error('private details'))
+    await expect(CodexRuntimeClient.probeAccountQuota({
+      cwd: process.cwd(), transportFactory: () => tx, logger,
+    })).resolves.toMatchObject({ mode: 'trae', internalUsage: { usage: { usage_percent: 25 } } })
+    expect(close).toHaveBeenCalledOnce()
+    expect(logger).toHaveBeenCalledOnce()
+    expect(logger.mock.calls.flat().join(' ')).not.toContain('private details')
   })
 
   it('probeAccountQuota reads ChatGPT rateLimits, TRAE internalUsage, skips API-key mode, and cancels on AbortSignal', async () => {

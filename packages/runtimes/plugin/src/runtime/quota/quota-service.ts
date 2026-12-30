@@ -254,15 +254,15 @@ export class RuntimeSubscriptionQuotaService {
         groups: outcome.groups,
         fetchedAtMs: outcome.fetchedAtMs,
       }
-      remember(this.lastSuccessByKey, accountKey, item)
+      if (outcome.accountFingerprint) remember(this.lastSuccessByKey, accountKey, item)
       return { accountKey, item }
     }
 
-    // A sign-out (skipped slot) breaks continuity for accounts with no fingerprint.
-    const last = accountKey === fallback && this.lastBySlot.get(slot.key)?.accountKey !== fallback
-      ? undefined
+    // Without a fingerprint only the slot's uninterrupted reading is safe to reuse.
+    const last = accountKey === fallback
+      ? this.lastBySlot.get(slot.key)?.item
       : this.lastSuccessByKey.get(accountKey)
-    if (last && this.now() - last.fetchedAtMs <= this.staleMaxAgeMs) {
+    if (last?.status === 'ok' && this.now() - last.fetchedAtMs <= this.staleMaxAgeMs) {
       return {
         accountKey,
         item: {

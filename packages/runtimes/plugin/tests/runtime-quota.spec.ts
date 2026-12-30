@@ -1559,6 +1559,7 @@ describe('RuntimeSubscriptionQuotaService (cache, singleflight, dedup, stale, co
     phase++
     const after = await svc.list({ refresh: true })
     expect(after.items).toMatchObject([{ key: 'one', status: 'error', groups: [] }])
+    expect((await svc.list({ refresh: true })).items).toEqual(after.items)
     svc.dispose()
   })
 

@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { CodexTransportFactoryOptions, JsonRpcTransport } from '@workmate/runtime-codex'
+import { CodexRuntimeClient, type CodexTransportFactoryOptions, type JsonRpcTransport } from '@workmate/runtime-codex'
+import { createCodexRuntime } from '../src/runtime/codex-runtime.js'
 import { BUILTIN_RUNTIMES } from '../src/runtime/config.js'
 import { TraeQuotaTransport } from '../src/runtime/quota/trae-quota-transport.js'
 
@@ -32,6 +33,7 @@ function setup() {
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
@@ -61,7 +63,7 @@ it('prepares one process without sending any RPC, then transfers ownership exact
 
 it('rejects a changed launch environment, config or account file and discards exited processes', async () => {
   const { standby, spawn, options } = setup()
-  for (const file of ['auth.json', 'traecli.toml']) {
+  for (const file of ['auth.json', 'traecli.toml', 'test-cli']) {
     standby.prepare(options)
     const original = spawn.mock.results.at(-1)!.value
     writeFileSync(join(options.cwd, file), '{}')
@@ -95,4 +97,52 @@ it('cleans up on abort, expiry and disposal and reports optional warmup failures
   standby.prepare(options)
   expect(warn).toHaveBeenCalledOnce()
   expect(warn.mock.calls.flat().join(' ')).not.toContain('private')
+})
+
+it('compares the original launch arguments and environment even if their source changes in place', () => {
+  const { standby, spawn, options } = setup()
+  const args = ['app-server']
+  const launch = { ...options, args }
+  standby.prepare(launch)
+  const first = spawn.mock.results.at(-1)!.value
+  args.push('--different')
+  expect(standby.take(launch)).not.toBe(first)
+  expect(first.close).toHaveBeenCalledOnce()
+  standby.prepare(launch)
+  const second = spawn.mock.results.at(-1)!.value
+  launch.env.ACTIVE_PROFILE = 'changed'
+  expect(standby.take(launch)).not.toBe(second)
+  expect(second.close).toHaveBeenCalledOnce()
+})
+
+it('preserves model discovery and a successful reading when the optional standby cannot start', async () => {
+  const { standby, spawn, options, warn } = setup()
+  spawn.mockImplementation(() => { throw new Error('private details') })
+  vi.spyOn(TraeQuotaTransport, 'forBuiltin').mockReturnValue(standby)
+  vi.spyOn(CodexRuntimeClient, 'probeModels').mockResolvedValue([
+    { id: 'model', name: 'Model', supportedReasoningEfforts: [] },
+  ])
+  vi.spyOn(CodexRuntimeClient, 'probeAccountQuota').mockResolvedValue({
+    mode: 'trae', accountRead: { account: { type: 'trae' } }, internalUsage: { usage: { usage_percent: 25 } },
+  })
+  const runtime = createCodexRuntime({
+    ...BUILTIN_RUNTIMES.find(s => s.id === 'trae')!,
+    command: process.execPath, commandCandidates: [process.execPath], env: options.env,
+  })
+  await expect(runtime.probeModels()).resolves.toMatchObject([{ id: 'model' }])
+  await expect(runtime.probeSubscriptionQuota!()).resolves.toMatchObject({ status: 'ok' })
+  expect(warn).toHaveBeenCalledTimes(2)
+  expect(warn.mock.calls.flat().join(' ')).not.toContain('private details')
+})
+
+it('reports a failed standby close once and releases the idle slot', async () => {
+  const { standby, spawn, options, warn } = setup()
+  standby.prepare(options)
+  const tx = spawn.mock.results[0]!.value
+  tx.close.mockRejectedValueOnce(new Error('private details'))
+  await standby.dispose()
+  expect(warn).toHaveBeenCalledOnce()
+  expect(warn.mock.calls.flat().join(' ')).not.toContain('private details')
+  expect(standby.take(options)).not.toBe(tx)
+  expect(tx.close).toHaveBeenCalledOnce()
 })
