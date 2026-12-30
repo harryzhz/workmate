@@ -47,6 +47,7 @@ import { THREAD_PARTICIPATION_MIGRATION } from './044-thread-participation.js'
 import { TOPIC_LIFECYCLE_MIGRATION } from './046-topic-lifecycle.js'
 import { TOPIC_OBLIGATIONS_MIGRATION } from './047-topic-obligations.js'
 import { TOPIC_ADMISSIONS_MIGRATION } from './049-topic-admissions.js'
+import { TOPIC_DELIVERED_SOURCES_MIGRATION } from './050-topic-delivered-sources.js'
 
 export type { SqlMigration }
 export {
@@ -95,6 +96,7 @@ export {
   TOPIC_OBLIGATIONS_MIGRATION,
   APPS_MESSAGE_ORIGIN_MIGRATION,
   TOPIC_ADMISSIONS_MIGRATION,
+  TOPIC_DELIVERED_SOURCES_MIGRATION,
 }
 
 export const ALL_MIGRATIONS: readonly SqlMigration[] = [
@@ -143,6 +145,7 @@ export const ALL_MIGRATIONS: readonly SqlMigration[] = [
   TOPIC_OBLIGATIONS_MIGRATION,
   APPS_MESSAGE_ORIGIN_MIGRATION,
   TOPIC_ADMISSIONS_MIGRATION,
+  TOPIC_DELIVERED_SOURCES_MIGRATION,
 ]
 
 export const ENTITY_TABLE_NAMES = [
@@ -168,6 +171,7 @@ export const ENTITY_TABLE_NAMES = [
   'topic_reminder_links',
   'topic_handoffs',
   'topic_admissions',
+  'topic_delivered_sources',
   'chat_topic_boards',
   'chat_topic_board_pins',
   'outbound_card_contents',

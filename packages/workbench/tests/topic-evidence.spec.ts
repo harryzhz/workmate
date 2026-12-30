@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
+import { deliveredMessageIds, rememberDeliveredSources } from '../src/storage/topic-admissions.js'
 import { BridgeDatabase } from '../src/storage/database.js'
 import { ALL_MIGRATIONS } from '../src/storage/migrations/index.js'
 
@@ -54,7 +55,7 @@ describe('topic lifecycle evidence', () => {
     original.close()
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(49)
+      expect(upgraded.getStats().schemaVersion).toBe(50)
       expect(upgraded.prepare('SELECT * FROM chat_topics').get()).toMatchObject({
         task_outcome: null, task_source_id: null, task_source_at_ms: null, status: 'active', updated_at_ms: 2,
       })
@@ -63,7 +64,7 @@ describe('topic lifecycle evidence', () => {
     try { expect(old.prepare('SELECT status FROM chat_topics').get()?.status).toBe('active') } finally { old.close() }
   })
 
-  it.each([46, 47])('upgrades a v%s store without changing the winning receipt', version => {
+  it.each([46, 47, 49])('upgrades a v%s store without changing the winning receipt', version => {
     const dir = mkdtempSync(join(tmpdir(), 'task-upgrade-'))
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
     const file = join(dir, 'prior.db')
@@ -83,6 +84,7 @@ describe('topic lifecycle evidence', () => {
       })
       expect(upgraded.getStats().tableCounts.topic_handoffs).toBe(0)
       expect(upgraded.getStats().tableCounts.topic_admissions).toBe(0)
+      expect(upgraded.getStats().tableCounts.topic_delivered_sources).toBe(0)
       expect(upgraded.integrityCheck().ok).toBe(true)
     } finally { upgraded.close() }
   })
@@ -91,27 +93,39 @@ describe('topic lifecycle evidence', () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-upgrade-'))
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
     const file = join(dir, 'prior.db')
-    const previous = ALL_MIGRATIONS.filter(m => m.version <= 44)
-    const v45 = ALL_MIGRATIONS.find(m => m.version === 45 && !m.name.endsWith('_topic_lifecycle')) ?? {
-      version: 45, name: '045_independent', sql: 'CREATE TABLE unrelated_data (id INTEGER PRIMARY KEY)',
-    }
-    const migrations = [...previous, v45]
-    if (version === 48) {
-      migrations.push(...ALL_MIGRATIONS.filter(m => m.version === 46 || m.version === 47))
-      migrations.push(ALL_MIGRATIONS.find(m => m.version === 48 && !m.name.endsWith('_topic_admissions')) ?? {
-        version: 48, name: '048_independent', sql: 'CREATE TABLE other_data (id INTEGER PRIMARY KEY)',
-      })
-    }
+    // Apps could be installed before any of the topic migrations.
+    const migrations = ALL_MIGRATIONS.filter(m => m.version <= version && m.version !== 46 && m.version !== 47)
     const original = new BridgeDatabase(file, { migrations })
     const history = original.listAppliedMigrations()
     original.close()
 
     const upgraded = new BridgeDatabase(file)
     try {
-      expect(upgraded.getStats().schemaVersion).toBe(49)
-      expect(upgraded.listAppliedMigrations().filter(m => m.version <= version)).toEqual(history)
+      expect(upgraded.getStats().schemaVersion).toBe(50)
+      const previous = new Set(history.map(m => m.version))
+      expect(upgraded.listAppliedMigrations().filter(m => previous.has(m.version))).toEqual(history)
       expect(upgraded.integrityCheck().ok).toBe(true)
     } finally { upgraded.close() }
+  })
+
+  it('bounds credited inputs by topic and distinguishes applications and receiving bots', () => {
+    const { db, topic } = fixture()
+    const key = topic('root')
+    const other = topic('root', 'another')
+    const peer = { botId: 'peer', larkAppId: 'app', messageId: 'shared' }
+    const input = Array.from({ length: 520 }, (_, i) => ({ ...peer, messageId: 'input-' + i }))
+    const before = deliveredMessageIds(db, key, peer)
+    db.transaction(() => {
+      rememberDeliveredSources(db, other, [peer])
+      rememberDeliveredSources(db, key, [...input, input.at(-1)!])
+    })
+    expect(before.size).toBe(0)
+    expect(deliveredMessageIds(db, key, peer)).toEqual(new Set(input.slice(-512).map(msg => msg.messageId)))
+    expect(deliveredMessageIds(db, key, { ...peer, botId: 'other' }).size).toBe(0)
+    expect(deliveredMessageIds(db, key, { ...peer, larkAppId: 'other' }).size).toBe(0)
+    db.prepare('DELETE FROM chat_topics WHERE chat_id = ?').run(key.chatId)
+    expect(db.getStats().tableCounts.topic_delivered_sources).toBe(1)
+    expect(deliveredMessageIds(db, other, peer)).toEqual(new Set([peer.messageId]))
   })
 
   it('resolves only live work in the original chat, with one result per canonical topic', async () => {

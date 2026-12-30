@@ -1,7 +1,7 @@
-import { sourceTime } from './topic-admissions.js'
+import { captureAdmissions, isLater, rememberDeliveredSources, sourceTime } from './topic-admissions.js'
 import type { ExecutionResult } from '../topics/topic-execution.js'
 import type { TaskOutcome } from '../topics/topic-lifecycle.js'
-import { isTopicStatus, stripCapabilityLinks, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
+import { isTopicStatus, stripCapabilityLinks, type InboundLarkMessage, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
 import { boardText } from '../topics/topic-board-privacy.js'
 import type { BridgeDatabase } from './database.js'
 
@@ -197,6 +197,21 @@ export class TopicRepo {
       WHERE chat_id = ? AND topic_anchor = ? AND closed_at_ms IS NULL`).run(key.chatId, key.topicAnchor)
   }
 
+  /** Called before an abandoned row cascades away, even after the service has stopped. */
+  interruptAdmission(id: string): void {
+    const [admission] = captureAdmissions(this.db, [{ id }])
+    if (!admission) return
+    const topic = this.getTopic(admission.chatId, admission.topicAnchor)
+    if (!topic || (topic.status === 'done' && topic.statusReason !== 'auto_done')) return
+    const last = this.taskEvidence(topic)
+    if (isLater(last?.position, admission)) return
+    this.recordTaskOutcome(topic, last?.followUpError ? 'failed' : 'interrupted', {
+      source: { messageId: admission.messageId, createTimeMs: admission.sourceTime ?? undefined },
+      sessionId: admission.sessionId ?? undefined,
+      position: admission,
+    })
+  }
+
   recordTaskOutcome(
     key: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>,
     outcome: TaskOutcome | null,
@@ -357,6 +372,14 @@ export class TopicRepo {
       )
       .get(rootMessageId, botId, reactionId) as { found?: number } | undefined
     return Boolean(hit?.found)
+  }
+
+  creditReply(input: UpsertChatTopicInput, sources: readonly InboundLarkMessage[]): ChatTopicRecord | undefined {
+    return this.db.transaction(() => {
+      const saved = this.upsertTopic(input)
+      if (saved && sources.length) rememberDeliveredSources(this.db, saved, sources)
+      return saved
+    })
   }
 
   upsertTopic(input: UpsertChatTopicInput): ChatTopicRecord | undefined {

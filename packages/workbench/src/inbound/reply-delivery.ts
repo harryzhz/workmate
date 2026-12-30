@@ -36,6 +36,7 @@ import {
   deriveInitialCollabTaskTitle,
   resolveCanonicalTaskAnchor,
 } from '../storage/collab-task-repo.js'
+import { latestMember } from '../storage/topic-admissions.js'
 import { canAutoResumePendingTurn } from '../turn-recovery.js'
 import { TurnAbortedError } from '../turn-runner.js'
 import type { LarkPendingTurn } from '../types.js'
@@ -1728,14 +1729,16 @@ export class TurnReplyDelivery {
     // Keep the transport, route aliases and handoff on the original recipient. Only the
     // topic ledger follows a live sibling, rechecked after the send in case of recall.
     const target = collabMeta?.execution
-    const source = target && collabMeta.batchItems
-      ? this.registry.liveTopicMembers(target, collabMeta.batchItems).at(-1) : undefined
+    const members = target && collabMeta.batchItems
+      ? this.registry.liveTopicMembers(target, collabMeta.batchItems) : undefined
+    const source = members && latestMember(members, item => item.activeTurn.topicExecution?.position)
     if (target && collabMeta.batchItems && !source) return result
     const alternate = source && source.msg !== msg ? source : undefined
     await this.host.topics
       ?.recordReplyDelivery({
         bot,
         msg: alternate?.msg ?? msg,
+        creditedSources: members?.flatMap(item => item.activeTurn.topicExecution?.currentSources?.() ?? [item.msg]),
         sessionMode: decision.sessionMode,
         replyMode: decision.replyMode,
         routeKey,

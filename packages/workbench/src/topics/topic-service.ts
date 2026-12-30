@@ -27,7 +27,8 @@ import { readTopicWork, type TopicKey } from '../storage/topic-evidence.js'
 import { receiveHandoff, refuseLocalHandoff } from '../storage/topic-handoffs.js'
 import { TopicExecutions, type ExecutionResult, type ExecutionReaction, type TopicExecution } from './topic-execution.js'
 import {
-  admitTurn, captureAdmissions, findAdmission, isLater, releaseAdmission, remainsPending, type TopicAdmission,
+  admitTurn, captureAdmissions, deliveredMessageIds, findAdmission, isLater, latestMember,
+  releaseAdmission, remainsPending, type TopicAdmission,
 } from '../storage/topic-admissions.js'
 import type { LarkPendingTurn } from '../types.js'
 import type { LarkBridgeStore } from '../store.js'
@@ -94,6 +95,7 @@ export interface TopicExecutingTurnLike {
 }
 
 interface TopicDelivery {
+  readonly creditedSources?: readonly InboundLarkMessage[]
   readonly bot: LarkBotConfig
   readonly msg: InboundLarkMessage
   readonly sessionMode?: GroupSessionMode
@@ -530,15 +532,17 @@ export class TopicService {
     // Freeze the replay boundary at admission. A recall can change the surviving
     // batch member, while a subsequent failure must not revoke an accepted retry.
     const { isReplay, followUpError } = this.admissionEvidence(existing)
+    const credits = input.recovery && existing ? deliveredMessageIds(this.host.store.db, topic, msg) : undefined
+    const admission = (candidate: InboundLarkMessage) => findAdmission(restored, topic, candidate)
     const eligible = (candidate: InboundLarkMessage) =>
       !isStaleTopicMessage(existing, candidate) &&
       !(candidate.senderType === 'bot' && candidate.threadId && existing?.threadId && candidate.threadId !== existing.threadId) &&
-      (!isReplay(candidate) || !!findAdmission(restored, topic, candidate))
+      (!!admission(candidate) || (!credits?.has(candidate.messageId) && !isReplay(candidate)))
     const batch = input.recoverySources
     const sources = batch && (() => batch().filter(candidate =>
       sameTopicSource(msg, candidate, anchor, input.replyMode) && eligible(candidate),
     ))
-    const currentSource = sources && (() => sources().at(-1))
+    const currentSource = sources && (() => latestMember(sources(), admission))
     const autoDone = existing?.status === 'done' && existing.statusReason === 'auto_done'
     const cannotReopen = existing?.status === 'done' && !autoDone && (input.recovery || msg.senderType !== 'user')
     const source = currentSource ? currentSource() : msg
@@ -566,7 +570,7 @@ export class TopicService {
       return this.finishTask(topic, result)
     }, {
       currentSource, reservation: input.reservation, source, sources, sessionId: input.sessionId,
-      admission: candidate => findAdmission(restored, topic, candidate) ?? fallback,
+      admission: candidate => admission(candidate) ?? fallback,
       superseded: position => isLater(topicRepo.taskEvidence(topic)?.position, position),
       onRefused: local ? () => refuseLocalHandoff(db, topic, source) : undefined,
     })
@@ -768,7 +772,7 @@ export class TopicService {
       msg.senderType === 'user' ? input.senderName : input.originHumanName
     const nowMs = Date.now()
 
-    let saved = this.host.store.topicRepo.upsertTopic({
+    let saved = repo.creditReply({
       chatId: msg.chatId,
       topicAnchor: existing?.topicAnchor ?? anchorInfo.topicAnchor,
       // A reply receipt can name the last quoted message. Never move a managed reaction off its root.
@@ -784,7 +788,7 @@ export class TopicService {
       ...(!superseded ? { lastActorBotId: bot.id, lastActorName: bot.name } : {}),
       incrementTurnCount: true,
       nowMs,
-    })
+    }, sent ? input.creditedSources ?? input.execution?.currentSources?.() ?? [msg] : [])
     if (!saved) return undefined
     if (existing && ownerBotId && saved.ownerBotId !== ownerBotId) {
       saved =

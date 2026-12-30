@@ -6,7 +6,11 @@ import type { TopicKey } from '../storage/topic-evidence.js'
 export type ExecutionReaction = 'active' | 'done' | null
 export type ExecutionOutcome = Exclude<TaskOutcome, 'manual_reopen' | 'running'> | 'joined' | 'stopped'
 
-export type TaskSource = Pick<InboundLarkMessage, 'messageId' | 'createTimeMs' | 'createTimeEstimated'>
+export interface TaskSource {
+  readonly messageId: string
+  readonly createTimeMs?: number
+  readonly createTimeEstimated?: boolean
+}
 
 export interface ExecutionResult {
   readonly position?: ExecutionOrder
@@ -21,6 +25,8 @@ export interface TopicExecution {
   readonly topic: TopicKey
   /** A recovered batch can lose individual sources while a send is in flight. */
   readonly currentSource?: () => InboundLarkMessage | undefined
+  readonly currentSources?: () => readonly InboundLarkMessage[]
+  readonly position?: ExecutionOrder
   outcome: ExecutionOutcome
   sessionId?: string
   readonly hasSuccessor?: () => boolean
@@ -83,6 +89,8 @@ export class TopicExecutions {
       topic,
       sessionId: options.sessionId,
       currentSource,
+      currentSources: sources,
+      get position() { return options.admission(currentSource?.() ?? options.source) },
       outcome: reservation ? 'joined' : 'stopped',
       hasSuccessor: () => !!slot?.taken,
       claimReceipt: () => {

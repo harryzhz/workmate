@@ -205,7 +205,7 @@ export class TurnRecoveryCoordinator {
     }
 
     for (const record of nonRecoverable) {
-      this.host.store.deletePendingTurn(record.id)
+      this.host.store.deletePendingTurn(record.id, 'interrupted')
     }
 
     const recoverableWithCot = recoverable.filter(
@@ -319,7 +319,7 @@ export class TurnRecoveryCoordinator {
     }
     const cleanupTasks: Array<Promise<unknown>> = []
     for (const member of survivingMembers) {
-      this.host.store.deletePendingTurn(member.id)
+      this.host.store.deletePendingTurn(member.id, 'interrupted')
       const needsRemoteCleanup = Boolean(
         member.reactionId || (member.cotId && member.cotMessageId),
       )
@@ -383,7 +383,7 @@ export class TurnRecoveryCoordinator {
     disabledScope: 'bot' | 'group',
   ): Promise<number> {
     for (const member of survivingMembers) {
-      this.host.store.deletePendingTurn(member.id)
+      this.host.store.deletePendingTurn(member.id, 'interrupted')
       if (member.reactionId) {
         await transport.removeReaction(member.messageId, member.reactionId).catch(() => {})
       }
@@ -802,7 +802,7 @@ export class TurnRecoveryCoordinator {
           continue
         }
       }
-      this.host.store.deletePendingTurn(followup.id)
+      this.host.store.deletePendingTurn(followup.id, 'interrupted')
       await this.notifyInterrupted(transport, followup, followup.intermediateSentCount ?? 0, '本轮执行因服务重启中断',
         notice => closePendingTurnOrphanCot(transport, followup, 'error', notice))
       if (followup.interruptKind === 'hot_reload') {
@@ -995,7 +995,7 @@ export class TurnRecoveryCoordinator {
   ): Promise<void> {
     const item = remaining.at(-1)!
     for (const member of remaining) {
-      this.host.store.deletePendingTurn(member.id)
+      this.host.store.deletePendingTurn(member.id, 'interrupted')
     }
     await this.notifyInterrupted(transport, item, totalSentIntermediates, '本轮执行因服务重启中断', async notice => {
       await Promise.all(remaining.map(member => closePendingTurnOrphanCot(transport, member, 'error', notice)))

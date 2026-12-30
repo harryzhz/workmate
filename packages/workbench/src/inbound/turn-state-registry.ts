@@ -1100,7 +1100,7 @@ export class TurnStateRegistry {
       const scope = this.getDisabledScope(pending.botId, chatType, pending.chatId)
       if (!scope) continue
       cancelled += 1
-      this.host.store.deletePendingTurn(pending.id)
+      this.host.store.deletePendingTurn(pending.id, 'interrupted')
       if (pending.reactionId && transport) {
         void transport.removeReaction(pending.messageId, pending.reactionId).catch(() => {})
       }

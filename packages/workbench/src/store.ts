@@ -962,7 +962,7 @@ export class LarkBridgeStore {
     return this.runtimeRepo.pendingAppsSourceRecalled(id)
   }
 
-  deletePendingTurn(id: string): boolean {
+  deletePendingTurn(id: string, outcome?: 'interrupted'): boolean {
     if (this.recallWrites.previews.withdrawn(id)) {
       this.recallWrites.previews.flush()
       return false
@@ -971,7 +971,14 @@ export class LarkBridgeStore {
       this.recallWrites.pending_turns.flush()
       return false
     }
-    const deleted = this.changeTopicWork({ turnId: id }, () => this.runtimeRepo.deletePendingTurn(id))
+    const remove = () => this.runtimeRepo.deletePendingTurn(id)
+    const deleted = this.changeTopicWork({ turnId: id }, () => {
+      if (outcome !== 'interrupted') return remove()
+      return this.db.transaction(() => {
+        this.topicRepo.interruptAdmission(id)
+        return remove()
+      })
+    })
     this.recallWrites.previews.forget(id)
     return deleted
   }

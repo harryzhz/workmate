@@ -8,8 +8,9 @@ import {
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { InboundPipeline, type InboundPipelineHost } from '../src/inbound-pipeline.js'
 import { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
+import { TurnRecoveryCoordinator, type ReplayTurnRunner } from '../src/inbound/recovery-coordinator.js'
 import { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
-import { TurnStateRegistry } from '../src/inbound/turn-state-registry.js'
+import { TurnStateRegistry, type QueuedWorkerTurnItem, type RecoveryRunContext } from '../src/inbound/turn-state-registry.js'
 import { InboundMediaCache } from '../src/media-intake.js'
 import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js'
 import { reconcileTopicHistory } from '../src/storage/topic-evidence.js'
@@ -17,6 +18,9 @@ import { LarkBridgeStore } from '../src/store.js'
 import { taskPage } from '../src/topics/task-service.js'
 import { TopicBoardViewerService } from '../src/topics/topic-board-viewer.js'
 import { TopicService } from '../src/topics/topic-service.js'
+import {
+  MAX_AUTO_RESUME_AGE_MS, MAX_AUTO_RESUME_ATTEMPTS, MAX_AUTO_RESUME_TOTAL_AGE_MS, MAX_GRACEFUL_AUTO_RESUME_ATTEMPTS,
+} from '../src/turn-recovery.js'
 import type { LarkPendingTurn } from '../src/types.js'
 
 const bot = LarkBotConfigSchema.parse({
@@ -38,10 +42,11 @@ const survivor = { ...first, pendingHandoff: handoff('有效请求') }
 
 function recoveryHost(
   store: LarkBridgeStore, transport: LarkBotTransport,
-  messages: string[] = ['最终答复'], beforeRead?: () => Promise<void>,
+  messages: string[] | null = ['最终答复'], beforeRead?: () => Promise<void>,
 ) {
   const read = async () => {
     await beforeRead?.()
+    if (messages === null) return { events: [{ type: 'turn/start', data: { turn: 1 } }] }
     return { events: [
       { type: 'turn/start', data: { turn: 1 } },
       ...messages.map(text => ({ type: 'assistant/message', data: {
@@ -508,9 +513,9 @@ function restartScenario() {
   }))
   const transport = { sendReply, getCachedUserName: () => 'Demo', removeReaction: vi.fn() } as unknown as LarkBotTransport
 
-  function open() {
+  function open(finished = true) {
     const store = new LarkBridgeStore(dir)
-    const { topics, host } = recoveryHost(store, transport)
+    const { topics, host } = recoveryHost(store, transport, finished ? undefined : null)
     const registry = new TurnStateRegistry(host)
     const delivery = new TurnReplyDelivery(host, registry, new InboundPayloadHydrator(host))
     return { store, topics, host, registry, delivery, close: () => { topics.dispose(); store.close() } }
@@ -526,56 +531,71 @@ function restartScenario() {
     live.store.upsertGroup({ botId: id, chatId: scope.chatId, enabled: true })
   }
 
-  function admit(id: 'alpha' | 'beta', startedAtMs: number, createTimeMs = startedAtMs) {
+  // Registration waits for the initial reaction, so two admissions can register in reverse.
+  function prepare(
+    id: 'alpha' | 'beta', startedAtMs: number, overrides: Partial<InboundLarkMessage> = {}, recovery?: RecoveryRunContext,
+  ) {
     const { store, topics, registry, delivery } = live
     const actor = store.getBot(id)!
     const message = {
-      ...msg('om_turn_' + id), botId: id, larkAppId: actor.larkAppId, createTimeMs,
-      rawContent: '{}', mentions: [], msgType: 'text' as const,
+      ...msg('om_turn_' + id), botId: id, larkAppId: actor.larkAppId, createTimeMs: startedAtMs,
+      rawContent: '{}', mentions: [], msgType: 'text' as const, ...overrides,
     }
     const routeKey = [actor.larkAppId, scope.chatId, scope.rootId].join(':')
     const sessionId = 'session-' + id
-    const traceId = 'trace-' + id
+    const traceId = 'trace-' + id + '-' + message.messageId
+    const sources = recovery?.batchSourceMsgs
     const execution = topics.beginExecution({
       msg: message, startedAtMs, routeKey, sessionMode: 'thread', replyMode: 'new-topic',
+      recovery: !!recovery, admissions: recovery?.admissions,
+      recoverySources: sources && (() => sources),
     })!
     expect(execution.isLive()).toBe(true)
-    const cancelController = new AbortController()
-    const activeTurn = registry.registerActiveTurn({
-      traceId, botId: id, chatId: scope.chatId, messageId: message.messageId, routeKey, trigger: 'mention',
-      allowSilentEmptyReply: false, startedAtMs, transport, inboundMsg: message, replyMode: 'new-topic',
-      cancelController, intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
-    })
-    activeTurn.topicExecution = execution
-    activeTurn.sessionId = execution.sessionId = sessionId
-    activeTurn.targetTurn = 1
-    registry.persistActiveTurn(activeTurn)
-    const pending = store.listPendingTurns().find(row => row.id === activeTurn.id)!
-    expect(pending).toMatchObject({ sessionId, targetTurn: 1 })
-
-    async function reply(rejected = false) {
-      if (rejected) sendReply.mockImplementationOnce(async input => {
-        input.onAttemptState?.('rejected')
-        throw new Error('delivery rejected')
-      })
-      const decision: AgentDecision = {
-        action: 'agent', trigger: 'mention', routeKey, workingDir: dir, workspaceName: 'test', agentPreset: 'standard',
-        sessionMode: 'thread', replyMode: 'new-topic', useCard: false, cotEnabled: false, cotToolResultEnabled: true,
-        sendIntermediateMessages: false, allowSilentEmptyReply: false, autoCloseAfterCompletion: false,
-        turnReminders: [], userText: message.text, promptText: message.text,
-      }
-      const acquired = { sessionId, isNew: true, disposeAfter: false, agent: { session: { id: sessionId } } }
-      await delivery.settleBatchReply({
-        bot: actor, transport, groupConfig: undefined, acquired: acquired as unknown as AcquiredAgent,
-        effectiveDecision: decision, startedMs: startedAtMs, replyText: '已处理',
-        batchItems: [{ msg: message, decision, activeTurn, cancelController, mediaCache: new InboundMediaCache(), traceId }],
-      })
-      expect(execution.outcome).toBe(rejected ? 'failed' : 'delivered')
-      await execution.finish()
-      expect(store.hasPendingTurn(activeTurn.id)).toBe(false)
-      expect(deliveryEvents(sessionId)).toEqual([rejected ? 'error' : 'reply'])
+    const decision: AgentDecision = {
+      action: 'agent', trigger: 'mention', routeKey, workingDir: dir, workspaceName: 'test', agentPreset: 'standard',
+      sessionMode: 'thread', replyMode: 'new-topic', useCard: false, cotEnabled: false, cotToolResultEnabled: true,
+      sendIntermediateMessages: false, allowSilentEmptyReply: false, autoCloseAfterCompletion: false,
+      turnReminders: [], userText: message.text, promptText: message.text,
     }
-    return { message, sessionId, activeTurn, pending, reply }
+    return function register() {
+      const cancelController = new AbortController()
+      const activeTurn = registry.registerActiveTurn({
+        id: recovery?.pendingTurnId, traceId, botId: id, chatId: scope.chatId, messageId: message.messageId, routeKey, trigger: 'mention',
+        allowSilentEmptyReply: false, startedAtMs, transport, inboundMsg: message, replyMode: 'new-topic',
+        cancelController, intermediateSentCount: 0, recoveryAttempts: 0, gracefulRecoveryAttempts: 0,
+      })
+      activeTurn.topicExecution = execution
+      activeTurn.sessionId = execution.sessionId = sessionId
+      activeTurn.targetTurn = 1
+      registry.persistActiveTurn(activeTurn)
+      const pending = store.listPendingTurns().find(row => row.id === activeTurn.id)!
+      expect(pending).toMatchObject({ sessionId, targetTurn: 1 })
+      const item = { msg: message, decision, activeTurn, cancelController, mediaCache: new InboundMediaCache(), traceId }
+
+      async function reply(rejected = false, peers: QueuedWorkerTurnItem[] = []) {
+        if (rejected) sendReply.mockImplementationOnce(async input => {
+          input.onAttemptState?.('rejected')
+          throw new Error('delivery rejected')
+        })
+        const acquired = { sessionId, isNew: true, disposeAfter: false, agent: { session: { id: sessionId } } }
+        const batchItems = [...peers, item]
+        await delivery.settleBatchReply({
+          bot: actor, transport, groupConfig: undefined, acquired: acquired as unknown as AcquiredAgent,
+          effectiveDecision: decision, startedMs: startedAtMs, replyText: '已处理', batchItems,
+        })
+        for (const { activeTurn: member } of batchItems) {
+          expect(member.topicExecution!.outcome).toBe(rejected ? 'failed' : 'delivered')
+          await member.topicExecution!.finish()
+          expect(store.hasPendingTurn(member.id)).toBe(false)
+        }
+        expect(deliveryEvents(sessionId)).toEqual([rejected ? 'error' : 'reply'])
+      }
+      return { message, sessionId, activeTurn, pending, reply, item }
+    }
+  }
+
+  function admit(id: 'alpha' | 'beta', startedAtMs: number, createTimeMs = startedAtMs) {
+    return prepare(id, startedAtMs, { createTimeMs })()
   }
 
   function deliveryEvents(id: string) {
@@ -597,25 +617,30 @@ function restartScenario() {
     return marker!
   }
 
-  function reopen() {
+  function reopen(finished = true) {
     live.close()
-    live = open()
+    live = open(finished)
     reconcileTopicHistory(live.store.db)
   }
 
   async function replay(pending: LarkPendingTurn) {
     live.store.upsertPendingTurn(pending)
     reopen()
-    const { store, host } = live
+    const { store, host, topics } = live
+    expect(topics.captureAdmissions(store.listPendingTurns())).toEqual([])
+    sendReply.mockClear()
     await new InboundPipeline(host).recoverStalePendingTurns(pending.botId)
+    expect(sendReply).toHaveBeenCalledOnce()
     expect(store.listPendingTurns()).toEqual([])
+    expect(store.getStorageStats().tableCounts.topic_admissions).toBe(0)
     sendReply.mockClear()
     expect(await new InboundPipeline(host).recoverStalePendingTurns(pending.botId)).toBe(0)
     expect(sendReply).not.toHaveBeenCalled()
   }
 
   async function complete(turn: ReturnType<typeof admit>, mode: DeliveryMode, options: {
-    onSend?: () => void
+    onSend?: (pipeline: InboundPipeline) => void | Promise<void>
+    peer?: QueuedWorkerTurnItem
     reject?: boolean
   } = {}) {
     if (mode === 'interrupted') {
@@ -628,7 +653,9 @@ function restartScenario() {
     }
     if (mode !== 'live') {
       reopen()
-      expect(live.store.listPendingTurns()).toMatchObject([{ id: turn.activeTurn.id, status: mode }])
+      const pending = live.store.listPendingTurns()
+      expect(pending).toHaveLength(options.peer ? 2 : 1)
+      expect(pending.at(-1)).toMatchObject({ id: turn.activeTurn.id, status: mode })
     }
     const { store, host } = live
     sendReply.mockClear()
@@ -641,11 +668,13 @@ function restartScenario() {
       return { ...scope, messageId: 'om_recovered' }
     })
     const pipeline = new InboundPipeline(host)
-    const completion = mode === 'live' ? turn.reply() : pipeline.recoverStalePendingTurns(turn.message.botId)
+    const completion = mode === 'live'
+      ? turn.reply(false, options.peer ? [options.peer] : [])
+      : pipeline.recoverStalePendingTurns(turn.message.botId)
     await Promise.race([blocked.promise, completion.then(() => { throw Error('delivery missed barrier') })])
     try {
       expect(store.listPendingTurns()).toEqual([])
-      options.onSend?.()
+      await options.onSend?.(pipeline)
     } finally {
       resume.resolve()
       await completion
@@ -659,14 +688,15 @@ function restartScenario() {
   }
 
   function verify(
-    winner: ReturnType<typeof admit>, status: 'failed' | 'done', turnCount: number, followUpError: string | null = null,
+    winner: ReturnType<typeof admit>, reason: 'failed' | 'done' | 'interrupted', turnCount: number, followUpError: string | null = null,
   ) {
     const { store, topics } = live
     const pending = { listPending: () => [] }
+    const status = reason === 'done' ? 'done' : 'failed'
     const expected = { status, turnCount }
     function check() {
       expect(store.topicRepo.getTopic(scope.chatId, scope.rootId)).toMatchObject({
-        ...expected, latestSessionId: winner.sessionId, statusReason: status === 'done' ? 'auto_done' : 'failed',
+        ...expected, latestSessionId: winner.sessionId, statusReason: reason === 'done' ? 'auto_done' : reason,
       })
       expect(store.topicRepo.taskEvidence(taskKey)).toMatchObject({
         sourceId: winner.message.messageId, sourceTime: winner.message.createTimeMs, followUpError,
@@ -686,7 +716,9 @@ function restartScenario() {
     check()
   }
   return {
-    admit, failDelegation, complete, replay, verify,
+    get live() { return live },
+    admit, prepare, failDelegation, complete, replay, verify, reopen, transport, deliveryEvents,
+    evidence: () => live.store.topicRepo.taskEvidence(taskKey)!,
     topic: () => live.store.topicRepo.getTopic(scope.chatId, scope.rootId),
     markDone: () => live.topics.markDone({ ...taskKey, botId: bot.id }),
   }
@@ -758,4 +790,244 @@ it('honors a manual close after registration across restart and accepts a later 
   const next = f.admit('beta', closed.lastClosedAtMs! + 1)
   await next.reply()
   f.verify(next, 'done', 1)
+})
+
+type RestartFixture = ReturnType<typeof restartScenario>
+type RegisteredTurn = ReturnType<RestartFixture['admit']>
+
+function admission(f: RestartFixture, turn: RegisteredTurn) {
+  const [original] = f.live.topics.captureAdmissions([turn.pending])
+  expect(original).toBeDefined()
+  return original!
+}
+
+async function abandon(f: RestartFixture, turn: RegisteredTurn, reason: 'expired' | 'offline' | 'disabled' | 'exhausted') {
+  f.reopen(false)
+  const { host, store } = f.live
+  const { botId, chatId, traceId } = turn.pending
+  if (reason === 'offline') Object.assign(host.connections, { getTransport: () => undefined })
+  if (reason === 'disabled') store.upsertGroup({ botId, chatId, enabled: false })
+  const delay = reason === 'offline' ? 25 * 60 * 60_000 : reason === 'expired' ? MAX_AUTO_RESUME_AGE_MS + 1000 : 0
+  const pipeline = new InboundPipeline(host)
+  await pipeline.recoverStalePendingTurns(botId, Date.now() + delay)
+  expect(store.hasPendingTurn(turn.pending.id)).toBe(false)
+  expect(await pipeline.recoverStalePendingTurns(botId)).toBe(0)
+  const events = store.listEvents(40).filter(e => e.traceId === traceId).map(e => e.kind)
+  expect(events).toContain(reason === 'disabled' ? 'lifecycle' : 'error')
+  expect(events).not.toContain('reply')
+}
+
+async function shutdown(f: RestartFixture) {
+  const { host, registry, delivery } = f.live
+  const recovery = new TurnRecoveryCoordinator(
+    host, registry, new InboundPayloadHydrator(host), delivery, {} as never, vi.fn(),
+  )
+  // Bridge shutdown sets disposed before suspension. No subscriber can repair the result here.
+  Object.assign(host, { isDisposed: () => true })
+  f.live.topics.dispose()
+  await recovery.suspendActiveTurnsForShutdown()
+  f.reopen()
+}
+
+async function discard(f: RestartFixture, turn: RegisteredTurn, phase: 'shutdown' | 'restart') {
+  if (phase === 'restart') return abandon(f, turn, 'expired')
+  turn.activeTurn.recoveryAttempts = MAX_AUTO_RESUME_ATTEMPTS
+  await shutdown(f)
+}
+
+describe('ending a pending request without a final answer', () => {
+  it.each([
+    ['expired', 'running'], ['expired', 'suspended'], ['exhausted', 'running'],
+    ['exhausted', 'suspended'], ['disabled', 'running'], ['offline', 'running'],
+  ] as const)('retires a newer %s follow-up (%s) without crediting the interruption notice', async (reason, mode) => {
+    const f = restartScenario()
+    const start = Date.now() - 10_000
+    await f.admit('beta', start).reply()
+    const next = f.admit('alpha', start)
+    const original = admission(f, next)
+    if (mode === 'suspended') {
+      if (reason === 'exhausted') next.activeTurn.gracefulRecoveryAttempts = MAX_GRACEFUL_AUTO_RESUME_ATTEMPTS
+      f.live.registry.suspendSingleTurnForRestart(next.activeTurn, Date.now(), { preserveLiveAgents: true })
+    } else if (reason === 'exhausted') {
+      next.activeTurn.recoveryAttempts = MAX_AUTO_RESUME_ATTEMPTS
+      f.live.registry.persistActiveTurn(next.activeTurn)
+    }
+
+    await abandon(f, next, reason)
+    f.verify(next, 'interrupted', 1)
+    expect(f.evidence().position).toEqual({ order: original.order, startedAtMs: start })
+    expect(f.live.store.getStorageStats().tableCounts.topic_admissions).toBe(0)
+  })
+
+  it.each(['age', 'crash attempts', 'graceful attempts'] as const)('settles shutdown abandonment by %s before restart', async reason => {
+    const f = restartScenario()
+    const start = Date.now() - (reason === 'age' ? MAX_AUTO_RESUME_TOTAL_AGE_MS + 1000 : 10_000)
+    await f.admit('beta', start - 1).reply()
+    const next = f.admit('alpha', start)
+    const original = admission(f, next)
+    if (reason === 'crash attempts') next.activeTurn.recoveryAttempts = MAX_AUTO_RESUME_ATTEMPTS
+    if (reason === 'graceful attempts') next.activeTurn.gracefulRecoveryAttempts = MAX_GRACEFUL_AUTO_RESUME_ATTEMPTS
+    f.live.registry.persistActiveTurn(next.activeTurn)
+    await shutdown(f)
+
+    expect(f.live.store.listPendingTurns()).toEqual([])
+    expect(f.deliveryEvents(next.sessionId)).toEqual(['error'])
+    f.verify(next, 'interrupted', 1)
+    expect(f.evidence().position).toEqual({ order: original.order, startedAtMs: start })
+  })
+
+  it.each(['shutdown', 'restart'] as const)('retains the first interruption without a previous answer at %s', async phase => {
+    const f = restartScenario()
+    const turn = f.admit('alpha', Date.now() - 10_000)
+    await discard(f, turn, phase)
+    f.verify(turn, 'interrupted', 0)
+  })
+
+  it.each(['shutdown', 'restart'] as const)('keeps a newer final result if an older pending turn is abandoned on %s', async phase => {
+    const f = restartScenario()
+    const start = Date.now() - 10_000
+    const older = f.admit('alpha', start)
+    const winner = f.admit('beta', start)
+    await winner.reply()
+    await discard(f, older, phase)
+    expect(f.live.store.listPendingTurns()).toEqual([])
+    f.verify(winner, 'done', 1)
+  })
+
+  it('keeps queued work visible until it drains without losing the newer interruption', async () => {
+    const f = restartScenario()
+    const start = Date.now() - 10_000
+    const earlier = f.admit('beta', start)
+    const latest = f.admit('alpha', start)
+    await abandon(f, latest, 'expired')
+    expect(f.topic()).toMatchObject({ status: 'active', statusReason: 'queued', turnCount: 0 })
+    await f.complete(earlier, 'running')
+    f.verify(latest, 'interrupted', 1)
+  })
+
+  it.each(['shutdown', 'restart'] as const)('preserves manual closure when pending work is discarded at %s', async phase => {
+    const f = restartScenario()
+    const turn = f.admit('alpha', Date.now() - 10_000)
+    const closed = (await f.markDone())!
+    await discard(f, turn, phase)
+    expect(f.topic()).toEqual(closed)
+    const fresh = f.admit('beta', closed.lastClosedAtMs! + 1)
+    await fresh.reply()
+    f.verify(fresh, 'done', 1)
+  })
+
+  it('preserves a recoverable turn on graceful shutdown and credits its actual delivery once', async () => {
+    const f = restartScenario()
+    const start = Date.now() - 10_000
+    await f.admit('beta', start - 1).reply()
+    const next = f.admit('alpha', start)
+    await shutdown(f)
+    expect(f.topic()).toMatchObject({ status: 'active', turnCount: 1 })
+    expect(f.live.store.listPendingTurns()).toMatchObject([{ id: next.pending.id, status: 'interrupted' }])
+    await new InboundPipeline(f.live.host).recoverStalePendingTurns('alpha')
+    f.verify(next, 'done', 2)
+  })
+})
+
+describe('same-millisecond batch admission order', () => {
+  it.each(['live', 'running'] as const)('keeps the original recipient but credits the latest batch member (%s)', async mode => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const first = f.prepare('alpha', t, { messageId: 'om_first', createTimeMs: t - 100 })
+    const other = f.admit('beta', t)
+    const newest = f.prepare('alpha', t, { messageId: 'om_latest', createTimeMs: t - 200 })()
+    const recipient = first()
+    const position = admission(f, newest)
+    expect(position.order).toBeGreaterThan(admission(f, other).order)
+    await other.reply(true)
+    await f.complete(recipient, mode, { peer: newest.item })
+    f.verify(newest, 'done', 1)
+    expect(f.evidence().position).toEqual({ order: position.order, startedAtMs: t })
+    // The non-winning member belongs to the same delivered batch.
+    await f.replay(recipient.pending)
+    f.verify(newest, 'done', 1)
+  })
+
+  it('retains admission order and retry ownership when a partially executed batch is replayed', async () => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    await f.admit('beta', t - 2000).reply()
+    const first = f.prepare('alpha', t, { messageId: 'om_first', createTimeMs: t - 100 })
+    f.failDelegation('before-latest')
+    const latest = f.prepare('alpha', t, { messageId: 'om_latest', createTimeMs: t - 200 })()
+    const recipient = first()
+    const position = admission(f, latest)
+    f.reopen(false)
+    const { host, registry, delivery } = f.live
+    const replay = vi.fn<ReplayTurnRunner>(async (_bot, _transport, message, _decision, _group, _trace, recovery) => {
+      const turn = f.prepare('alpha', recovery.startedAtMs, message, recovery)()
+      recovery.onTurnSlotAcquired?.()
+      await turn.reply()
+    })
+    const coordinator = new TurnRecoveryCoordinator(
+      host, registry, new InboundPayloadHydrator(host), delivery,
+      { resolveDecisionForMessage: () => recipient.item.decision } as never, replay,
+    )
+    await coordinator.recoverStalePendingTurns('alpha')
+    await coordinator.waitForRecoveries()
+    expect(replay).toHaveBeenCalledOnce()
+    expect(replay.mock.calls[0]![2].messageId).toBe(recipient.message.messageId)
+    expect(f.live.store.listPendingTurns()).toEqual([])
+    expect(f.deliveryEvents(latest.sessionId)).toEqual(['reply'])
+    f.verify(latest, 'done', 2)
+    expect(f.evidence().position).toEqual({ order: position.order, startedAtMs: t })
+  })
+
+  it.each(['none', 'first', 'last', 'another failure'] as const)('attributes a batch retry after an in-flight change (%s)', async change => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    await f.admit('beta', t - 2000).reply()
+    const first = f.prepare('alpha', t, { messageId: 'om_first', createTimeMs: t - 100 })
+    const before = f.failDelegation('first')
+    const latest = f.prepare('alpha', t, { messageId: 'om_latest', createTimeMs: t - 200 })()
+    const recipient = first()
+    const winner = change === 'last' ? recipient : latest
+    const position = admission(f, winner)
+    let retained = change === 'last' ? before : null
+    await f.complete(recipient, 'running', {
+      peer: latest.item,
+      onSend: async pipeline => {
+        if (change === 'another failure') retained = f.failDelegation('next')
+        if (change !== 'first' && change !== 'last') return
+        const { botId, larkAppId, chatId, messageId } = (change === 'first' ? recipient : latest).message
+        await pipeline.handleMessageRecalled(botId, f.transport, { botId, larkAppId, chatId, messageId })
+      },
+    })
+    f.verify(winner, retained ? 'failed' : 'done', 2, retained)
+    expect(f.evidence().position).toEqual({ order: position.order, startedAtMs: t })
+  })
+})
+
+describe('consumed recovery sources', () => {
+  it.each(['rejected', 'same time', 'estimated'] as const)('does not count a restored snapshot after a later result (%s)', async mode => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const consumed = f.prepare('alpha', t, { createTimeEstimated: mode === 'estimated' })()
+    const latest = f.admit('beta', t + 1, mode === 'same time' ? t : t + 1)
+    await consumed.reply()
+    await latest.reply(mode === 'rejected')
+    const before = f.evidence()
+    await f.replay(consumed.pending)
+    expect(f.evidence()).toEqual(before)
+    if (mode === 'rejected') f.verify(latest, 'failed', 1)
+    else f.verify(latest, 'done', 2)
+  })
+
+  it('counts two admitted recipients of the same trigger independently', async () => {
+    const f = restartScenario()
+    const t = Date.now() - 10_000
+    const trigger = { messageId: 'om_shared', senderType: 'bot' as const }
+    const first = f.prepare('alpha', t, trigger)()
+    const second = f.prepare('beta', t, trigger)()
+    await first.reply()
+    await f.complete(second, 'running')
+    f.verify(second, 'done', 2)
+    await f.replay(first.pending)
+    f.verify(second, 'done', 2)
+  })
 })

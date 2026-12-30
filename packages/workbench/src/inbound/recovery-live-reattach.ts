@@ -532,7 +532,7 @@ async function handleReattachNotFound(
 
   settleTopicBatch(batchItems, 'interrupted')
   for (const member of members) {
-    host.store.deletePendingTurn(member.id)
+    host.store.deletePendingTurn(member.id, 'interrupted')
   }
   for (const peer of members.slice(0, -1)) {
     if (
