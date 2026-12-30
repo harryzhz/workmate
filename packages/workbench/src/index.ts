@@ -16,7 +16,7 @@ import {
 } from './http-api.js'
 import { LIVE_PAGE } from './routes/live-page.js'
 import { LarkBridgeStore } from './store.js'
-import { WORKMATE_CHAT_BOARD_PATH } from './topics/topic-board-viewer.js'
+import { WORKMATE_CHAT_BOARD_PATH, WORKMATE_CHAT_TASKS_PATH } from './topics/topic-board-viewer.js'
 import type { LarkBridgeConfig } from './types.js'
 
 export const name = 'workmate'
@@ -187,9 +187,11 @@ export async function apply(ctx: Context, rawConfig: LarkBridgeConfig): Promise<
         () => {
           const disposeApi = routeCtx.webServer.register(route)
           const disposeBoard = routeCtx.webServer.register(chatBoardRoute)
+          const disposeTasks = routeCtx.webServer.register({ ...chatBoardRoute, path: WORKMATE_CHAT_TASKS_PATH } as WebRoute)
           const disposeLive = routeCtx.webServer.register({ ...chatBoardRoute, path: LIVE_PAGE } as WebRoute)
           return () => {
             disposeLive()
+            disposeTasks()
             disposeBoard()
             disposeApi()
           }
@@ -629,6 +631,7 @@ export {
 export {
   TopicBoardViewerService,
   WORKMATE_CHAT_BOARD_PATH,
+  WORKMATE_CHAT_TASKS_PATH,
   WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
   type TopicBoardViewerRequestOptions,
 } from './topics/topic-board-viewer.js'

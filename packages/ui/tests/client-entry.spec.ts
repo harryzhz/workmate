@@ -236,6 +236,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'sidebar.panellist',
       'main',
       'sidebar.panellist',
+      'main',
+      'sidebar.panellist',
+      'sidebar.panellist.trailing',
     ])
     expect(registeredDefs.map((entry) => entry.def)).toEqual([
       { name: 'conversation.hero.frame', id: 'workmate-hero' },
@@ -255,6 +258,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       { name: 'sidebar.panellist', id: 'schedules', order: 10, priority: -1, label: '自动化' },
       { name: 'main', key: 'workmate-memory' },
       { name: 'sidebar.panellist', id: 'workmate-memory', order: 20, label: '记忆库' },
+      { name: 'main', key: 'workmate-tasks' },
+      { name: 'sidebar.panellist', id: 'workmate-tasks', order: 25, label: '任务' },
+      { name: 'sidebar.panellist.trailing', id: 'workmate-tasks' },
     ])
 
     // Transport bound synchronously via `ctx.get('connection')` before `modelDirectories` runs
@@ -328,6 +334,9 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       'sidebar.panellist',
       'main',
       'sidebar.panellist',
+      'main',
+      'sidebar.panellist',
+      'sidebar.panellist.trailing',
     ])
 
     const lateRpc: BridgeConnectionRpcLike = {
@@ -496,11 +505,12 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     await ctx.fiber.dispose()
   })
 
-  it('promotes Cockpit, Automation, and Memory to top-level menus and keeps 3 operational tabs inside Workbench', () => {
+  it('promotes Cockpit, Automation, Memory and Tasks to top-level menus and keeps 3 operational tabs inside Workbench', () => {
     expect(clientPlugin.COCKPIT_PANEL_ID).toBe('workmate-cockpit')
     expect(clientPlugin.WORKBENCH_PANEL_ID).toBe('workmate-workbench')
     expect(clientPlugin.AUTOMATION_PANEL_ID).toBe('schedules')
     expect(clientPlugin.MEMORY_PANEL_ID).toBe('workmate-memory')
+    expect(clientPlugin.TASKS_PANEL_ID).toBe('workmate-tasks')
     expect(clientPlugin.WORKBENCH_TAB_KEYS).toEqual([
       'bots',
       'groups',
@@ -537,7 +547,11 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     }
   })
 
-  it('restores Observatory panel on HMR reload even when only tab="cockpit" is stored and does not get overwritten by default landing', async () => {
+  it.each([
+    ['cockpit', undefined, 'workmate-cockpit'],
+    ['tasks', undefined, 'workmate-tasks'],
+    [undefined, 'workmate-tasks', 'workmate-tasks'],
+  ])('restores panel on HMR from tab=%s or panel=%s before the default landing', async (tab, panel, expected) => {
     const store = new Map<string, string>()
     const win = installMockWindow('http://127.0.0.1:3980/')
     ;(win as unknown as Record<string, unknown>).sessionStorage = {
@@ -550,7 +564,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
       },
     }
     const { markPendingSelfReload } = await import('../src/components/PluginUpdateDialog.js')
-    markPendingSelfReload('op-hmr-cockpit', 'cockpit')
+    markPendingSelfReload('op-hmr', tab, panel)
 
     const ctx = new Context()
     provideSiblingService(ctx, 'slots', {
@@ -566,7 +580,7 @@ describe('dsh-lark-ui client entry with real @deepseek-ai/cordis Context', () =>
     const fiber = ctx.plugin(clientPlugin as never)
     await flushMicrotasks()
 
-    expect(selectPanel).toHaveBeenCalledWith('workmate-cockpit')
+    expect(selectPanel).toHaveBeenCalledWith(expected)
     expect(selectPanel).not.toHaveBeenCalledWith('workmate-workbench')
 
     await fiber.dispose()

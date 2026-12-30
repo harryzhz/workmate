@@ -25,6 +25,7 @@ import {
 import { LARK_VIEW_RPC_PATH, LARK_VIEW_STREAM_PATH } from './session-viewer.js'
 import {
   WORKMATE_CHAT_BOARD_PATH,
+  WORKMATE_CHAT_TASKS_PATH,
   WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
 } from './topics/topic-board-viewer.js'
 
@@ -181,7 +182,7 @@ async function handlePublicNavigationEndpoint(
     })
     return true
   }
-  if (requestPath === WORKMATE_CHAT_BOARD_PATH) {
+  if (requestPath === WORKMATE_CHAT_BOARD_PATH || requestPath === WORKMATE_CHAT_TASKS_PATH) {
     if (!manager.topicBoardViewer) {
       sendJson(res, 503, { ok: false, error: 'topic_board_viewer_unavailable' })
       return true
@@ -288,6 +289,7 @@ export function createLarkNavigationRequestHandler(
       requestPath !== LARK_CONSOLE_LOGIN_PATH &&
       requestPath !== LIVE_PAGE &&
       requestPath !== WORKMATE_CHAT_BOARD_PATH &&
+      requestPath !== WORKMATE_CHAT_TASKS_PATH &&
       requestPath !== WORKMATE_PUBLIC_CHAT_BOARD_API_PATH
     ) {
       await next()

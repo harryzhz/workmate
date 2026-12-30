@@ -1,4 +1,5 @@
 import { stripCapabilityLinks, type TopicStatus, type TopicTitleSource } from '@workmate/channel-lark'
+import { boardText } from '../topics/topic-board-privacy.js'
 import type { BridgeDatabase } from './database.js'
 
 export const DEFAULT_MAX_CHAT_TOPICS = 5_000
@@ -64,6 +65,9 @@ export interface ListChatTopicsOptions {
   readonly status?: TopicStatus
   readonly query?: string
   readonly limit?: number
+  readonly offset?: number
+  /** When present, only the rendered public title and matched public owner names are searchable. */
+  readonly publicOwnerIds?: readonly string[]
 }
 
 export interface ListAllChatTopicsOptions extends ListChatTopicsOptions {
@@ -77,7 +81,7 @@ export interface ChatTopicStatusCounts {
   readonly done: number
 }
 
-interface ChatTopicRow {
+export interface ChatTopicRow {
   readonly chat_id: string
   readonly topic_anchor: string
   readonly root_message_id: string | null
@@ -113,7 +117,7 @@ function normalizeTitleSource(raw: string | undefined): TopicTitleSource {
   return 'heuristic'
 }
 
-function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
+export function hydrateRow(row: ChatTopicRow): ChatTopicRecord {
   const lastClosedAtMs = row.closed_at_ms ?? row.last_closed_at_ms
   return {
     chatId: row.chat_id,
@@ -165,7 +169,9 @@ export class TopicRepo {
     private readonly db: BridgeDatabase,
     private readonly maxRows = DEFAULT_MAX_CHAT_TOPICS,
     private readonly retentionMs = DEFAULT_CHAT_TOPIC_RETENTION_MS,
-  ) {}
+  ) {
+    this.db.registerTextFunction('workmate_board_title', title => boardText(title || '未命名话题'))
+  }
 
   getTopic(rawChatId: string, rawTopicAnchor: string): ChatTopicRecord | undefined {
     const chatId = rawChatId.trim()
@@ -233,6 +239,15 @@ export class TopicRepo {
             .get(sessionId)
     ) as ChatTopicRow | undefined
     return row ? hydrateRow(row) : undefined
+  }
+
+  /** A shared session alone cannot distinguish two roots in the same group. */
+  findUniqueSessionTopic(chatId: string, sessionId: string): ChatTopicRecord | undefined {
+    if (!chatId.trim() || !sessionId.trim()) return undefined
+    const rows = this.db.prepare(
+      'SELECT * FROM chat_topics WHERE latest_session_id = ? AND chat_id = ? LIMIT 2',
+    ).all(sessionId.trim(), chatId.trim()) as unknown as ChatTopicRow[]
+    return rows.length === 1 ? hydrateRow(rows[0]!) : undefined
   }
 
   resolveTopic(rawChatId: string, lookup: ResolveChatTopicLookup): ChatTopicRecord | undefined {
@@ -644,12 +659,7 @@ export class TopicRepo {
     return this.getTopic(chatId, topicAnchor)
   }
 
-  private buildFilterClause(options: {
-    readonly chatId?: string
-    readonly botId?: string
-    readonly status?: TopicStatus
-    readonly query?: string
-  }): { readonly whereSql: string; readonly params: Array<string | number> } {
+  private buildFilterClause(options: ListAllChatTopicsOptions): { readonly whereSql: string; readonly params: Array<string | number> } {
     const where: string[] = []
     const params: Array<string | number> = []
 
@@ -670,10 +680,17 @@ export class TopicRepo {
     const query = options.query?.trim()
     if (query) {
       const pattern = `%${escapeLikePattern(query)}%`
-      where.push(
-        `(title LIKE ? ESCAPE '\\' OR COALESCE(creator_name, '') LIKE ? ESCAPE '\\' OR COALESCE(last_actor_name, '') LIKE ? ESCAPE '\\')`,
-      )
-      params.push(pattern, pattern, pattern)
+      if (options.publicOwnerIds) {
+        where.push(
+          `(workmate_board_title(title) LIKE ? ESCAPE '\\' OR owner_bot_id IN (SELECT value FROM json_each(?)))`,
+        )
+        params.push(pattern, JSON.stringify(options.publicOwnerIds))
+      } else {
+        where.push(
+          `(title LIKE ? ESCAPE '\\' OR COALESCE(creator_name, '') LIKE ? ESCAPE '\\' OR COALESCE(last_actor_name, '') LIKE ? ESCAPE '\\')`,
+        )
+        params.push(pattern, pattern, pattern)
+      }
     }
     return {
       whereSql: where.length > 0 ? where.join(' AND ') : '1 = 1',
@@ -684,25 +701,23 @@ export class TopicRepo {
   listTopics(options: ListAllChatTopicsOptions = {}): ChatTopicRecord[] {
     const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? 50)))
     const { whereSql, params } = this.buildFilterClause(options)
-    params.push(limit)
+    params.push(limit, Math.max(0, Math.floor(options.offset ?? 0)))
     const rows = this.db
       .prepare(
         `SELECT * FROM chat_topics
           WHERE ${whereSql}
-          ORDER BY updated_at_ms DESC
-          LIMIT ?`,
+          ORDER BY updated_at_ms DESC, chat_id, topic_anchor
+          LIMIT ? OFFSET ?`,
       )
       .all(...params) as unknown as ChatTopicRow[]
     return rows.map(hydrateRow)
   }
 
   countTopics(
-    options: { readonly chatId?: string; readonly botId?: string; readonly query?: string } = {},
+    options: Pick<ListAllChatTopicsOptions, 'chatId' | 'botId' | 'query' | 'publicOwnerIds'> = {},
   ): ChatTopicStatusCounts {
     const { whereSql, params } = this.buildFilterClause({
-      ...(options.chatId ? { chatId: options.chatId } : {}),
-      ...(options.botId ? { botId: options.botId } : {}),
-      ...(options.query ? { query: options.query } : {}),
+      chatId: options.chatId, botId: options.botId, query: options.query, publicOwnerIds: options.publicOwnerIds,
     })
     const rows = this.db
       .prepare(
@@ -726,19 +741,7 @@ export class TopicRepo {
   listTopicsByChat(rawChatId: string, options: ListChatTopicsOptions = {}): ChatTopicRecord[] {
     const chatId = rawChatId.trim()
     if (!chatId) return []
-    const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(options.limit ?? DEFAULT_LIST_LIMIT)))
-    const { whereSql, params } = this.buildFilterClause({ chatId, ...options })
-    params.push(limit)
-
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM chat_topics
-          WHERE ${whereSql}
-          ORDER BY updated_at_ms DESC
-          LIMIT ?`,
-      )
-      .all(...params) as unknown as ChatTopicRow[]
-    return rows.map(hydrateRow)
+    return this.listTopics({ ...options, chatId, limit: options.limit ?? DEFAULT_LIST_LIMIT })
   }
 
   countTopicsByChatFiltered(

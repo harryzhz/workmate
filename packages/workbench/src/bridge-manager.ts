@@ -295,11 +295,15 @@ export class LarkBridgeManager {
       onBotReady: (botId) => {
         // Startup reconciles question submissions before the single global turn recovery pass.
         if (this.drain.phase !== 'running' || this.disposed) return
+        this.maintainChatTabs('ready')
         void this.inbound.recoverStalePendingTurns(botId).catch((err) => {
           this.ctx.logger.warn(
             `[workmate] bot "${botId}" pending turn recovery warning: ${err instanceof Error ? err.message : String(err)}`,
           )
         })
+      },
+      onBotReconnected: () => {
+        if (this.drain.phase === 'running' && !this.disposed) this.maintainChatTabs('ready')
       },
       onChatsSynced: (_botId, chats) => {
         if (this.disposed || chats.length === 0) return
@@ -353,7 +357,8 @@ export class LarkBridgeManager {
       store,
       topics: this.topics,
       getTransport: (botId) => this.connections.getTransport(botId),
-      getAdvertisedWebOrigin: () => this.getAdvertisedWebOrigin(),
+      // Do not publish a guessed network interface/port while the listener is still starting.
+      getAdvertisedWebOrigin: () => this.getLiveWebOrigin() ? this.getAdvertisedWebOrigin() : '',
       sessionWebUrl: (sid) => this.sessionWebUrl(sid),
       buildPublicBoardUrl: (origin, chatId) => this.topicBoardViewer.buildBoardUrl(origin, chatId),
       verifyBoardTicket: (chatId, ticket, nowMs) =>
@@ -910,6 +915,7 @@ export class LarkBridgeManager {
     await this.questions.reconcileDispatched()
     this.topics.reconcileWaitingTopics()
     this.drain.setPhase('running')
+    this.maintainChatTabs()
 
     await this.inbound.recoverStalePendingTurns().catch((err) => {
       this.ctx.logger.warn(
@@ -956,6 +962,7 @@ export class LarkBridgeManager {
       this.idleTimer = setInterval(
         () => {
           if (this.drain.phase === 'draining' || this.disposed) return
+          this.maintainChatTabs()
           void this.sweepIdleBindings()
             .then(() =>
               this.workspaces.reconcileBindings().catch((err) => {
@@ -992,6 +999,12 @@ export class LarkBridgeManager {
       )
       this.idleTimer.unref?.()
     }
+  }
+
+  private maintainChatTabs(reason: 'periodic' | 'ready' = 'periodic'): void {
+    void this.topicBoard.maintainChatTabs(reason).catch(err => {
+      if (!this.disposed) this.ctx.logger.warn(`[workmate] task tab maintenance failed: ${String(err)}`)
+    })
   }
 
   getLifecycleStatus(): BridgeLifecycleStatus {
@@ -1391,6 +1404,7 @@ export class LarkBridgeManager {
     webServer?: unknown,
   ): void {
     this.webOrigin.bindLiveWebOrigin(origin, connection, webServer)
+    if (this.drain.phase === 'running') this.maintainChatTabs('ready')
   }
 
   canResolveAuthenticatedEntryUrl(baseUrl: string): boolean {

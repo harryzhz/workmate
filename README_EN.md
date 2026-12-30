@@ -20,7 +20,7 @@
   </p>
 </div>
 
-> **WorkMate** turns local coding agents (**Claude Code, Codex, Antigravity, TRAE CLI**) into 24/7 embedded **digital partners** for your team, unified under dedicated top-level views (**Console, Observatory, Automation, Memory**) and connected to team chat via zero-public-server channel adapters (starting with official Feishu/Lark WebSocket long connections).
+> **WorkMate** turns local coding agents (**Claude Code, Codex, Antigravity, TRAE CLI**) into 24/7 embedded **digital partners** for your team, unified under dedicated top-level views (**Console, Observatory, Automation, Memory, Tasks**) and connected to team chat via zero-public-server channel adapters (starting with official Feishu/Lark WebSocket long connections).
 >
 > Built on the MIT-licensed [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) session and workspace kernel (see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)). Open-sourced under **MIT**.
 
@@ -166,6 +166,8 @@ Legacy backlog forecasts appear only under completed answers. Owners with permis
 | **Engineering Group Partner** | Bind repo per group · Thread replies + topic reuse · Native thinking bubbles | `@Atlas` traces commits, debugs issues, runs tests in a clean thread; 1-click link opens the session in WorkMate. |
 | **24/7 On-Call Alert Triage** | Enable **Active Listening → Alert Triage** for alert bots only | Zero noise during human discussion; P0/P1 alerts trigger a thread with mitigation & root cause. |
 | **Zero-Drop Delegation Follow-Up** | Enable **Proactive Reminders + Delegation Tracking + Quiet Hours** | Quietly tracks `A @ B` commitments; checks real MR/CI/chat state and nudges only if still open. |
+| **Tasks** | Open **Tasks** below **Memory** | View tasks by status or switch to a list ordered by last update. Open a task to handle questions and approvals that previously appeared in the Observatory. Answering a question does not close the thread. |
+| **Group task tab** | Enable the group tab with a non-loopback service URL | Existing tabs switch to the read-only group view. Members can search tasks and open authorized links. The tab omits question and approval content and leaves the pinned card in place. |
 | **Self-Updating Team Memory** | Enable **Dreaming & Long-Term Memory** + pin key conventions | Say "remember…" once; nightly Auto-Dream consolidates lessons and verifies facts against code. |
 | **Silent Daily Patrols** | Bind scheduled tasks with **Notify only on findings/errors** | Silent when healthy; sends rich cards with `@mentions` only when blockers or anomalies appear. |
 | **Busy Lead Proxy Replies** | Configure **Permissions & Proxy** for a tech lead with thread continuation | Answers `@Lead` code/API questions with verified repo evidence while leaving high-risk calls to the lead. |

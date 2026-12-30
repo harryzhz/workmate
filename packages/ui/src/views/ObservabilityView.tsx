@@ -1707,7 +1707,6 @@ export function ObservabilityView({
           }}
           runtimes={runtimes}
           models={models}
-          onOpenSession={onOpenSession}
           onRefreshOverview={onRefreshOverview}
           onToast={onToast}
         />

@@ -110,6 +110,7 @@ export interface BotConnectionPoolHost {
   ) => Promise<void> | void
   readonly onCardAction: (action: CardActionEvent) => Promise<CardActionResult | void>
   readonly onBotReady: (botId: string) => void
+  readonly onBotReconnected?: (botId: string) => void
   readonly onChatsSynced?: (botId: string, chats: readonly DiscoveredLarkChat[]) => void
 }
 
@@ -1293,6 +1294,7 @@ export class BotConnectionPool {
             kind: 'lifecycle',
             summary: `长连接已自动恢复（${bot.name}）`,
           })
+          if (this.getTransport(bot.id) === transport) this.host.onBotReconnected?.(bot.id)
           return
         }
         if (event.type === 'error') {

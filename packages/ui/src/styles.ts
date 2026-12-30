@@ -9,6 +9,8 @@ import { LAYOUT_AND_FIELDS_CSS } from './styles/layout-and-fields.js'
 import { LIVE_CSS } from './styles/live.js'
 import { MEMORY_CSS } from './styles/memory.js'
 import { RUNTIME_QUOTA_CSS } from './styles/runtime-quota.js'
+import { TASKS_CSS } from './styles/tasks.js'
+import { TASK_DETAIL_CSS } from './styles/task-detail.js'
 
 const STYLE_ELEMENT_ID = 'workmate-styles'
 
@@ -29,6 +31,8 @@ export const WORKMATE_UI_CSS = [
   COCKPIT_AND_ROUTING_CSS,
   RUNTIME_QUOTA_CSS,
   COLLAB_TEAMS_CSS,
+  TASKS_CSS,
+  TASK_DETAIL_CSS,
   INTERACTIVE_AND_RESPONSIVE_CSS,
   '',
 ].join('\n')

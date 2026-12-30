@@ -42,7 +42,7 @@ describe('shared bridge SWR store', () => {
           groupsCallCount += 1
           return { ok: true, value: { ok: true, groups: [] } }
         }
-        if (req.path === '/cockpit') {
+        if (req.path === '/cockpit?includePending=0') {
           cockpitCallCount += 1
           return {
             ok: true,

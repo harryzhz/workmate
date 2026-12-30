@@ -256,6 +256,10 @@ export class BridgeDatabase {
     return this.statements.size
   }
 
+  registerTextFunction(name: string, transform: (value: string) => string): void {
+    this.db.function(name, { deterministic: true, directOnly: true }, value => transform(String(value ?? '')))
+  }
+
   prepare(sql: string): StatementSync {
     const existing = this.statements.get(sql)
     if (existing) {

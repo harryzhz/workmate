@@ -429,6 +429,11 @@ describe('LarkBridgeStore, RuntimeCatalog, CLI Auth & HTTP API', () => {
     store.recordMetric({ botId: 'dsh-bot', chatId: 'oc_team', kind: 'silent_skip' })
     const cockpitRes = await invokeHandler(handler, { url: '/api/workmate/cockpit' })
     expect(cockpitRes.status).toBe(200)
+    expect(cockpitRes.json).toMatchObject({ pendingApprovals: [], pendingQuestions: [] })
+    const overview = await invokeHandler(handler, { url: '/api/workmate/cockpit?includePending=0' })
+    expect(overview.json).toMatchObject({ alerts: cockpitRes.json.alerts, summary: cockpitRes.json.summary })
+    expect(overview.json).not.toHaveProperty('pendingApprovals')
+    expect(overview.json).not.toHaveProperty('pendingQuestions')
     const summary = cockpitRes.json.summary as Record<string, unknown>
     expect(summary.inbound24h).toBe(1)
     expect(summary.silentSkipped24h).toBe(1)

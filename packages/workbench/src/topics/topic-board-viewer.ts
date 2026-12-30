@@ -25,18 +25,30 @@ import {
 import { boardSessionIds, boardText } from './topic-board-privacy.js'
 import type { LarkBridgeStore } from '../store.js'
 import {
+  BOARD_STATUSES,
   renderChatBoardErrorHtml,
   renderChatBoardHtml,
   type PublicTopicBoardItem,
   type PublicTopicBoardPayload,
 } from './topic-board-html.js'
 
+export const WORKMATE_CHAT_TASKS_PATH = '/workmate/tasks'
 export const WORKMATE_CHAT_BOARD_PATH = '/workmate/chat-board'
 export const WORKMATE_PUBLIC_CHAT_BOARD_API_PATH = '/api/workmate/public/chat-board'
 export const BOARD_TICKET_DOMAIN = 'lark-topic-board:v1:'
 const HEADER_BOARD_TICKET = 'x-workmate-board-ticket'
+const BOARD_COLUMN_LIMIT = 12
 const MAX_PUBLIC_BOARD_LIMIT = 100
 const DEFAULT_PUBLIC_BOARD_LIMIT = 50
+type BoardOffsets = Partial<Record<TopicStatus | 'list', number>>
+interface BoardFilters {
+  readonly status?: TopicStatus
+  readonly query?: string
+  readonly limit?: number
+  readonly board?: boolean
+  readonly offsets?: BoardOffsets
+}
+
 const BOARD_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self' https://*.feishu.cn https://*.larksuite.com https://*.larkoffice.com"
 
@@ -80,8 +92,8 @@ function parseStatusParam(raw: string | null): TopicStatus | undefined {
 }
 
 /**
- * Independent, Fail-Closed read-only group task board viewer (`/workmate/chat-board`
- * and `/api/workmate/public/chat-board`). Signs chat-scoped HMAC-SHA256 tickets under
+ * Read-only group tasks and legacy board links share only this public read model.
+ * Signs chat-scoped HMAC-SHA256 tickets under
  * an isolated domain (`lark-topic-board:v1:`), verifies with `timingSafeEqual`, rejects
  * loopback origins when building external URLs, and never reads or exposes `launchToken`.
  */
@@ -196,26 +208,37 @@ export class TopicBoardViewerService {
   buildPublicPayload(
     chatId: string,
     origin: string,
-    filters: { readonly status?: TopicStatus; readonly query?: string; readonly limit?: number } = {},
+    filters: BoardFilters = {},
   ): PublicTopicBoardPayload {
     const ctx = this.resolveChatBoardContext(chatId)
-    const counts = this.store.topicRepo.countTopicsByChat(chatId)
-    const limit = Math.max(
-      1,
-      Math.min(MAX_PUBLIC_BOARD_LIMIT, Math.floor(filters.limit ?? DEFAULT_PUBLIC_BOARD_LIMIT)),
+    if (!chatId.trim() || !ctx.accessible) throw new Error('topic_board_disabled')
+    const names = new Map(this.store.listBots().map(bot => [bot.id, boardText(bot.name)]))
+    const query = filters.query?.trim()
+    const search = query ? {
+      query,
+      publicOwnerIds: [...names].filter(([, name]) => name.toLowerCase().includes(query.toLowerCase()))
+        .map(([id]) => id),
+    } : {}
+    const counts = this.store.topicRepo.countTopics({ chatId, ...search })
+    const total = counts.active + counts.waiting + counts.done
+    const limit = filters.board ? BOARD_COLUMN_LIMIT : Math.max(
+      1, Math.min(MAX_PUBLIC_BOARD_LIMIT, Math.floor(filters.limit ?? DEFAULT_PUBLIC_BOARD_LIMIT)),
     )
-    const topics = this.store.topicRepo.listTopicsByChat(chatId, {
-      ...(filters.status ? { status: filters.status } : {}),
-      ...(filters.query ? { query: filters.query } : {}),
-      limit,
-    })
-    const totalMatched =
-      filters.query || filters.status
-        ? this.store.topicRepo.countTopicsByChatFiltered(chatId, {
-            ...(filters.status ? { status: filters.status } : {}),
-            ...(filters.query ? { query: filters.query } : {}),
-          })
-        : counts.active + counts.waiting + counts.done
+    const offsets: BoardOffsets = {}
+    const page = (key: TopicStatus | 'list', status?: TopicStatus) => {
+      const count = status ? counts[status] : total
+      const offset = filters.offsets?.[key] ?? 0
+      const last = Math.max(0, Math.ceil(count / limit) - 1) * limit
+      offsets[key] = Number.isSafeInteger(offset) ? Math.min(last, Math.max(0, offset)) : 0
+      return count ? this.store.topicRepo.listTopicsByChat(chatId, {
+        ...search, status, limit, offset: offsets[key],
+      }) : []
+    }
+    // Fetch a bounded page for each status independently. A busy chat cannot push
+    // an older waiting task off the board, even when the newest 100 are active.
+    const topics = filters.board
+      ? BOARD_STATUSES.flatMap(status => page(status, status))
+      : page('list', filters.status)
 
     const cleanOrigin = publicBoardOrigin(origin)
     const sessionViewer = this.getSessionViewer?.()
@@ -223,40 +246,32 @@ export class TopicBoardViewerService {
         resolveEffectiveGuestReadOnly(ctx.ownerBot, ctx.ownerGroup)
       ? boardSessionIds(this.store, chatId, topics, 'guest')
       : undefined
-    const names = new Map(this.store.listBots().map(bot => [bot.id, bot.name]))
     const items: PublicTopicBoardItem[] = topics.map((topic) => {
       const botName = names.get(topic.ownerBotId)
       const threadUrl = buildFeishuThreadAppLink(chatId, topic.threadId)
       const sessionUrl = cleanOrigin && topic.latestSessionId && allowed?.has(topic.latestSessionId)
         ? sessionViewer?.buildViewerUrl(cleanOrigin, topic.latestSessionId)
         : undefined
-      const actorRaw = topic.lastActorName || botName || topic.creatorName || ''
-      const summaryRaw = topic.summaryText ? boardText(topic.summaryText) : undefined
       return {
-        topicAnchor: topic.topicAnchor,
         title: boardText(topic.title || '未命名话题'),
         status: topic.status,
-        ...(botName ? { ownerName: boardText(botName) } : {}),
-        ...(actorRaw ? { actorName: boardText(actorRaw) } : {}),
+        ...(botName ? { ownerName: botName } : {}),
         turnCount: topic.turnCount,
         updatedAtMs: topic.updatedAtMs,
-        createdAtMs: topic.createdAtMs,
-        ...(topic.closedAtMs !== undefined ? { closedAtMs: topic.closedAtMs } : {}),
-        ...(summaryRaw ? { summaryText: summaryRaw } : {}),
         ...(threadUrl ? { threadUrl } : {}),
         ...(sessionUrl ? { sessionUrl } : {}),
       }
     })
 
-    const boardRow = this.store.topicBoardRepo.getBoard(chatId)
     return {
       ok: true,
       chatId,
       chatName: ctx.chatName,
       counts,
-      totalMatched,
+      totalMatched: !filters.board && filters.status ? counts[filters.status] : total,
+      limit,
+      offsets,
       items,
-      ...(boardRow?.lastSyncedAtMs !== undefined ? { lastSyncedAtMs: boardRow.lastSyncedAtMs } : {}),
     }
   }
 
@@ -268,7 +283,7 @@ export class TopicBoardViewerService {
     | { readonly ok: false; readonly status: number; readonly error: string } {
     const allowedOrigins = [options.liveOrigin, options.advertisedOrigin].filter(Boolean)
     const hostHeader = singleHeader(req.headers.host)
-    if (allowedOrigins.length > 0 && !matchesAnyAllowedAuthority(hostHeader, allowedOrigins)) {
+    if (!matchesAnyAllowedAuthority(hostHeader, allowedOrigins)) {
       return { ok: false, status: 403, error: 'forbidden_host' }
     }
 
@@ -314,7 +329,7 @@ export class TopicBoardViewerService {
       return
     }
 
-    const payload = this.buildPublicPayload(auth.chatId, options.advertisedOrigin || options.liveOrigin)
+    const payload = this.buildPublicPayload(auth.chatId, options.advertisedOrigin || options.liveOrigin, { board: true })
     const html = renderChatBoardHtml({
       initialPayload: payload,
       apiPath: WORKMATE_PUBLIC_CHAT_BOARD_API_PATH,
@@ -339,15 +354,21 @@ export class TopicBoardViewerService {
       return
     }
 
-    const status = parseStatusParam(auth.parsedUrl.searchParams.get('status'))
-    const query = auth.parsedUrl.searchParams.get('q')?.trim() || undefined
-    const rawLimit = auth.parsedUrl.searchParams.get('limit')
+    const params = auth.parsedUrl.searchParams
+    const status = parseStatusParam(params.get('status'))
+    const query = params.get('q')?.trim() || undefined
+    const rawLimit = params.get('limit')
     const parsedLimit = rawLimit ? Number(rawLimit) : undefined
     const payload = this.buildPublicPayload(
       auth.chatId,
       options.advertisedOrigin || options.liveOrigin,
       {
-        ...(status ? { status } : {}),
+        status,
+        board: params.get('view') === 'board',
+        offsets: {
+          list: Number(params.get('offset')),
+          ...Object.fromEntries(BOARD_STATUSES.map(key => [key, Number(params.get(key + 'Offset'))])),
+        },
         ...(query ? { query } : {}),
         ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
       },

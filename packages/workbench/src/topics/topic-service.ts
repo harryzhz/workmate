@@ -477,6 +477,19 @@ export class TopicService {
     )
   }
 
+  /** Use the card's original topic even if the session or latest responder has since changed. */
+  pendingTopicAnchor(item: {
+    readonly id: string
+    readonly chatType?: string
+    readonly chatId: string
+    readonly sessionId: string
+  }): string | undefined {
+    const pending = this.pendingTopics.get(item.id)
+    if (item.chatType !== 'group' || !pending || pending.chatId !== item.chatId ||
+      pending.sessionId !== item.sessionId) return undefined
+    return pending.topicAnchor
+  }
+
   private hasPendingInteraction(topic: Pick<ChatTopicRecord, 'chatId' | 'topicAnchor'>): boolean {
     for (const pending of this.pendingTopics.values()) {
       if (pending.chatId === topic.chatId && pending.topicAnchor === topic.topicAnchor) return true
@@ -832,9 +845,10 @@ export class TopicService {
     const turnAnchor = resolveCanonicalTopicAnchor({
       ...target, replyAnchorMessageId: input.replyToMessageId ?? execTurn?.replyToMessageId,
     })
-    const existing = this.host.store.topicRepo.resolveTopic(input.chatId, {
-      ...turnAnchor, sessionId: input.sessionId,
-    })
+    const repo = this.host.store.topicRepo
+    const existing = turnAnchor
+      ? repo.resolveTopic(input.chatId, turnAnchor)
+      : repo.findUniqueSessionTopic(input.chatId, input.sessionId)
     const remember = (topic: ChatTopicRecord) => {
       this.pendingTopics.set(input.interactionId, {
         chatId: topic.chatId, topicAnchor: topic.topicAnchor, sessionId: input.sessionId,
@@ -887,7 +901,8 @@ export class TopicService {
     precomputedAnchor: ResolvedTopicAnchorInfo | undefined,
     remember: (topic: ChatTopicRecord) => void,
   ): Promise<ChatTopicRecord | undefined> {
-    const binding = this.host.store.getBindingBySessionId?.(input.sessionId)
+    const candidate = this.host.store.getBindingBySessionId?.(input.sessionId)
+    const binding = candidate?.chatId === input.chatId && candidate.chatType !== 'p2p' ? candidate : undefined
     const botId = input.botId?.trim() || execTurn?.botId?.trim() || binding?.botId?.trim() || ''
     if (!botId) return undefined
 
@@ -994,11 +1009,11 @@ export class TopicService {
     readonly chatId: string
     readonly chatType?: string
   }): Promise<ChatTopicRecord | undefined> {
-    if (this.disposed || this.host.isDisposed?.() || input.chatType !== 'group') return undefined
-    const pending = this.pendingTopics.get(input.interactionId)
-    if (!pending || pending.chatId !== input.chatId || pending.sessionId !== input.sessionId) return undefined
+    if (this.disposed || this.host.isDisposed?.()) return undefined
+    const anchor = this.pendingTopicAnchor({ ...input, id: input.interactionId })
+    if (!anchor) return undefined
     this.pendingTopics.delete(input.interactionId)
-    const existing = this.host.store.topicRepo.getTopic(pending.chatId, pending.topicAnchor)
+    const existing = this.host.store.topicRepo.getTopic(input.chatId, anchor)
     if (!existing || existing.status !== 'waiting' || this.hasPendingInteraction(existing)) return existing
     return this.releaseWaitingTopic(existing)
   }

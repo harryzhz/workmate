@@ -61,6 +61,8 @@ import type {
   ScheduleView,
   SessionBinding,
   SessionPreviewPayload,
+  TaskQuery,
+  TasksPayload,
   TopicBoardSyncResponse,
   TopicChatTabSyncResponse,
   TopicStatus,
@@ -248,7 +250,7 @@ const seg = encodeURIComponent
 
 /** Typed client for the bridge's authenticated HTTP API. */
 export const bridgeApi = {
-  cockpit: () => request<CockpitPayload>('/cockpit'),
+  cockpit: () => request<CockpitPayload>('/cockpit?includePending=0'),
   approvals: () =>
     request<{ pending: PendingToolApprovalView[]; recent: ResolvedToolApprovalView[] }>('/approvals'),
   decideApproval: (approvalId: string, decision: ApprovalDecision) =>
@@ -673,6 +675,14 @@ export const bridgeApi = {
     post<{ matched: boolean }>('/desktop/open-ack', { requestId, opened }),
 
   unbind: (routeKey: string) => del(`/bindings/${seg(routeKey)}`),
+  taskBadge: (signal: AbortSignal) => request<{ waiting: number }>('/tasks/badge', { signal }),
+  tasks: (query: TaskQuery, signal: AbortSignal) => {
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== '') params.set(key, String(value))
+    }
+    return request<TasksPayload>(`/tasks?${params}`, { signal })
+  },
   topics: (
     params: {
       chatId?: string
