@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { MAX_PROGRAM_ANSWER } from '@workmate/live'
+import { MAX_PROGRAM_ANSWER } from '@workmate/apps'
 import { describe, expect, it, vi } from 'vitest'
 import type { AssistantTextDelta } from '../src/assistant-text-stream.js'
 import { reattachTurnAndCollectReply, runTurnAndCollectReply, type RunTurnOptions } from '../src/turn-runner.js'

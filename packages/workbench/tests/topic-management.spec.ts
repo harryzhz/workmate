@@ -1182,7 +1182,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
     const llmStream = vi.fn(async function* () {
       yield {
         type: 'text-delta',
-        text: '{"goal":"上线话题管理一期","progress":"已完成数据库迁移与命令开发 https://example.org/workmate-live#outputGrant","nextSteps":"执行 3981 E2E 实测"}',
+        text: '{"goal":"上线话题管理一期","progress":"已完成数据库迁移与命令开发 https://example.org/workmate-apps#outputGrant","nextSteps":"执行 3981 E2E 实测"}',
       }
       yield { type: 'finish', reason: { kind: 'stop' } }
     })
@@ -1207,7 +1207,7 @@ describe('topic slash commands (/title, /tasks, /topics, /summary, /done, /close
           messageId: 'om_1',
           senderType: 'user' as const,
           msgType: 'text',
-          text: '推进飞书话题管理一期开发 https://example.org/workmate-live#inputGrant',
+          text: '推进飞书话题管理一期开发 https://example.org/workmate-apps#inputGrant',
           createTimeMs: 1_700_000_000_000,
           resources: [],
         },

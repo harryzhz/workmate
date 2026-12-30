@@ -128,7 +128,7 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
     expect(tracker.result()).toBe('')
   })
 
-  it.each(['submit', 'reattach'])('rejects a failed page checkpoint after listener cleanup (%s)', async mode => {
+  it.each(['submit', 'reattach'])('rejects a failed answer checkpoint after listener cleanup (%s)', async mode => {
     const events = [
       { type: 'turn/start', seq: 1, data: { turn: 1 } },
       { type: 'assistant/message', seq: 2, data: { turn: 1, message: {
@@ -141,17 +141,17 @@ describe('TurnFinalReplyTracker & runTurnAndCollectReply', () => {
       listeners.add(cb)
       return () => listeners.delete(cb)
     } } as unknown as Context
-    const session = { id: 'session-page-' + mode, snapshotEvents: () => events } as unknown as Session
+    const session = { id: 'session-answer-' + mode, snapshotEvents: () => events } as unknown as Session
     const agent = { session, followup() {
       for (const event of events) for (const cb of listeners) cb(session, event)
     } } as unknown as Agent
     const failure = new Error('checkpoint failed')
-    const onLive = vi.fn(() => { throw failure })
+    const onAnswer = vi.fn(() => { throw failure })
     const pending = mode === 'submit'
-      ? runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '演示' }], { onLive })
-      : reattachTurnAndCollectReply(ctx, agent, { targetTurn: 1, onLive })
+      ? runTurnAndCollectReply(ctx, agent, [{ type: 'text', text: '演示' }], { onAnswer })
+      : reattachTurnAndCollectReply(ctx, agent, { targetTurn: 1, onAnswer })
     await expect(pending).rejects.toBe(failure)
-    expect(onLive).toHaveBeenCalledOnce()
+    expect(onAnswer).toHaveBeenCalledExactlyOnceWith({ seq: 2, redacted: true })
     expect(listeners.size).toBe(0)
   })
 

@@ -1398,7 +1398,7 @@ it('checks recall before returning cached quotes and before admitting their medi
   const transport = {
     isMessageRecalled: () => recalled,
     getMessageDetail: vi.fn(async () => ({
-      messageId: 'om_quote', msgType: 'post', text: '正文 https://example.org/workmate-live#grantMarker',
+      messageId: 'om_quote', msgType: 'post', text: '正文 https://example.org/workmate-apps#grantMarker',
       resources: [{ type: 'image', key: 'fixture' }],
     })),
     downloadResourceBuffer: vi.fn(async () => JPEG_BYTES),

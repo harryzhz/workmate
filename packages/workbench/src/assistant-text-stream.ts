@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { MAX_PROGRAM_ANSWER } from '@workmate/live'
+import { MAX_PROGRAM_ANSWER } from '@workmate/apps'
 import type { TurnCotInputEvent } from './cot-stream-controller.js'
 
 type Start = Extract<AssistantStreamFrame, { type: 'start' }>
@@ -109,7 +109,7 @@ export function subscribeAssistantStream(
   ctx: Context, sessionId: string, targetTurn: () => number | undefined,
   { onAssistantTextDelta, onCotEvent, onPreviewInvalidated }: AssistantStreamOptions,
 ) {
-  if (!onAssistantTextDelta && !onCotEvent) return
+  if (!onAssistantTextDelta && !onCotEvent && !onPreviewInvalidated) return
   let active: Start | undefined
   let text: OrderedText | undefined
   let step: number | undefined

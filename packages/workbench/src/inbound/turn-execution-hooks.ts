@@ -1,5 +1,5 @@
-import { createPreviewTurn } from '../live/preview-turn.js'
-import { pageTurn } from '../live/turn.js'
+import { createPreviewTurn } from '../apps/preview-turn.js'
+import { appsTurn } from '../apps/turn.js'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
 import type { TurnCotInputEvent } from '../cot-stream-controller.js'
@@ -17,7 +17,7 @@ export interface TurnCotPushTarget {
   push(event: TurnCotInputEvent): void
 }
 
-export interface TurnExecutionHooksHost extends Partial<Pick<InboundPipelineHost, 'store' | 'pendingQuestionForTurn' | 'liveAnswers'>> {
+export interface TurnExecutionHooksHost extends Partial<Pick<InboundPipelineHost, 'store' | 'pendingQuestionForTurn' | 'appsAnswers'>> {
   readonly ctx: {
     readonly logger: {
       info(message: string): void
@@ -146,27 +146,28 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
     signal: host.shutdownSignal,
     ...(preview && {
       onPreviewInput: preview.input,
-      onAssistantTextDelta: preview.delta,
       onPreviewInvalidated: preview.stop,
     }),
-    onLive: (proposal) => {
+    onAnswer: (answer) => {
       if (host.isDisposed() || isBatchCancelled()) return
       const turn = latestItem.activeTurn
-      if (mergedInput || turn.pageDelivery?.mode === 'batch-text') {
+      if (!mergedInput && !isSilenced() && turn.appsDelivery?.mode === 'explicit') turn.answer = answer
+      if (!answer.redacted) return
+      if (mergedInput || turn.appsDelivery?.mode === 'batch-text') {
         // Any member can survive a recall. Preserve the restriction on every pending row,
         // without replacing an existing single-recipient binding or retaining executable code.
         for (const { activeTurn } of batchItems) {
-          if (activeTurn.pageDelivery) continue
-          activeTurn.pageDelivery = pageTurn('batch-text', decision)
+          if (activeTurn.appsDelivery) continue
+          activeTurn.appsDelivery = appsTurn('batch-text', decision)
           registry.persistActiveTurn(activeTurn)
         }
         return
       }
       if (isSilenced()) return
-      turn.live = proposal
-      if (!turn.pageDelivery && latestItem.msg.senderType === 'user' && !latestItem.msg.localBusSynthetic &&
+      turn.answer = answer
+      if (!turn.appsDelivery && latestItem.msg.senderType === 'user' && !latestItem.msg.localBusSynthetic &&
           ['mention', 'p2p', 'active-thread'].includes(decision.trigger)) {
-        turn.pageDelivery = pageTurn('auto', decision)
+        turn.appsDelivery = appsTurn('auto', decision)
         registry.persistActiveTurn(turn)
       }
     },
@@ -175,7 +176,7 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
       ? {
           onCotEvent: (ev: TurnCotInputEvent) => {
             if (isSuppressed() || host.isDisposed()) return
-            if (!preview || preview.progress()) cotController.push(ev)
+            cotController.push(ev)
           },
         }
       : {}),
@@ -186,7 +187,6 @@ export function createTurnExecutionHooks(input: TurnExecutionHooksInput): RunTur
     onTurnBound: (info) => {
       onTurnBound?.(info)
       persistBinding(info.userMessageId, info.turn)
-      preview?.start()
     },
     onEventSeq: (seq) => {
       for (const item of batchItems) {

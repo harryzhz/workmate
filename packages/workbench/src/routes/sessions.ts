@@ -1,4 +1,4 @@
-import { liveAccess } from '../live.js'
+import { appsScope } from '../apps.js'
 import type { ObservabilityWindow } from '../observability-types.js'
 import { readSessionPreview, type SessionPreviewPayload } from '../session-preview.js'
 import { isSyntheticDreamRecordId } from '../types.js'
@@ -25,18 +25,18 @@ function parseCollabTaskWindow(raw: string | null): ObservabilityWindow | undefi
 export const sessionRoutes: readonly LarkRouteDefinition[] = [
   {
     method: 'POST',
-    pattern: '/sessions/:sessionId/live/:seq',
+    pattern: '/sessions/:sessionId/apps/:seq',
     policy: 'owner',
     maxBodyBytes: 2048,
     handler: async ({ manager, params, request }) => {
       const seq = Number(params.seq)
       if (!Number.isSafeInteger(seq) || seq < 0) return ok({ error: '无效回答' }, 400)
-      return ok(await manager.liveAnswers.owner(params.sessionId ?? '', seq, bodyRecord(request.body), request.signal))
+      return ok(await manager.appsAnswers.owner(params.sessionId ?? '', seq, bodyRecord(request.body), request.signal))
     },
   },
   {
     method: 'GET',
-    pattern: '/sessions/:sessionId/live',
+    pattern: '/sessions/:sessionId/apps',
     policy: 'owner',
     handler: ({ manager, params }) => {
       const id = params.sessionId ?? ''
@@ -45,13 +45,14 @@ export const sessionRoutes: readonly LarkRouteDefinition[] = [
       const owner = binding ?? managed
       if (!owner || owner.sessionId !== id || (managed && (managed.sessionId !== id ||
           managed.botId !== owner.botId || managed.chatId !== owner.chatId))) {
-        return ok({ ok: true, scope: null })
+        return ok({ ok: true, scope: null, answers: [] })
       }
       const origin = {
         botId: owner.botId, chatId: owner.chatId, larkAppId: binding?.larkAppId,
         chatType: binding?.chatType ?? (owner.trigger === 'p2p' ? 'p2p' : 'group'),
       }
-      return ok({ ok: true, ...liveAccess(manager.store.getBot(owner.botId), id, origin, manager.store) })
+      const scope = appsScope(manager.store.getBot(owner.botId), id, origin, manager.store)
+      return ok({ ok: true, scope, answers: scope ? manager.appsAnswers.answers(id) : [] })
     },
   },
   {

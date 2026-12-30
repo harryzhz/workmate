@@ -1,3 +1,4 @@
+import { MAX_APPS_BYTES } from '@workmate/apps'
 import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -67,6 +68,7 @@ export interface RuntimeSwarmCapability {
 }
 
 export interface ExternalRuntimeSummary {
+  readonly supportsApps?: boolean
   readonly id: string
   readonly displayName: string
   readonly description: string
@@ -244,7 +246,32 @@ export interface RuntimeSubscriptionQuotaQueryOptions {
 
 const DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS = 5 * 60_000
 
+export class AppsUnsupportedError extends Error {
+  readonly code = 'apps_unsupported'
+  constructor() {
+    super('Apps generation unavailable')
+    this.name = 'AppsUnsupportedError'
+  }
+}
+
+function unsupportedAppsCode(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('code' in error)) return false
+  return error.code === 'apps_unsupported' || error.code === 'MODEL_UNSUPPORTED' ||
+    error.code === 'UNKNOWN_MODEL' || error.code === 'NO_ADAPTER'
+}
+
+export interface AppsGenerationInput {
+  readonly agentPreset: string
+  readonly runtimeProfileId?: string
+  readonly model?: string
+  readonly provider?: string
+  readonly prompt: string
+  readonly signal: AbortSignal
+  readonly onDelta: (delta: string) => void
+}
+
 interface ExternalRuntimeDirectory {
+  generateApps?(input: AppsGenerationInput): Promise<string>
   list(): readonly ExternalRuntimeSummary[]
   get(id: string): ExternalRuntimeSummary | undefined
   listSkillDirs?(): readonly string[]
@@ -402,6 +429,67 @@ const BUILTIN_ORDER: Readonly<Record<string, number>> = {
  */
 export class RuntimeCatalog {
   constructor(private readonly ctx: Context) {}
+
+  /** One tool-free request. Never mount a preset, attach a session, or fall back to a different provider. */
+  async generateApps(input: AppsGenerationInput): Promise<string> {
+    try {
+      const directory = this.directory()
+      if (input.signal.aborted) throw new Error()
+      if (!input.agentPreset.trim()) throw new AppsUnsupportedError()
+      const external = directory?.get(input.agentPreset)
+      if (external) {
+        if (!directory?.generateApps || external.supportsApps === false) throw new AppsUnsupportedError()
+        const source = await directory.generateApps(input)
+        if (input.signal.aborted || !source.trim() || Buffer.byteLength(source) > MAX_APPS_BYTES) throw new Error()
+        return source
+      }
+      if (input.runtimeProfileId || !Object.hasOwn(BUILTIN_DSH_PRESETS, input.agentPreset) ||
+          typeof this.ctx.llm?.stream !== 'function') throw new AppsUnsupportedError()
+      const current = input.provider && input.model ? undefined : this.readAgentDefaultSelection()
+      const provider = input.provider || current?.provider
+      const model = input.model || current?.model
+      if (!provider || !model || this.isExternalProvider(provider) ||
+          (!input.provider && model !== current?.model) || (!input.model && provider !== current?.provider)) {
+        throw new AppsUnsupportedError()
+      }
+      return await this.nativeApps(input, provider, model)
+    } catch (error) {
+      if (!input.signal.aborted && unsupportedAppsCode(error)) throw new AppsUnsupportedError()
+      // Providers and process launchers can include request bodies, credentials or paths in errors.
+      throw new Error(input.signal.aborted ? 'Apps generation cancelled' : 'Apps generation failed')
+    }
+  }
+
+  private async nativeApps(input: AppsGenerationInput, provider: string, model: string): Promise<string> {
+    const stream = this.ctx.llm.stream({
+      provider, model, tools: [], maxTokens: 16_384, signal: input.signal,
+      messages: [{ role: 'user', content: [{ type: 'text', text: input.prompt }] }],
+    })
+    let source = ''
+    let bytes = 0
+    let finished = false
+    const streamed = new Set<number>()
+    for await (const chunk of stream) {
+      if (input.signal.aborted || finished || chunk.type === 'tool-call-delta' ||
+          (chunk.type === 'block-start' && chunk.blockType === 'tool-call') ||
+          (chunk.type === 'block-end' && chunk.block.type === 'tool-call')) throw new Error()
+      if (chunk.type === 'finish') {
+        if (chunk.reason.kind === 'error' && unsupportedAppsCode(chunk.reason.failure)) throw new AppsUnsupportedError()
+        if (chunk.reason.kind !== 'stop') throw new Error()
+        finished = true
+      }
+      const text = chunk.type === 'text-delta' ? chunk.text
+        : chunk.type === 'block-end' && chunk.block.type === 'text' && !streamed.has(chunk.index) ? chunk.block.text : ''
+      if (!text) continue
+      if (chunk.type === 'text-delta') streamed.add(chunk.index) // One entry per non-empty delta at most.
+      bytes += Buffer.byteLength(text)
+      if (bytes > MAX_APPS_BYTES) throw new Error()
+      source += text
+      input.onDelta(text)
+    }
+    if (!finished || input.signal.aborted || !source.trim()) throw new Error()
+    return source
+  }
 
   /** Provider id that owns a preset's model catalog; undefined for native presets. */
   providerFor(presetId: string): string | undefined {

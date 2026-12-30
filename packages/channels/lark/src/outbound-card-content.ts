@@ -1,4 +1,4 @@
-import { publicReplyBlocks, trimReplyEdges, type ReplyBlockOptions } from '@workmate/live'
+import { publicReplyBlocks, trimReplyEdges, type ReplyBlockOptions } from '@workmate/apps'
 import { stripCapabilityLinks } from './capability-links.js'
 import { FEISHU_CARD_FALLBACK_TEXT } from './cards.js'
 

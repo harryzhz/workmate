@@ -1,4 +1,4 @@
-import type { LiveDeliveryError } from '../live/delivery.js'
+import type { AppsDeliveryError } from '../apps/delivery.js'
 import { inferErrorCodeFromSummary } from '../observability-event-parsers.js'
 import type { InboundPayloadHydrator } from './payload-hydrator.js'
 import type { DeliverBatchReplyParams } from './reply-delivery.js'
@@ -17,7 +17,7 @@ export function recordClaimedReplyFailure(
   host: InboundPipelineHost,
   hydrator: InboundPayloadHydrator,
   params: DeliverBatchReplyParams,
-  error: FinalReplyError | LiveDeliveryError,
+  error: FinalReplyError | AppsDeliveryError,
 ): 'cancelled' | 'failed' {
   const { input, deliveryItem: item, normalizedQueueWaitMs, normalizedExecMs } = params
   const { bot, transport, acquired, effectiveDecision: decision, resolvedChatName, startedMs } = input

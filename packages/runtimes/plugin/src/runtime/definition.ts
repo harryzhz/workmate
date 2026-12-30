@@ -1,3 +1,4 @@
+import type { AppsGeneration } from '@workmate/runtime-codex'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CatalogModelEntry } from '../catalog-adapter.js'
 import type { ExternalAgent } from '../external-agent.js'
@@ -69,6 +70,7 @@ export interface ExternalRuntimeDefinition extends ExternalRuntimeSummary {
     options?: { readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
   ): readonly string[]
   probeModels(profile?: ExternalRuntimeProfile): Promise<readonly CatalogModelEntry[]>
+  generateApps?(input: AppsGeneration, profile?: ExternalRuntimeProfile): Promise<string>
   createDriver(host: ExternalRuntimeHost): ExternalRuntimeDriver
   /**
    * Optional authoritative local usage ledger reader (e.g. Agy SQLite steps + subagents,

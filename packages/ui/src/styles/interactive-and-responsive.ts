@@ -29,7 +29,7 @@ export const INTERACTIVE_AND_RESPONSIVE_CSS = `@media (hover: hover) {
   .fb-env-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 440px) {
-  .fb-page-overrides .fb-row { flex-direction: column; align-items: stretch; gap: 8px; }
-  .fb-page-overrides .fb-row-text { padding-right: 0; }
-  .fb-page-overrides .fb-row-control { max-width: 100%; }
+  .fb-apps-overrides .fb-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .fb-apps-overrides .fb-row-text { padding-right: 0; }
+  .fb-apps-overrides .fb-row-control { max-width: 100%; }
 }`

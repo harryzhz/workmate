@@ -171,8 +171,8 @@ export interface LarkPendingTurn {
     /** The topic was explicitly reassigned or reset while this turn was running. */
     readonly threadRetired?: true
     /** A later page must not be delivered, even if the result is not known yet. */
-    readonly pageSourceRecalled?: true
-    readonly pageDelivery?: import('./live/turn.js').PageTurn
+    readonly appsSourceRecalled?: true
+    readonly appsDelivery?: import('./apps/turn.js').AppsTurn
   }
   readonly senderName?: string
   readonly intermediateSentCount?: number

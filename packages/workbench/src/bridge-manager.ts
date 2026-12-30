@@ -29,7 +29,7 @@ import {
 import type { TopicInteraction } from './approval-policy.js'
 import { FeishuApprovalService } from './approval-service.js'
 import { resolveQuestionMember } from './ask-user-resume.js'
-import { LiveService } from './live/service.js'
+import { AppsService } from './apps/service.js'
 import { FeishuAskUserService, normalizeAskUserQuestions } from './ask-user-service.js'
 import { BotConnectionPool, type SeedDefaultCreatorAdminOptions } from './bot-connection-pool.js'
 import {
@@ -144,7 +144,7 @@ export class LarkBridgeManager {
   readonly dreaming: DreamingService
   readonly reminders: ProactiveReminderService
   readonly approvals: FeishuApprovalService
-  readonly liveAnswers: LiveService
+  readonly appsAnswers: AppsService
   readonly questions: FeishuAskUserService
   readonly platform: LarkPlatformManager
   readonly cliAuth: CliAuthEndpoint
@@ -194,7 +194,7 @@ export class LarkBridgeManager {
     this.runtimes = new RuntimeCatalog(ctx)
     this.workspaces = new WorkspaceGrouping(ctx, store)
     this.platform = new LarkPlatformManager(config.dataDir)
-    this.sessionViewer = new LarkSessionViewerService(ctx, store, all => this.liveAnswers?.follow.invalidate(all))
+    this.sessionViewer = new LarkSessionViewerService(ctx, store)
     this.topicBoardViewer = new TopicBoardViewerService(store, () => this.sessionViewer)
     this.directoryEnricher = new LarkDirectoryEnricher(this.platform, () => this.store.listBots())
     this.cliAuth = ensureCliAuthEndpoint(config.dataDir, config.publicBaseUrl, { deferWrite: true })
@@ -247,13 +247,10 @@ export class LarkBridgeManager {
     })
     const notifyActivityChange = () => this.drain.notifyWaitersIfQuiescent()
 
-    this.liveAnswers = new LiveService({
+    this.appsAnswers = new AppsService({
       store, signal: this.shutdownController.signal,
       origin: () => this.getAdvertisedWebOrigin(),
-      follow: {
-        secret: () => store.getViewerTicketSecret(),
-        canView: id => this.sessionViewer.canViewSession(id),
-      },
+      generate: input => this.runtimes.generateApps(input),
     })
     this.connections = new BotConnectionPool({
       ctx,
@@ -536,7 +533,7 @@ export class LarkBridgeManager {
     })
 
     this.inbound = new InboundPipeline({
-      liveAnswers: this.liveAnswers,
+      appsAnswers: this.appsAnswers,
       cancelQuestions: (scope) => this.questions.cancelMatching(scope),
       pendingQuestionForTurn: (sid, turnId) => this.questions.pendingQuestionForTurn(sid, turnId),
       ctx,

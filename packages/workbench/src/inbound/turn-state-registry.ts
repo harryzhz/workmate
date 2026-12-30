@@ -1,14 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { immediateOutcome, settleTopicTurn, type ImmediateHandoffs } from './topic-settlement.js'
-import type { PreviewRetirements } from '../live/preview-retirement.js'
-import { isPinnedPage } from '../live/turn.js'
+import type { PreviewRetirements } from '../apps/preview-retirement.js'
+import { isPinnedApps } from '../apps/turn.js'
 import {
-  matchesPageSource,
-  pageSource,
-  pageSourceIds,
-  type PageRecord,
-  type RoutingPage,
-} from './page-recall.js'
+  matchesAppsSource,
+  appsSource,
+  appsSourceIds,
+  type AppsRecord,
+  type RoutingApps,
+} from './apps-recall.js'
 import { MessageRecalls } from '../message-recalls.js'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -110,6 +110,7 @@ export function disabledCancelSummary(scope: DisableCancelScope, suffix: string)
 }
 
 export interface InflightCancelEntry {
+  readonly startedAtMs: number
   readonly humanThreadMention?: boolean
   readonly replayMentionIds?: Set<string>
   readonly botId: string
@@ -165,12 +166,12 @@ export function linkAbortSignals(signals: readonly (AbortSignal | undefined)[]):
 
 export interface ActiveTurnRecord {
   readonly replayMentionIds?: Set<string>
-  pageRecalled?: true
-  preview?: import('../live/preview-turn.js').PreviewTurn
+  appsRecalled?: true
+  preview?: import('../apps/preview-turn.js').PreviewTurn
   previewInput?: boolean
   mergedInput?: true
-  pageDelivery?: import('../live/turn.js').PageTurn
-  live?: import('../turn-stream-collector.js').LiveProposal
+  appsDelivery?: import('../apps/turn.js').AppsTurn
+  answer?: import('../turn-stream-collector.js').AppsAnswerRef
   readonly id: string
   readonly traceId: string
   readonly botId: string
@@ -232,7 +233,7 @@ export interface ActiveTurnRecord {
 }
 
 export interface InboundPipelineHost {
-  readonly liveAnswers?: import('../live/service.js').LiveService
+  readonly appsAnswers?: import('../apps/service.js').AppsService
   readonly pendingQuestionForTurn?: (sessionId: string, activeTurnId: string) => PendingQuestionDelivery | undefined
   readonly cancelQuestions?: (scope: { botId: string; chatId?: string; messageId?: string; sessionId?: string; routeKey?: string }) => number
   readonly ctx: Context
@@ -287,7 +288,7 @@ export interface RecoveryRunContext {
   readonly admissions?: readonly import('../storage/topic-admissions.js').TopicAdmission[]
   readonly replayMentionIds?: Set<string>
   readonly mergedInput?: true
-  readonly pageDelivery?: import('../live/turn.js').PageTurn
+  readonly appsDelivery?: import('../apps/turn.js').AppsTurn
   readonly questionReply?: import('../ask-user-resume.js').QuestionResume
   readonly pendingTurnId: string
   readonly existingReactionId?: string
@@ -398,18 +399,18 @@ export class TurnStateRegistry {
   readonly activeTurns = new Map<string, ActiveTurnRecord>()
   readonly executingTurnBySession = new Map<string, ExecutingTurnContext>()
   private readonly recalledMessages: MessageRecalls
-  // A natural question may turn into a page much later. Remember only its
+  // A natural question may turn into a apps much later. Remember only its
   // controller until the turn ends, without cancelling ordinary replies.
   private readonly withdrawnSources = new WeakSet<AbortController>()
   // Keep the live receipt through final delivery, after claimActiveTurn
   // removes the record from activeTurns but before the caller untracks it.
-  private readonly pageInputs = new WeakMap<AbortController, () => RoutingPage | undefined>()
+  private readonly appsInputs = new WeakMap<AbortController, () => RoutingApps | undefined>()
   private readonly inflightCancels = new Set<InflightCancelEntry>()
   // Admission ends at submission. Retiring a route must not cancel a running agent.
   private readonly threadAdmissions = new WeakMap<AbortSignal, AbortController>()
 
   constructor(private readonly host: InboundPipelineHost) {
-    this.recalledMessages = host?.liveAnswers?.recalls ?? new MessageRecalls()
+    this.recalledMessages = host?.appsAnswers?.recalls ?? new MessageRecalls()
   }
 
   getExecutingTurnContext(sessionId: string): ExecutingTurnContext | undefined {
@@ -758,16 +759,16 @@ export class TurnStateRegistry {
     return this.recalledMessages.mark(botId, messageId, nowMs)
   }
 
-  isPageTurnRecalled(turn: PageRecord): boolean {
-    const source = pageSource(turn)
-    if (!source || !isPinnedPage(source.page)) return false
-    if (!turn.pageRecalled && !turn.inboundMsg?.pageSourceRecalled &&
+  isAppsTurnRecalled(turn: AppsRecord): boolean {
+    const source = appsSource(turn)
+    if (!source || !isPinnedApps(source.apps)) return false
+    if (!turn.appsRecalled && !turn.inboundMsg?.appsSourceRecalled &&
         !(turn.cancelController && this.withdrawnSources.has(turn.cancelController)) &&
-        !this.host.store.pendingPageSourceRecalled?.(turn.id) &&
-        !this.host.liveAnswers?.hasRecalled?.(source.msg,
-          pageSourceIds(source, 'lifecycleState' in turn ? this.host.liveAnswers.retirements : undefined))) return false
-    if ('lifecycleState' in turn) turn.pageRecalled = true
-    this.host.store.retirePageTurn?.(turn.id)
+        !this.host.store.pendingAppsSourceRecalled?.(turn.id) &&
+        !this.host.appsAnswers?.hasRecalled?.(source.msg,
+          appsSourceIds(source, 'lifecycleState' in turn ? this.host.appsAnswers.retirements : undefined))) return false
+    if ('lifecycleState' in turn) turn.appsRecalled = true
+    this.host.store.retireAppsTurn?.(turn.id)
     return true
   }
 
@@ -796,8 +797,8 @@ export class TurnStateRegistry {
     messageId: string,
     controller: AbortController,
     meta?: {
-      readonly pageTurn?: PageRecord
-      readonly routingPage?: RoutingPage
+      readonly appsTurn?: AppsRecord
+      readonly routingApps?: RoutingApps
       readonly humanThreadMention?: boolean
       readonly replayMentionIds?: Set<string>
       readonly routeKey?: string
@@ -816,6 +817,7 @@ export class TurnStateRegistry {
       }
     }
     const entry: InflightCancelEntry = {
+      startedAtMs: Date.now(),
       humanThreadMention: meta?.humanThreadMention,
       replayMentionIds,
       botId,
@@ -830,17 +832,17 @@ export class TurnStateRegistry {
       ...(meta?.senderOpenId ? { senderOpenId: meta.senderOpenId } : {}),
       controller,
     }
-    const source = meta?.routingPage
-    const previous = meta?.pageTurn
-    if (previous) this.pageInputs.set(controller, () => pageSource(previous))
-    else if (source) this.pageInputs.set(controller, () => source)
-    if (source && this.host.liveAnswers?.hasRecalled?.(source.msg, pageSourceIds(source))) {
+    const source = meta?.routingApps
+    const previous = meta?.appsTurn
+    if (previous) this.appsInputs.set(controller, () => appsSource(previous))
+    else if (source) this.appsInputs.set(controller, () => source)
+    if (source && this.host.appsAnswers?.hasRecalled?.(source.msg, appsSourceIds(source))) {
       this.withdrawnSources.add(controller)
-      if (isPinnedPage(source.page)) controller.abort(createRecalledAbortError())
+      if (isPinnedApps(source.apps)) controller.abort(createRecalledAbortError())
     }
     this.inflightCancels.add(entry)
     return () => {
-      this.pageInputs.delete(controller)
+      this.appsInputs.delete(controller)
       this.inflightCancels.delete(entry)
     }
   }
@@ -1145,10 +1147,10 @@ export class TurnStateRegistry {
     if (!messageId) return
 
     const chatId = event.chatId?.trim() || undefined
-    const scope = this.host.liveAnswers?.revokeSource(botId, messageId, chatId)
-    const pageChat = scope?.chatId ?? chatId
+    const scope = this.host.appsAnswers?.revokeSource(botId, messageId, chatId, event.recallType ?? 'unknown')
+    const appsChat = scope?.chatId ?? chatId
     // An administrator withdrawal cannot be an echo of the author's own DELETE.
-    const deleting = event.recallType === 'group_admin' ? undefined : this.host.liveAnswers?.retirements
+    const deleting = event.recallType === 'group_admin' ? undefined : this.host.appsAnswers?.retirements
     const firstSeen = !stopping && (scope?.firstSeen ??
       this.recalledMessages.mark(botId, messageId, Date.now(), chatId))
     const matches = (item: Pick<InflightCancelEntry, 'botId' | 'messageId' | 'chatId'>) =>
@@ -1160,11 +1162,11 @@ export class TurnStateRegistry {
     // Complete cancellation before touching persisted handoffs, waiting questions or audit rows.
     for (const turn of this.activeTurns.values()) {
       if (turn.settled) continue
-      const source = pageSource(turn)
-      if (matchesPageSource(source, botId, messageId, pageChat, deleting)) {
+      const source = appsSource(turn)
+      if (matchesAppsSource(source, botId, messageId, appsChat, deleting)) {
         if (turn.cancelController) this.withdrawnSources.add(turn.cancelController)
-        if (isPinnedPage(source?.page)) {
-          turn.pageRecalled = true
+        if (isPinnedApps(source?.apps)) {
+          turn.appsRecalled = true
           turn.cancelController?.abort(reason)
           matchedAny = true
         }
@@ -1178,10 +1180,10 @@ export class TurnStateRegistry {
     for (const entry of [...this.inflightCancels]) {
       // Retire the original mention for this replay even after the recall cache expires.
       if (entry.botId === botId && (!chatId || entry.chatId === chatId)) entry.replayMentionIds?.delete(messageId)
-      const source = this.pageInputs.get(entry.controller)?.()
-      const affected = matchesPageSource(source, botId, messageId, pageChat, deleting)
+      const source = this.appsInputs.get(entry.controller)?.()
+      const affected = matchesAppsSource(source, botId, messageId, appsChat, deleting)
       if (affected) this.withdrawnSources.add(entry.controller)
-      if (!(firstSeen && matches(entry)) && !(affected && isPinnedPage(source?.page))) continue
+      if (!(firstSeen && matches(entry)) && !(affected && isPinnedApps(source?.apps))) continue
       matchedAny = true
       entry.controller.abort(reason)
     }
@@ -1197,8 +1199,8 @@ export class TurnStateRegistry {
         ...turn, inboundMsg: { ...msg, replayMentionIds },
       }))
     }
-    const pages = this.retirePendingPages(pending ?? [], botId, messageId, pageChat, deleting)
-    if (pages.size) matchedAny = true
+    const retiredApps = this.retirePendingApps(pending ?? [], botId, messageId, appsChat, deleting)
+    if (retiredApps.size) matchedAny = true
     if (!firstSeen) return
     const buffered = listenerDebounce.cancelMessage(botId, messageId, chatId)
     this.recallCleanup('取消关联提问', () => this.host.cancelQuestions?.({ botId, chatId, messageId }))
@@ -1213,7 +1215,7 @@ export class TurnStateRegistry {
     }
 
     for (const turn of pending ?? []) {
-      if (!matches(turn) || this.activeTurns.has(turn.id) || pages.has(turn.id)) continue
+      if (!matches(turn) || this.activeTurns.has(turn.id) || retiredApps.has(turn.id)) continue
       const deleted = this.recallCleanup('删除待恢复轮次', () => this.host.store.deletePendingTurn(turn.id))
       if (!deleted) continue
       matchedAny = true
@@ -1234,22 +1236,22 @@ export class TurnStateRegistry {
     if (matchedAny) this.host.ctx.logger.info('[workmate] 原消息已撤回，已取消关联轮次')
   }
 
-  private retirePendingPages(pending: readonly LarkPendingTurn[], bot: string, id: string, chat?: string,
+  private retirePendingApps(pending: readonly LarkPendingTurn[], bot: string, id: string, chat?: string,
     deleting?: PreviewRetirements) {
     const confirmed = new Set<string>()
     const undecided: string[] = []
     for (const turn of pending) {
-      const source = pageSource(this.activeTurns.get(turn.id) ?? turn)
-      if (!source || !matchesPageSource(source, bot, id, chat, deleting)) continue
-      if (isPinnedPage(source.page)) {
+      const source = appsSource(this.activeTurns.get(turn.id) ?? turn)
+      if (!source || !matchesAppsSource(source, bot, id, chat, deleting)) continue
+      if (isPinnedApps(source.apps)) {
         confirmed.add(turn.id)
-      } else if (!source.page && !turn.inboundMsg?.mergedInput && source.msg.senderType === 'user' &&
+      } else if (!source.apps && !turn.inboundMsg?.mergedInput && source.msg.senderType === 'user' &&
           ['mention', 'active-thread', 'p2p'].includes(turn.trigger)) {
         undecided.push(turn.id)
       }
     }
     if (confirmed.size || undecided.length) {
-      this.recallCleanup('清理已撤回交互页', () => this.host.store.recallPendingPages([...confirmed], undecided))
+      this.recallCleanup('清理已撤回Apps', () => this.host.store.recallPendingApps([...confirmed], undecided))
     }
     return confirmed
   }
@@ -1330,7 +1332,7 @@ export class TurnStateRegistry {
     options: { readonly preserveLiveAgents?: boolean } = {},
   ): void {
     if (record.settled) return
-    if (this.isPageTurnRecalled(record)) {
+    if (this.isAppsTurnRecalled(record)) {
       transitionTurnLifecycle(record, 'cancelled_recall', { settle: true })
       this.activeTurns.delete(record.id)
       this.host.onActivityChange?.()
@@ -1378,8 +1380,8 @@ export class TurnStateRegistry {
     const nowMs = Date.now()
     const record: ActiveTurnRecord = {
       ...input,
-      ...(input.id && input.inboundMsg && this.host.store.pendingPageSourceRecalled?.(input.id) &&
-        { inboundMsg: { ...input.inboundMsg, pageSourceRecalled: true as const } }),
+      ...(input.id && input.inboundMsg && this.host.store.pendingAppsSourceRecalled?.(input.id) &&
+        { inboundMsg: { ...input.inboundMsg, appsSourceRecalled: true as const } }),
       id: input.id || randomUUID(),
       status: 'running',
       lifecycleState: 'running',
@@ -1391,7 +1393,7 @@ export class TurnStateRegistry {
       settled: false,
       reactionRemoved: false,
     }
-    if (record.cancelController) this.pageInputs.set(record.cancelController, () => pageSource(record))
+    if (record.cancelController) this.appsInputs.set(record.cancelController, () => appsSource(record))
     this.activeTurns.set(record.id, record)
     this.persistActiveTurn(record)
     this.host.onActivityChange?.()
@@ -1403,17 +1405,17 @@ export class TurnStateRegistry {
     options: { readonly force?: boolean } = {},
   ): void {
     if (!options.force && (record.settled || this.host.isDisposed())) return
-    if (isPinnedPage(record.pageDelivery)) {
+    if (isPinnedApps(record.appsDelivery)) {
       // A second shutdown snapshot can arrive after the row was withdrawn
       // while the progress card was being detached. Never recreate it.
       if (options.force && this.host.store.hasPendingTurn && !this.host.store.hasPendingTurn(record.id)) return
-      if (this.isPageTurnRecalled(record)) {
+      if (this.isAppsTurnRecalled(record)) {
         record.cancelController?.abort(createRecalledAbortError())
         return
       }
     }
     const sourceRecalled = (record.cancelController && this.withdrawnSources.has(record.cancelController)) ||
-      (options.force && this.host.store.pendingPageSourceRecalled?.(record.id))
+      (options.force && this.host.store.pendingAppsSourceRecalled?.(record.id))
     this.host.store.upsertPendingTurn({
       id: record.id,
       botId: record.botId,
@@ -1437,9 +1439,9 @@ export class TurnStateRegistry {
           mentions: record.inboundMsg.mentions.filter(m => m.openId !== record.inboundMsg?.botOpenId),
         }),
         ...(this.isThreadRetired(record.cancelController?.signal) && { threadRetired: true as const }),
-        ...(sourceRecalled && { pageSourceRecalled: true as const }),
+        ...(sourceRecalled && { appsSourceRecalled: true as const }),
         ...(record.mergedInput && { mergedInput: true as const }),
-        ...(record.pageDelivery && { pageDelivery: record.pageDelivery }),
+        ...(record.appsDelivery && { appsDelivery: record.appsDelivery }),
       } }),
       ...(record.senderName ? { senderName: record.senderName } : {}),
       intermediateSentCount: record.intermediateSentCount,
@@ -1476,7 +1478,7 @@ export class TurnStateRegistry {
     }
     transitionTurnLifecycle(record, finalState, { settle: true })
     this.activeTurns.delete(record.id)
-    if (record.pageRecalled && isPinnedPage(record.pageDelivery)) this.host.store.retirePageTurn(record.id)
+    if (record.appsRecalled && isPinnedApps(record.appsDelivery)) this.host.store.retireAppsTurn(record.id)
     else this.host.store.deletePendingTurn(record.id)
     this.host.onActivityChange?.()
     return true

@@ -1,4 +1,4 @@
-import { pageLinks, type PageEntry } from './page-entry.js'
+import { appsLinks, type AppsEntry } from './apps-entry.js'
 import {
   measureLeadingIndent,
   splitMarkdownSegments,
@@ -17,13 +17,13 @@ const NON_SPACE_NON_PUNCT_BEFORE_RE = /[\p{L}\p{N}]$/u
 const NON_SPACE_NON_PUNCT_AFTER_RE = /^[\p{L}\p{N}]/u
 
 export interface LarkPostPayloadOptions {
-  readonly page?: PageEntry
+  readonly apps?: AppsEntry
   readonly title?: string
   readonly footer?: ReplyFooterOptions
 }
 
 export interface ReplyPostOptions extends ReplyFooterOptions {
-  readonly page?: PageEntry
+  readonly apps?: AppsEntry
   readonly title?: string
   readonly markdown: string
 }
@@ -391,11 +391,11 @@ export function buildLarkPostPayload(
     ? emotionParagraphs.map((paragraph) => paragraph.map((node) => ({ ...node })))
     : [[{ tag: 'md', text: formatMarkdownForLarkPost(markdown) || trimInvisibleText(markdown) || ' ' }]]
 
-  if (options.page) {
-    content.push([{ tag: 'hr' }], [{ tag: 'a', text: '打开交互页', href: pageLinks(options.page).sidebar }])
+  if (options.apps) {
+    content.push([{ tag: 'hr' }], [{ tag: 'a', text: '打开 Apps', href: appsLinks(options.apps).sidebar }])
   }
   const footer = options.footer
-  const footerParts = footer && resolveReplyFooterParts(options.page ? { ...footer, sessionUrl: undefined } : footer)
+  const footerParts = footer && resolveReplyFooterParts(options.apps ? { ...footer, sessionUrl: undefined } : footer)
   if (footerParts) {
     content.push([{ tag: 'hr' }])
     content.push([{ tag: 'md', text: formatPostReplyFooterMarkdown(footerParts) }])
@@ -412,7 +412,7 @@ export function buildLarkPostPayload(
 export function buildReplyPost(options: ReplyPostOptions): Record<string, unknown> {
   return buildLarkPostPayload(options.markdown, {
     ...(options.title ? { title: options.title } : {}),
-    page: options.page,
+    apps: options.apps,
     footer: options,
   })
 }

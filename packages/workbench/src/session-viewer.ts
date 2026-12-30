@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { encodeBase64Url, singleHeader } from './http-navigation-guard.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveEffectiveGuestReadOnly } from '@workmate/channel-lark'
-import { viewerFrames, viewerHistory } from './live/viewer-projection.js'
+import { viewerFrames, viewerHistory } from './apps/viewer-projection.js'
 import { LARK_SESSION_OPEN_PATH } from './session-handoff.js'
 import type { LarkBridgeStore } from './store.js'
 
@@ -684,7 +684,6 @@ export class LarkSessionViewerService {
   constructor(
     private readonly ctx: Context,
     private readonly store: LarkBridgeStore,
-    private readonly invalidateLive?: (all: boolean) => void,
   ) {}
 
   attachToHost(): void {
@@ -781,7 +780,6 @@ export class LarkSessionViewerService {
    * changes or secret rotation, disposing any peers that are no longer allowed.
    */
   invalidateAccess(disposeAllPeers = false): void {
-    this.invalidateLive?.(disposeAllPeers)
     this.remoteAccess()?.invalidate()
     for (const [sid, entry] of [...this.peers.entries()]) {
       if (disposeAllPeers || !this.canViewSession(sid)) {

@@ -1,4 +1,4 @@
-import { stripCapabilityLinks } from '@workmate/live/page-privacy'
+import { stripCapabilityLinks } from '@workmate/apps/apps-privacy'
 export { stripCapabilityLinks }
 
 // Keep --raw valid JSON, including escaped slashes, and project malformed bodies as text.

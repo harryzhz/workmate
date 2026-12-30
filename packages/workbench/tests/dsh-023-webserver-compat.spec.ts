@@ -327,11 +327,11 @@ describe('DSH 0.2.3-alpha.2 WebServer & Connection compatibility (backward compa
       expect(host.routes[1]?.path).toBe('/workmate/chat-board')
       expect(host.routes[1]?.auth).toBe('anonymous')
       expect(host.routes[2]).toMatchObject({ path: '/workmate/tasks', kind: 'exact', auth: 'anonymous' })
-      expect(host.routes[3]).toMatchObject({ path: '/workmate-live', kind: 'exact', auth: 'anonymous' })
-      const shell = await host.dispatchHttp({ url: '/workmate-live', headers: { host: '127.0.0.1:54321' } })
+      expect(host.routes[3]).toMatchObject({ path: '/workmate-apps', kind: 'exact', auth: 'anonymous' })
+      const shell = await host.dispatchHttp({ url: '/workmate-apps', headers: { host: '127.0.0.1:54321' } })
       expect(shell.status).toBe(200)
-      expect(shell.body).toContain('<title>WorkMate 交互页</title>')
-      expect(await host.dispatchHttp({ url: '/workmate-live', headers: { host: 'elsewhere.invalid' } }))
+      expect(shell.body).toContain('<title>WorkMate Apps</title>')
+      expect(await host.dispatchHttp({ url: '/workmate-apps', headers: { host: 'elsewhere.invalid' } }))
         .toMatchObject({ status: 403 })
 
       const endpoint = JSON.parse(readFileSync(join(dir, 'cli-endpoint.json'), 'utf8')) as {

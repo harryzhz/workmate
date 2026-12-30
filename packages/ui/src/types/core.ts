@@ -135,8 +135,8 @@ export interface GroupRouterConfig {
 }
 
 export interface BotExperimentalConfig {
-  live: boolean
-  livePreview?: boolean
+  apps: boolean
+  appsPreview?: boolean
   dreaming: BotDreamingConfig
   proactive: BotProactiveConfig
 }
@@ -395,8 +395,8 @@ export interface GroupConfig {
   topicStatusReaction?: Inheritable<'on' | 'off'>
   topicBoardEnabled?: Inheritable<'on' | 'off'>
   topicChatTabEnabled?: Inheritable<'on' | 'off'>
-  liveEnabled?: Inheritable<'on' | 'off'>
-  livePreviewEnabled?: Inheritable<'on' | 'off'>
+  appsEnabled?: Inheritable<'on' | 'off'>
+  appsPreviewEnabled?: Inheritable<'on' | 'off'>
   signatureMode: 'inherit' | 'custom' | 'off'
   signature: string
   router?: GroupRouterConfig

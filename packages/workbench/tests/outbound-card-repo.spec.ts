@@ -288,7 +288,7 @@ describe('Migration 032 & OutboundCardRepo (cross-bot persistent card backfill)'
 it('projects old cache rows and audit summaries safely, and persists recall across a restart or a late send', () => {
   const dir = makeTempDir()
   const first = new LarkBridgeStore(dir)
-  const grant = encodeURIComponent(encodeURIComponent('https://example.org/workmate-live#grantMarker'))
+  const grant = encodeURIComponent(encodeURIComponent('https://example.org/workmate-apps#grantMarker'))
   const entry = { messageId: 'om_existing', chatId: 'oc_source', botId: 'bot-a', text: '公开正文 ' + grant, updatedAtMs: Date.now() }
   try {
     const repo = first.outboundCardRepo

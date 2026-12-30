@@ -7,6 +7,8 @@ import type { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import type { AskUserQuestionItem, UserQuestionService } from '@deepseek-ai/dsh-user-questions'
 import {
   CodexRuntimeClient,
+  appsUnsupported,
+  generateCodexApps,
   type CodexApprovalDecision,
   type CodexApprovalRequest,
   type CodexUserInputAnswer,
@@ -361,6 +363,13 @@ export function createCodexRuntime(
       } finally {
         isolated?.cleanup()
       }
+    },
+    // Other app-server implementations cannot attest to the same isolation contract.
+    generateApps: spec.id !== 'codex' ? undefined : async (input, profile) => {
+      if (profile?.args?.length || profile?.argsMode === 'replace') throw appsUnsupported()
+      const plan = resolveRuntimeLaunchPlan(spec, profile)
+      const requiredEnv = [...Object.keys(spec.env), ...Object.keys(profile?.env ?? {})]
+      return generateCodexApps({ ...plan, requiredEnv }, { ...input, model: input.model || plan.defaultModel || spec.defaultModel })
     },
     createDriver: ({ ctx, agent, profile }) => new CodexDriverAdapter(ctx, agent, spec, profile),
     readExternalUsageLedger: (externalId, opts) =>

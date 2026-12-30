@@ -70,6 +70,8 @@ flowchart LR
 | 群聊 · 斜杠命令（`@Bot /status` 等） | `groupSessionMode === 'chat'` 时用 `chat`，否则按 `thread` 规则解析 | 同绑定透明解析（在原引用或新话题内发 `/new` 均作用于同一会话） |
 | 定时任务 / 提醒事项推送后回写 | 发回原话题时用 `replyToMessageId`；群内直发时用 `sent.messageId` | 若飞书返回 `sent.threadId`，同步挂为别名；替换同路由旧会话时安全释放空闲旧句柄 |
 
+Apps 在 `per_message` 下仍按原消息隔离。正文送达后，后台任务用本题身份和原受众回执复核发布权限，不创建可复用绑定。飞书只发终稿入口。停止指令先精确匹配运行中的回合、入站请求和后台生成。群顶层没有命中时，只在同一伙伴、群和发起人范围内按原始开始时间选择最近任务，重叠的同一消息只计一次。
+
 > **CLI 与提醒锚点跟随**：正在执行互动回合的会话（`ExecutingTurnContext`）会以当前执行回合的真实消息/话题上下文为第一真相，确保 `workmate send` / `workmate history` / 提醒创建精准命中当前话题（兼容 `sessionMode: chat`、`per_message` 与历史多别名绑定）；无活跃执行回合时再回退读取持久化绑定的最新 `om_*` 锚点。
 
 ---

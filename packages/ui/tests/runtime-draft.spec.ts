@@ -128,68 +128,68 @@ describe('runtime draft submission', () => {
 
   it('saves draft sharing separately and restores partner consent when reopening the editor', async () => {
     const toggle = (name: string) => document.querySelector('button[aria-label="' + name + '"]')
-    const label = '生成时实时预览'
-    expect(bot.experimental.livePreview).toBe(false)
+    const label = '飞书实时预览'
+    expect(bot.experimental.appsPreview).toBe(false)
     const legacy = { ...bot.experimental }
-    delete legacy.livePreview
+    delete legacy.appsPreview
     const save = await openEditor('bot', { ...bot, experimental: legacy })
     await click(button('实验性'))
     expect(toggle(label)?.getAttribute('aria-checked')).toBe('false')
-    expect(document.body.textContent).toContain('向本题接收者分享生成中的内容')
-    await click(toggle('WorkMate 交互页'))
+    expect(document.body.textContent).toContain('允许本题接收者通过飞书卡片查看草稿')
+    await click(toggle('WorkMate Apps'))
     expect(toggle(label)?.getAttribute('aria-checked')).toBe('false')
     await click(toggle(label))
     await click(button('保存'))
     const edited = save.mock.calls.at(-1)![0]
-    expect(edited.experimental).toMatchObject({ live: true, livePreview: true })
+    expect(edited.experimental).toMatchObject({ apps: true, appsPreview: true })
     const again = await openEditor('bot', { ...bot, ...edited })
     await click(button('实验性'))
     expect(toggle(label)?.getAttribute('aria-checked')).toBe('true')
     await click(toggle(label))
     await click(button('保存'))
-    expect(again.mock.calls.at(-1)![0].experimental).toMatchObject({ live: true, livePreview: false })
+    expect(again.mock.calls.at(-1)![0].experimental).toMatchObject({ apps: true, appsPreview: false })
   })
 
-  it('restores Live overrides by group and shows the current partner default without changing collaboration', async () => {
+  it('restores Apps overrides by group and shows the current partner default without changing collaboration', async () => {
     vi.spyOn(bridgeApi, 'groupCollabCandidates').mockResolvedValue([])
     const onSave = vi.fn().mockResolvedValue(undefined)
-    const open = async (chatId: string, live: boolean, config?: GroupConfig) => {
-      const record = { ...bot, experimental: { ...bot.experimental, live, livePreview: live } }
+    const open = async (chatId: string, apps: boolean, config?: GroupConfig) => {
+      const record = { ...bot, experimental: { ...bot.experimental, apps, appsPreview: apps } }
       const initial = groupTarget(record)
       const target = { ...initial, chatId, config: { ...(config ?? initial.config), chatId, runtimeMode: 'inherit' as const } }
       await act(async () => root.render(createElement(GroupConfigDialog, {
         ...botProps, bots: [record], target, onSave, listenerTemplates: [],
       })))
       await click(button('实验性'))
-      return control('WorkMate 交互页')?.textContent
+      return control('WorkMate Apps')?.textContent
     }
     expect(await open('room-a', false)).toBe('跟随数字伙伴（关闭）')
-    const preview = '生成时实时预览'
+    const preview = '飞书实时预览'
     expect(control(preview)?.textContent).toBe('跟随数字伙伴（关闭）')
-    await choose('WorkMate 交互页', 'on')
+    await choose('WorkMate Apps', 'on')
     expect(control(preview)?.textContent).toBe('跟随数字伙伴（关闭）')
     await choose(preview, 'on')
     await click(button('保存'))
     const first = onSave.mock.calls.at(-1)![0]
-    expect(first).toMatchObject({ botId: bot.id, chatId: 'room-a', liveEnabled: 'on', livePreviewEnabled: 'on' })
+    expect(first).toMatchObject({ botId: bot.id, chatId: 'room-a', appsEnabled: 'on', appsPreviewEnabled: 'on' })
     expect(onSave.mock.calls.at(-1)![1]).toBeUndefined()
     expect(await open('room-b', true)).toBe('跟随数字伙伴（开启）')
     expect(control(preview)?.textContent).toBe('跟随数字伙伴（开启）')
     await choose(preview, 'off')
-    await choose('WorkMate 交互页', 'off')
+    await choose('WorkMate Apps', 'off')
     await click(button('保存'))
     const second = onSave.mock.calls.at(-1)![0]
-    expect(second).toMatchObject({ chatId: 'room-b', liveEnabled: 'off', livePreviewEnabled: 'off' })
+    expect(second).toMatchObject({ chatId: 'room-b', appsEnabled: 'off', appsPreviewEnabled: 'off' })
     expect(await open('room-a', false, first)).toBe('开启')
     expect(control(preview)?.textContent).toBe('开启')
     expect(await open('room-b', true, second)).toBe('关闭')
     expect(control(preview)?.textContent).toBe('关闭')
     await choose(preview, 'inherit')
-    await choose('WorkMate 交互页', 'inherit')
+    await choose('WorkMate Apps', 'inherit')
     await click(button('保存'))
     const reset = onSave.mock.calls.at(-1)![0]
-    expect(reset.liveEnabled).toBe('inherit')
-    expect(reset.livePreviewEnabled).toBe('inherit')
+    expect(reset.appsEnabled).toBe('inherit')
+    expect(reset.appsPreviewEnabled).toBe('inherit')
     expect(await open('room-b', false, reset)).toBe('跟随数字伙伴（关闭）')
   })
 
