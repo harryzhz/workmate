@@ -85,9 +85,11 @@ export class BackgroundTaskScope {
 
   trackTask<T>(promise: Promise<T>): Promise<T> {
     this.inFlightTasks.add(promise)
-    void promise.finally(() => {
+    // A discarded finally() would reject even when the caller handles the original error.
+    const cleanup = () => {
       this.inFlightTasks.delete(promise)
-    })
+    }
+    void promise.then(cleanup, cleanup)
     return promise
   }
 
