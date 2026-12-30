@@ -302,6 +302,9 @@ export class LarkBridgeManager {
           )
         })
       },
+      onBotReconnected: () => {
+        if (this.drain.phase === 'running' && !this.disposed) this.maintainChatTabs('ready')
+      },
       onChatsSynced: (_botId, chats) => {
         if (this.disposed || chats.length === 0) return
         const chatIds = chats.map((c) => c.chatId)

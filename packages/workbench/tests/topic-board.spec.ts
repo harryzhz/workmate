@@ -1241,6 +1241,273 @@ describe('TopicBoardService lifecycle, rolling, degradation, callbacks & Chat Ta
   })
 })
 
+describe('Chat Tab maintenance with multiple partners', () => {
+  const chatId = 'oc_team'
+  const origin = 'https://workmate.example.com'
+  const day = 86_400_000
+  let cleanup: (() => void) | undefined
+  afterEach(() => { cleanup?.(); cleanup = undefined })
+
+  function setup({ pin = true, team = false } = {}) {
+    const store = new LarkBridgeStore(createTempDir())
+    const ctx = makeMockCtx()
+    const viewer = new TopicBoardViewerService(store)
+    let now = Date.now()
+    const a = store.upsertBot(makeBot())
+    const b = store.upsertBot(makeBot({ id: 'peer', name: 'Peer', larkAppId: 'cli_peer', topicChatTabEnabled: true }))
+    const setTab = (bot: LarkBotConfig, enabled: boolean) => store.upsertGroup({
+      botId: bot.id, chatId, enabled: true, topicChatTabEnabled: enabled ? 'on' : 'off',
+      topicBoardEnabled: bot.id === a.id && pin ? 'on' : 'off',
+    })
+    setTab(a, false)
+    setTab(b, true)
+    for (const bot of [a, b]) {
+      store.mergeDiscoveredChats(bot.id, [{
+        botId: bot.id, botName: bot.name, larkAppId: bot.larkAppId, chatId, name: 'Demo',
+      }])
+    }
+    if (team) {
+      store.collabTeamRepo.upsertTeam({
+        id: 'team', name: 'Demo', coordinatorMemberId: a.id,
+        members: [a, b].map(({ id }) => ({ memberId: id, botId: id, roleName: id, roleSummary: 'Test' })),
+      })
+      store.collabTeamRepo.upsertBinding({ chatId, teamId: 'team', enabled: true, coordinatorMemberId: a.id })
+    }
+    const repo = store.topicBoardRepo
+    if (pin) {
+      repo.updateBoardMessage(chatId, {
+        botId: a.id, boardMessageId: 'om_original', senderAppId: a.larkAppId, boardCreatedAtMs: now, pinnedMode: 'pin',
+      })
+      repo.trackPin(chatId, 'om_original', a.id)
+    }
+    const url = viewer.buildBoardUrl(origin, chatId, { nowMs: now })!
+    const tab = { tabId: 'old-tab', tabName: 'Task', tabType: 'url', url }
+    repo.updateBoardTab(chatId, { botId: b.id, chatTabId: tab.tabId, chatTabUrl: url })
+    const primary = createMockBoardTransport({ larkAppId: a.larkAppId, initialTabs: [tab] })
+    const peer = createMockBoardTransport({ larkAppId: b.larkAppId, initialTabs: [tab] })
+    const transports = new Map([[a.id, primary.transport], [b.id, peer.transport]])
+    for (const [botId, transport] of transports) Object.assign(transport.state, { botId, connected: true })
+    const getTransport = (id: string) => transports.get(id)
+    const topics = new TopicService({ ctx, store, getTransport })
+    const service = new TopicBoardService({
+      ctx, store, topics, getTransport, now: () => now,
+      getAdvertisedWebOrigin: () => origin, sessionWebUrl: () => '',
+      buildPublicBoardUrl: (o, id) => viewer.buildBoardUrl(o, id, { nowMs: now }),
+    })
+    cleanup = () => { service.dispose(); topics.dispose(); store.close() }
+    const advance = (days: number) => { now += days * day }
+    const valid = () => viewer.verifyTicket(chatId, new URL(peer.tabs[0]!.url!).searchParams.get('ticket')!, now)
+    return { store, repo, topics, a, b, setTab, primary, peer, transports, service, tab, advance, valid }
+  }
+
+  it('migrates and renews with the Tab partner across automatic and manual cycles without taking the Pin', async () => {
+    const { service, repo, a, b, primary, peer, tab, advance, valid } = setup()
+    const original = repo.getBoard(chatId)!
+    expect(original.botId).toBe(a.id)
+    await service.maintainChatTabs('ready')
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+    expect(new URL(peer.tabs[0]!.url!).pathname).toBe(WORKMATE_CHAT_TASKS_PATH)
+    advance(25)
+    await service.maintainChatTabs()
+    advance(6)
+    expect(valid()).toBe(true)
+    expect(peer.calls.updatedTabs).toHaveLength(2)
+    advance(19)
+    expect(await service.syncChatTab(chatId, b.id)).toMatchObject({ action: 'updated', tabId: tab.tabId })
+    advance(25)
+    await service.maintainChatTabs()
+    advance(6)
+    expect(valid()).toBe(true)
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(4)
+    expect(peer.calls.updatedTabs).toHaveLength(4)
+    for (const update of peer.calls.updatedTabs) {
+      expect(update).toMatchObject({ chatId, tabId: tab.tabId, tabName: tab.tabName })
+      expect(new URL(update.url).pathname).toBe(WORKMATE_CHAT_TASKS_PATH)
+    }
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    for (const mock of [primary, peer]) {
+      expect(mock.calls).toMatchObject({
+        createdTabs: [], deletedTabs: [], sentCards: [], patchedCards: [], pinned: [],
+        unpinned: [], topNotices: [], deletedTopNotices: [],
+      })
+    }
+    expect(repo.getBoard(chatId)).toMatchObject({
+      botId: a.id, boardMessageId: original.boardMessageId, boardSenderBotId: a.id,
+      pinnedMode: 'pin', chatTabId: tab.tabId, chatTabUrl: peer.tabs[0]!.url,
+    })
+    expect(repo.boardSenderStatus(chatId, 'om_original', a.id, a.larkAppId)).toBe('verified')
+    expect(repo.listPins(chatId)).toEqual([{ messageId: 'om_original', botId: a.id }])
+  })
+
+  it('uses the enabled peer for Tab maintenance inside a Pin refresh on the same group queue', async () => {
+    const { service, primary, peer, a, repo } = setup({ team: true })
+    expect(await service.syncBoardNow(chatId, a.id)).toMatchObject({ ok: true, action: 'patched' })
+    expect(primary.calls.patchedCards).toHaveLength(1)
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+    expect(repo.getBoard(chatId)).toMatchObject({ botId: a.id, boardMessageId: 'om_original', pinnedMode: 'pin' })
+  })
+
+  it('does not redirect a Tab-only group to its coordinator with Tabs disabled', async () => {
+    const { service, topics, repo, primary, peer, a, b } = setup({ pin: false, team: true })
+    expect(topics.resolveOwnerBotId(chatId, b.id)).toBe(a.id)
+    expect(repo.getBoard(chatId)?.botId).toBe(b.id)
+    await service.maintainChatTabs()
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+  })
+
+  it.each(['missing', 'disconnected', 'different app'])('skips a preferred partner whose connection is %s', async kind => {
+    const { service, primary, peer, a, transports, setTab } = setup({ team: true })
+    setTab(a, true)
+    if (kind === 'missing') transports.delete(a.id)
+    if (kind === 'disconnected') Object.assign(primary.transport.state, { connected: false })
+    if (kind === 'different app') Object.assign(primary.transport.state, { larkAppId: 'cli_elsewhere' })
+    await service.maintainChatTabs()
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(primary.calls.updatedTabs).toHaveLength(0)
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+  })
+
+  it('never starts remote maintenance while both partners are off or a removal owns the group', async () => {
+    const { service, primary, peer, b, setTab } = setup()
+    setTab(b, false)
+    await service.maintainChatTabs()
+    setTab(b, true)
+    const removal = service.beginRemoval(b.id, chatId)
+    expect(removal).not.toBeNull()
+    try { await service.maintainChatTabs('ready') } finally { removal!.release() }
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(peer.transport.listChatTabs).not.toHaveBeenCalled()
+    await service.maintainChatTabs('ready')
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+  })
+
+  it('allows an explicit first mount before saving the Tab preference, without enabling automatic renewal', async () => {
+    const { service, repo, b, peer, primary, setTab, advance } = setup({ pin: false })
+    setTab(b, false)
+    repo.clearBoardTab(chatId)
+    peer.tabs.length = 0
+    expect(await service.syncChatTab(chatId, b.id)).toMatchObject({ ok: true, action: 'created' })
+    advance(25)
+    await service.maintainChatTabs()
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+    expect(peer.calls.createdTabs).toHaveLength(1)
+    expect(peer.calls.updatedTabs).toHaveLength(0)
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+  })
+
+  it('rechecks a queued Tab refresh when the peer opts out during a Pin patch', async () => {
+    const { service, a, b, peer, primary, setTab } = setup()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    vi.mocked(primary.transport.patchMessageCard).mockImplementationOnce(() => {
+      entered.resolve()
+      return release.promise
+    })
+    const patch = service.syncBoardNow(chatId, a.id)
+    await Promise.race([entered.promise, patch])
+    expect(primary.transport.patchMessageCard).toHaveBeenCalledTimes(1)
+    const scan = service.maintainChatTabs()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    setTab(b, false)
+    release.resolve()
+    await Promise.all([patch, scan])
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(peer.transport.listChatTabs).not.toHaveBeenCalled()
+    setTab(b, true)
+    await service.maintainChatTabs('ready')
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+  })
+
+  const interruptions: Array<[string, (app: ReturnType<typeof setup>) => void]> = [
+    ['Tab disabled', ({ setTab, b }) => setTab(b, false)],
+    ['group disabled', ({ store, b }) => store.upsertGroup({ botId: b.id, chatId, enabled: false })],
+    ['bot disabled', ({ store, b }) => store.upsertBot({ ...b, enabled: false })],
+    ['left group', ({ store, b }) => store.mergeDiscoveredChats(b.id, [])],
+    ['unbound', ({ store, b }) => store.deleteGroup(b.id, chatId)],
+    ['app changed', ({ store, b }) => store.upsertBot({ ...b, larkAppId: 'cli_replaced' })],
+    ['disconnected', ({ peer }) => Object.assign(peer.transport.state, { connected: false })],
+    ['connection replaced', ({ b, transports }) => {
+      const replacement = createMockBoardTransport({ larkAppId: b.larkAppId })
+      Object.assign(replacement.transport.state, { botId: b.id, connected: true })
+      transports.set(b.id, replacement.transport)
+    }],
+    ['local Tab removed', ({ repo }) => repo.clearBoardTab(chatId)],
+    ['remote Tab removed', ({ peer }) => { peer.tabs.length = 0 }],
+    ['another Tab has the same URL', ({ peer, tab }) => { peer.tabs[0] = { ...tab, tabId: 'replacement' } }],
+    ['disposed', ({ service }) => service.dispose()],
+  ]
+
+  it.each(interruptions)('abandons a pending Tab read when the target becomes invalid (%s)', async (_, interrupt) => {
+    const app = setup({ pin: false })
+    const { service, repo, b, primary, peer, transports } = app
+    const entered = Promise.withResolvers<void>()
+    const listed = Promise.withResolvers<LarkChatTab[]>()
+    vi.mocked(peer.transport.listChatTabs).mockImplementationOnce(() => {
+      entered.resolve()
+      return listed.promise
+    })
+    const scan = service.maintainChatTabs()
+    await Promise.race([entered.promise, scan])
+    let expected: ReturnType<typeof repo.getBoard>
+    try {
+      expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+      expect(service.beginRemoval(b.id, chatId)).toBeNull()
+      interrupt(app)
+      expected = repo.getBoard(chatId)
+    } finally {
+      listed.resolve([...peer.tabs])
+      await scan
+    }
+    expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
+    for (const mock of [primary, peer]) {
+      expect(mock.calls).toMatchObject({ updatedTabs: [], createdTabs: [], deletedTabs: [] })
+    }
+    const current = transports.get(b.id)!
+    expect(current.updateChatTab).not.toHaveBeenCalled()
+    expect(current.createChatTab).not.toHaveBeenCalled()
+    expect(repo.getBoard(chatId)).toEqual(expected)
+  })
+
+  it('keeps the original registration if Feishu returns another tab after an update', async () => {
+    const { service, repo, peer, tab } = setup()
+    vi.mocked(peer.transport.updateChatTab).mockResolvedValueOnce({ ...tab, tabId: 'other' })
+    await service.maintainChatTabs()
+    expect(repo.getBoard(chatId)).toMatchObject({
+      chatTabId: tab.tabId, chatTabUrl: tab.url, lastError: expect.stringContaining('不一致'),
+    })
+    expect(peer.calls.createdTabs).toHaveLength(0)
+  })
+
+  it.each(['success', 'error'])('does not restore a deleted group on a late Tab update %s', async outcome => {
+    const { service, repo, store, a, b, peer, tab } = setup({ pin: false })
+    const entered = Promise.withResolvers<void>()
+    const receipt = Promise.withResolvers<LarkChatTab>()
+    vi.mocked(peer.transport.updateChatTab).mockImplementationOnce(() => {
+      entered.resolve()
+      return receipt.promise
+    })
+    const scan = service.maintainChatTabs()
+    await Promise.race([entered.promise, scan])
+    expect(peer.transport.updateChatTab).toHaveBeenCalledTimes(1)
+    try {
+      store.deleteGroup(a.id, chatId)
+      store.deleteGroup(b.id, chatId)
+      expect(repo.getBoard(chatId)).toBeUndefined()
+    } finally {
+      if (outcome === 'error') receipt.reject(new Error('late error'))
+      else receipt.resolve(tab)
+      await scan
+    }
+    expect(repo.getBoard(chatId)).toBeUndefined()
+    expect(peer.calls.createdTabs).toHaveLength(0)
+  })
+})
+
 describe('TopicBoardViewer security & Console topic API routes', () => {
   it('paginates each column separately and limits public search to visible fields in this chat', () => {
     const store = new LarkBridgeStore(createTempDir())

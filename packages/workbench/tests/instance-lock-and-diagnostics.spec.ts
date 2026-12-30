@@ -465,6 +465,8 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       defaultWorkingDir: dir,
     })
 
+    const onBotReady = vi.fn()
+    const onBotReconnected = vi.fn()
     const pool = new BotConnectionPool({
       ctx: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } } as unknown as Context,
       store,
@@ -483,7 +485,8 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       isDisposed: () => false,
       onInboundMessage: async () => {},
       onCardAction: async () => undefined,
-      onBotReady: vi.fn(),
+      onBotReady,
+      onBotReconnected,
     })
 
     let capturedWs: lark.WSClient | undefined
@@ -534,7 +537,10 @@ describe('InstanceLock, SplitBrainDetector, SDK Logger & Diagnostics/Doctor', ()
       ).toBe(true)
 
       // Reconnect succeeds -> connected flips back true, alert clears, audit recorded.
+      expect(onBotReconnected).not.toHaveBeenCalled()
       hooks.onReconnected?.()
+      expect(onBotReconnected).toHaveBeenCalledExactlyOnceWith(bot.id)
+      expect(onBotReady).toHaveBeenCalledTimes(1)
       const recoveredStatus = pool.listBotStatuses()[0]
       expect(recoveredStatus?.connected).toBe(true)
       expect(recoveredStatus?.lastError).toBeUndefined()

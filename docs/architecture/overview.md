@@ -61,6 +61,7 @@ flowchart LR
 - **工作台任务与群只读页**：
   - `GET /tasks` 和 `GET /tasks/badge` 仅向已授权的 Owner 提供。话题状态沿用原台账，按交互标识关联原群与话题。没有可靠关联的提问和审批按各自标识独立显示。处理操作复用原有提问、审批和话题接口。观测枢使用 `/cockpit?includePending=0`，CLI 保留原响应。
   - 群顶栏 `/workmate/tasks` 与既有 `/workmate/chat-board` 复用群范围签名、有效期和只读数据接口，每次取数都复核开关与群范围。搜索仅匹配在群页可见的标题和伙伴名。两条路径均不请求工作台任务接口。
+  - 群顶栏链接由本群已开启标签页、仍在群且连接可用的伙伴原位更新。Pin 卡可以由另一位伙伴维护。后台每 12 小时检查一次，在票据剩余不足 7 天时续期。扫描期间收到的连接或访问地址就绪通知合并到下一轮，当前扫描结束后立即串行补查。已删除的标签页不会自动重建。
 - **Electron Desktop 适配**：
   - `cli-endpoint.json` 由 `bridge-manager.ts` 在 `webServer` 就绪后以 `webServer.getOrigin()` 动态回填，以适配 OS 随机端口。
   - `cli-support.ts` 生成的 `workmate` 包装脚本自动注入 `ELECTRON_RUN_AS_NODE=1` 并支持 Windows `.cmd`。
