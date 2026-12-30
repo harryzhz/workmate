@@ -41,6 +41,8 @@ export interface RuntimeSubscriptionQuotaItem {
   readonly credits?: RuntimeSubscriptionQuotaCredits
   readonly status: 'ok' | 'error'
   readonly stale?: boolean
+  /** Previous reading while this account is still being probed. */
+  readonly refreshing?: boolean
   /** 脱敏后的单行简短错误说明（仅用于已确认订阅账号的临时拉取失败） */
   readonly error?: string
   readonly groups: readonly RuntimeQuotaGroup[]
@@ -48,6 +50,9 @@ export interface RuntimeSubscriptionQuotaItem {
 }
 
 export interface RuntimeSubscriptionQuotasPayload {
+  /** Present only while a progressive refresh is still running. */
+  readonly nextCursor?: string
+  readonly invalidated?: boolean
   readonly generatedAtMs: number
   readonly ttlMs: number
   readonly items: readonly RuntimeSubscriptionQuotaItem[]
@@ -75,6 +80,8 @@ export type RuntimeQuotaProbeOutcome =
     }
 
 export interface RuntimeSubscriptionQuotaQueryOptions {
+  /** "start" to opt in, then the opaque nextCursor returned by the last read. */
+  readonly progress?: string
   readonly refresh?: boolean
   readonly signal?: AbortSignal
 }

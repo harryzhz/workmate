@@ -220,15 +220,26 @@ export interface RuntimeSubscriptionQuotaItem {
   }
   readonly status: 'ok' | 'error'
   readonly stale?: boolean
+  /** Previous reading while this account is still being probed. */
+  readonly refreshing?: boolean
   readonly error?: string
   readonly groups: readonly RuntimeQuotaGroup[]
   readonly fetchedAtMs: number
 }
 
 export interface RuntimeSubscriptionQuotasPayload {
+  /** Present only while a progressive refresh is still running. */
+  readonly nextCursor?: string
+  readonly invalidated?: boolean
   readonly generatedAtMs: number
   readonly ttlMs: number
   readonly items: readonly RuntimeSubscriptionQuotaItem[]
+}
+
+export interface RuntimeSubscriptionQuotaQueryOptions {
+  readonly refresh?: boolean
+  readonly progress?: string
+  readonly signal?: AbortSignal
 }
 
 const DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS = 5 * 60_000
@@ -260,10 +271,7 @@ interface ExternalRuntimeDirectory {
     externalId: string,
     options?: { readonly sinceMs?: number; readonly untilMs?: number },
   ): ExternalUsageLedgerSnapshot | undefined
-  listSubscriptionQuotas?(options?: {
-    readonly refresh?: boolean
-    readonly signal?: AbortSignal
-  }): Promise<RuntimeSubscriptionQuotasPayload>
+  listSubscriptionQuotas?(options?: RuntimeSubscriptionQuotaQueryOptions): Promise<RuntimeSubscriptionQuotasPayload>
 }
 
 interface AgentPresetRow {
@@ -1143,10 +1151,9 @@ export class RuntimeCatalog {
    * Delegate subscription-quota probing to `workmate-runtimes` without hard-coding
    * any runtime branches in workbench. Gracefully returns an empty list when unavailable.
    */
-  async listSubscriptionQuotas(options?: {
-    readonly refresh?: boolean
-    readonly signal?: AbortSignal
-  }): Promise<RuntimeSubscriptionQuotasPayload> {
+  async listSubscriptionQuotas(
+    options?: RuntimeSubscriptionQuotaQueryOptions,
+  ): Promise<RuntimeSubscriptionQuotasPayload> {
     const dir = this.directory()
     if (typeof dir?.listSubscriptionQuotas === 'function') {
       return await dir.listSubscriptionQuotas(options)
@@ -1155,6 +1162,7 @@ export class RuntimeCatalog {
       generatedAtMs: Date.now(),
       ttlMs: DEFAULT_SUBSCRIPTION_QUOTA_TTL_MS,
       items: [],
+      ...(options?.progress && options.progress !== 'start' ? { invalidated: true } : {}),
     }
   }
 

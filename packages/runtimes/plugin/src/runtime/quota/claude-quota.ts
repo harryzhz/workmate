@@ -493,6 +493,11 @@ export function parseClaudeUsageResponse(
   }
 }
 
+export function claudeQuotaFiles(env: NodeJS.ProcessEnv): [string, string] {
+  const home = expandUserPath(env.CLAUDE_CONFIG_DIR || '~/.claude')
+  return [join(home, 'settings.json'), join(home, '.credentials.json')]
+}
+
 export async function probeClaudeSubscriptionQuota(
   spec: ExternalRuntimeSpec,
   profile?: ExternalRuntimeProfile,
@@ -512,7 +517,7 @@ export async function probeClaudeSubscriptionQuota(
 
   const configPath = profile?.configFile
     ? expandUserPath(profile.configFile)
-    : join(expandUserPath(plan.env.CLAUDE_CONFIG_DIR || '~/.claude'), 'settings.json')
+    : claudeQuotaFiles(plan.env)[0]
   const settingsMeta = readClaudeSettingsMeta(configPath)
 
   if (

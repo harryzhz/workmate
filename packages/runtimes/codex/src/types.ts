@@ -145,6 +145,10 @@ export interface CodexRuntimeOptions {
 }
 
 export interface CodexAccountQuotaProbeOptions extends CodexRuntimeOptions {
+  /** Claim a pre-launched channel if it still matches this probe's launch context. */
+  readonly takePreparedTransport?: (options: CodexTransportFactoryOptions) => JsonRpcTransport | undefined
+  /** Report the verified response before waiting for the temporary CLI to exit. */
+  readonly onResult?: (result: CodexAccountQuotaProbeResult) => void
   readonly signal?: AbortSignal
 }
 

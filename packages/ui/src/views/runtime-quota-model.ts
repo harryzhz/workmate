@@ -168,15 +168,17 @@ export function formatRuntimeQuotaClock(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return ''
   const d = new Date(tsMs)
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 export function formatRuntimeQuotaPanelSub(payload: RuntimeSubscriptionQuotasPayload): string {
-  const count = payload.items.length
-  const clock = formatRuntimeQuotaClock(payload.generatedAtMs)
-  const parts = [`已检测 ${count} 个订阅运行时`]
-  if (clock) parts.push(`更新于 ${clock}`)
-  return parts.join(' · ')
+  return `已检测 ${payload.items.length} 个订阅运行时`
+}
+
+export function runtimeQuotaItemState(item: RuntimeSubscriptionQuotaItem) {
+  if (item.refreshing) return 'refreshing'
+  if (item.status === 'error') return 'error'
+  return item.stale ? 'stale' : 'fresh'
 }
 
 export type RuntimeQuotaSummaryKind = 'window' | 'credits' | 'disabled' | 'error'

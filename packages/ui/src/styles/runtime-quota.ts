@@ -13,14 +13,14 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   border: none;
   width: 100%;
   min-width: 0;
-  min-height: 76px;
+  min-height: 100px;
   padding: 10px 12px;
   border-radius: var(--dsw-radius-md);
   background: color-mix(in srgb, var(--dsw-alias-bg-module-platform) 58%, transparent);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 7px;
+  gap: 4px;
   cursor: pointer;
   transition: background 120ms ease, box-shadow 120ms ease;
 }
@@ -153,6 +153,15 @@ export const RUNTIME_QUOTA_CSS = `/* Runtime subscription quotas panel ("订阅�
   gap: 8px;
   min-width: 0;
   min-height: 16px;
+}
+.fb-obs-quota-sample {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+.fb-obs-quota-tile[data-quota-state='stale'] .fb-obs-quota-sample span {
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
 }
 .fb-obs-quota-tile-label {
   font-size: 11.5px;

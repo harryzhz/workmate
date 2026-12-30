@@ -59,12 +59,14 @@ import {
   resolveClaudeProxyEndpoint,
 } from './profile-model-catalog.js'
 import {
+  defaultAgySettingsPath,
   resolveProfileCapabilities,
   resolveProfileDefaults,
   resolveRuntimeLaunchPlan,
 } from './profile-resolver.js'
-import { probeAgySubscriptionQuota } from './quota/agy-quota.js'
-import { probeClaudeSubscriptionQuota } from './quota/claude-quota.js'
+import { quotaLaunchVersion } from './quota/launch-version.js'
+import { probeAgySubscriptionQuota, resolveAgyOAuthTokenPath } from './quota/agy-quota.js'
+import { claudeQuotaFiles, probeClaudeSubscriptionQuota } from './quota/claude-quota.js'
 import {
   AGY_HEADLESS_SWARM_SYSTEM_PROMPT,
   CLAUDE_CODE_SWARM_SESSION_META,
@@ -733,6 +735,9 @@ export function createAcpRuntime(
               ...(opts?.sinceMs !== undefined ? { sinceMs: opts.sinceMs } : {}),
               ...(opts?.untilMs !== undefined ? { untilMs: opts.untilMs } : {}),
             }),
+          subscriptionQuotaVersion: profile => quotaLaunchVersion(spec, profile, env => [
+            resolveAgyOAuthTokenPath(env), defaultAgySettingsPath(env),
+          ]),
           probeSubscriptionQuota: (
             profile?: ExternalRuntimeProfile,
             opts?: { readonly signal?: AbortSignal },
@@ -740,6 +745,7 @@ export function createAcpRuntime(
         }
       : spec.id === 'claude-code'
         ? {
+            subscriptionQuotaVersion: profile => quotaLaunchVersion(spec, profile, claudeQuotaFiles, 'claude'),
             probeSubscriptionQuota: (
               profile?: ExternalRuntimeProfile,
               opts?: { readonly signal?: AbortSignal },
