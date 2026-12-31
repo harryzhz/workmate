@@ -677,16 +677,21 @@ export class TopicBoardService {
     return undefined
   }
 
-  private interruptedTabWrite(writer: TabWriter): BoardWriteInterruption | undefined {
+  private interruptedTabWrite(
+    writer: TabWriter,
+    phase: 'queued' | 'in-flight' = 'in-flight',
+  ): TopicChatTabSyncResult | undefined {
     const blocked = this.tabConnectionError(writer)
     const { chatId, botId, existing } = writer
     if (blocked || !existing) return blocked
+    if (!this.tabEnabled(botId, chatId) || this.conflictsWithPendingRemoval(chatId, botId, botId)) {
+      return { ok: false, error: '群标签页维护配置已变更，已停止更新' }
+    }
     const current = this.host.store.topicBoardRepo.getBoard(chatId)
-    if (
-      current?.chatTabId !== existing.chatTabId || current?.chatTabUrl !== existing.chatTabUrl ||
-      !this.tabEnabled(botId, chatId) || this.conflictsWithPendingRemoval(chatId, botId, botId)
-    ) {
-      return { ok: false, error: '群标签页或维护配置已变更，已停止更新' }
+    if (current?.chatTabId !== existing.chatTabId || current?.chatTabUrl !== existing.chatTabUrl) {
+      // A Pin refresh ahead of this scan can replace the registration before the first request.
+      if (phase === 'queued') return { ok: true, action: 'unchanged' }
+      return { ok: false, error: '群标签页已变更，已停止更新' }
     }
     return undefined
   }
@@ -987,7 +992,7 @@ export class TopicBoardService {
     }
     const writer = 'transport' in target ? target : this.tabWriter(chatId, botId)
     if (!writer) return fail('transport_offline', '数字伙伴当前未连接飞书，暂无法同步群顶栏标签页')
-    const blocked = this.interruptedTabWrite(writer)
+    const blocked = this.interruptedTabWrite(writer, 'queued')
     if (blocked) return blocked
     const { transport, existing } = writer
     const url = this.taskTabUrl(origin, chatId)
