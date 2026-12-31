@@ -43,6 +43,7 @@ import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js
 import { TRIAGE_AGENT_KEY } from '../src/storage/observability-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { LarkPendingTurn } from '../src/types.js'
+import { errorAttributionCases } from './observability-error-cases.js'
 
 const tempDirs: string[] = []
 const openStores: LarkBridgeStore[] = []
@@ -130,6 +131,53 @@ afterEach(() => {
 })
 
 describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & telemetry edge fixes', () => {
+  it.each([
+    ...errorAttributionCases,
+    ['The author field is missing', 'turn_error'],
+    ['Review restricted to authorized projects', 'turn_error'],
+    ['Authorization successful, unexpected token in input', 'turn_error'],
+    ['Token budget exceeded', 'turn_error'],
+    ['SyntaxError: Unexpected token', 'turn_error'],
+    ['Authentication succeeded', 'turn_error'],
+    ['No permissions required for this author', 'turn_error'],
+    ['鉴权通过，已检查权限', 'turn_error'],
+    ['Request 14013 rejected', 'turn_error'],
+    ['Authorized request failed: socket hang up', 'network_error'],
+    ['HTTP 401', 'auth_error'],
+    ['status=403', 'auth_error'],
+    ['HTTP401', 'auth_error'],
+    ['Unauthorized', 'auth_error'],
+    ['Not authorized to edit this file', 'auth_error'],
+    ['Unauthenticated', 'auth_error'],
+    ['Forbidden', 'auth_error'],
+    ['permission_denied', 'auth_error'],
+    ['Access denied', 'auth_error'],
+    ['AUTH_FAILED', 'auth_error'],
+    ['Authentication required', 'auth_error'],
+    ['Failed to authenticate', 'auth_error'],
+    ['Authentication ("demo") failed', 'auth_error'],
+    ['Authorization error', 'auth_error'],
+    ['invalid_api_key', 'auth_error'],
+    ['Invalid access token', 'auth_error'],
+    ['The access token has expired', 'auth_error'],
+    ['Credentials revoked', 'auth_error'],
+    ['The refresh token has been revoked', 'auth_error'],
+    ['尚未授权', 'auth_error'],
+    ['鉴权失败', 'auth_error'],
+    ['没有权限', 'auth_error'],
+    ['无访问权限', 'auth_error'],
+    ['权限范围不足', 'auth_error'],
+    ['访问令牌已失效', 'auth_error'],
+    ['Token 已过期', 'auth_error'],
+    ['无效的凭据', 'auth_error'],
+    ['Authentication failed: HTTP 503', 'auth_error'],
+    ['401 Unauthorized: rate limit exceeded', 'rate_limited'],
+    ['Authentication failed: 429', 'rate_limited'],
+    ['Authentication timed out: 403, quota exhausted', 'timeout'],
+  ])('classifies the failure in "%s" as %s', (summary, code) => {
+    expect(inferErrorCodeFromSummary(summary)).toBe(code)
+  })
+
   it('counts DSH v4 tool/result errors via data.message.isError and data.error in both replay collector and live ObservabilityService', () => {
     expect(isToolResultErrorEventData({ message: { isError: true } })).toBe(true)
     expect(isToolResultErrorEventData({ error: { code: 'EXECUTION_FAILED' } })).toBe(true)
@@ -459,21 +507,16 @@ describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & teleme
       auditSummary: '本轮执行因用户取消中断',
       replyText: '已中断',
     })
-    const failMsg = makeMsg({ messageId: 'om_fail_1' })
     const failDecision = makeDecision()
     const failActiveTurn = {
-      id: 'at_fail_1',
-      traceId: 'tr_fail_1',
       botId: bot.id,
       chatId: 'oc_team',
-      messageId: 'om_fail_1',
-      routeKey: 'cli_demo:oc_team:om_fail_1',
+      routeKey: failDecision.routeKey,
       replyMode: 'reply' as const,
       trigger: 'mention',
       allowSilentEmptyReply: false,
       startedAtMs: Date.now() - 500,
       transport: dTransport,
-      inboundMsg: failMsg,
       intermediateSentCount: 0,
       recoveryAttempts: 0,
       gracefulRecoveryAttempts: 0,
@@ -487,32 +530,36 @@ describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & teleme
       settled: false,
       reactionRemoved: true,
     }
-    await dDel.handleBatchFailure({
-      bot,
-      transport: dTransport,
-      msg: failMsg,
-      decision: failDecision,
-      activeTurn: failActiveTurn,
-      batchItems: [
-        {
-          msg: failMsg,
-          decision: failDecision,
-          activeTurn: failActiveTurn,
+    for (const [i, [summary]] of errorAttributionCases.entries()) {
+      const msg = makeMsg({ messageId: `om_fail_${i}` })
+      const activeTurn = {
+        ...failActiveTurn,
+        id: `at_fail_${i}`,
+        traceId: `tr_fail_${i}`,
+        messageId: msg.messageId,
+        inboundMsg: msg,
+      }
+      const item = { msg, decision: failDecision, activeTurn }
+      await dDel.handleBatchFailure({
+        ...item,
+        bot,
+        transport: dTransport,
+        batchItems: [{
+          ...item,
           cancelController: new AbortController(),
           mediaCache: new InboundMediaCache(),
-          traceId: 'tr_fail_1',
-        },
-      ],
-      acquiredRef: undefined,
-      trackedSessionId: 'sess_fail_err',
-      err: new Error('upstream 503 service unavailable'),
-    })
-    expect(queryUsage().find((r) => r.session_id === 'sess_int_err')?.error_code).toBe(
-      'turn_aborted',
-    )
-    expect(queryUsage().find((r) => r.session_id === 'sess_fail_err')?.error_code).toBe(
-      'upstream_5xx',
-    )
+          traceId: activeTurn.traceId,
+        }],
+        acquiredRef: undefined,
+        trackedSessionId: `sess_fail_${i}`,
+        err: new Error(summary),
+      })
+    }
+    const codes = new Map(queryUsage().map((row) => [row.session_id, row.error_code]))
+    expect(codes.get('sess_int_err')).toBe('turn_aborted')
+    for (const [i, [summary, code]] of errorAttributionCases.entries()) {
+      expect(codes.get(`sess_fail_${i}`), summary).toBe(code)
+    }
 
     expect(inferErrorCodeFromSummary('已补发回复投递失败：card rejected')).toBe('delivery_error')
 

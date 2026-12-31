@@ -62,11 +62,57 @@ export function normalizeTokenUsage(usage?: TokenUsage): NormalizedTokenUsage {
   }
 }
 
+// A permission can have a qualifier, resource and action, e.g. 对应的文档编辑权限.
+// Do not consume unrelated objects or conjunctions as in 缺少字段但权限校验通过.
+const PERMISSION_TERM =
+  /(?:该|此|对应|相应|相关|必要|所需|足够|(?:飞书)?应用自管理(?:\/字段)?|字段|消息|文件|附件|文档|目录|数据|访问|操作|查看|读取|写入|读写|编辑|管理|创建|删除|发送|接收|上传|下载)/
+// Distinguish a standalone 权限检查 from the action in 没有权限检查目录.
+const PERMISSION_DESCRIPTION =
+  /(?:问题|异常|限制|要求|已通过|(?:检查|校验|验证|正常)(?:已?通过|成功|$|[\r\n，。！？；,.!?;]))/
+const MISSING_PERMISSION = new RegExp(
+  `(?:没有|缺少|无)(?:${PERMISSION_TERM.source}的?){0,3}权限(?!${PERMISSION_DESCRIPTION.source})`,
+)
+
+const AUTH_FAILURE_SIGNALS = [
+  /\b(?:http)?(?:401|403)\b/,
+  /\b(?:forbidden|(?:un|not )(?:authori[sz]ed|authenticated))\b/,
+  /\b(?:(?:access|permission) denied|no permission to|insufficient permissions?)\b/,
+  /\b(?:failed to authenticate|requires authentication)\b/,
+  /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
+  /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:credentials?|api ?key|token(?! (?:counts?|usage|budget|limits?|length)\b))\b/,
+  /\b(?:token|credentials?|api ?key) (?:(?:is|are|was|were|has|have|had)(?: been)? )?(?:invalid|not valid|expired|revoked|missing)\b/,
+  /(?:鉴权|认证|授权|权限(?:检查|校验|验证))(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
+  /无权(?:访问|操作|查看|发送|编辑)|权限(?:范围)?不足|权限被拒绝/,
+  MISSING_PERMISSION,
+  /(?:令牌|凭证|凭据|密钥|\btoken) ?已?(?:过期|失效|无效|被撤销)/,
+  /(?:无效|过期|缺少)的? ?(?:访问令牌|令牌|凭证|凭据|密钥|token\b)/,
+]
+
+const AUTH_SUBJECT = /(?:(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))?|token|credentials?|api ?key)/
+const AUTH_REQUIREMENT = new RegExp(
+  String.raw`\b(no (?:additional |separate )?)?${AUTH_SUBJECT.source}` +
+    String.raw`(?: (?:or|and) ${AUTH_SUBJECT.source})?(?: (?:is|are|was|were))? ?required\b`,
+  'g',
+)
+
+function hasAuthFailure(summary: string): boolean {
+  // Normalize machine codes and compound token names without joining separate lines.
+  const words = summary
+    .replace(/[ \t:_-]+/g, ' ')
+    .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
+  if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true
+  // "No ... required" negates only that requirement, not a later failure or requirement.
+  for (const [, negated] of words.matchAll(AUTH_REQUIREMENT)) {
+    if (!negated) return true
+  }
+  return false
+}
+
 export function inferErrorCodeFromSummary(summary: string): string {
   const s = summary.toLowerCase()
   if (/timeout|timed?\s*out|超时|stall(?:ed)?/.test(s)) return 'timeout'
   if (/429|rate[\s_-]?limit|9999140[03]|11232|限流|频控|quota/.test(s)) return 'rate_limited'
-  if (/401|403|auth|权限|鉴权|token/.test(s)) return 'auth_error'
+  if (hasAuthFailure(s)) return 'auth_error'
   if (/5\d\d|unavailable|overloaded|网关/.test(s)) return 'upstream_5xx'
   if (/econn|enotfound|network|socket|fetch failed|连接|网络/.test(s)) return 'network_error'
   if (/230006|撤回|recall/.test(s)) return 'message_recalled'
