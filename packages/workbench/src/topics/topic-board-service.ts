@@ -3,6 +3,7 @@ import {
   buildFeishuThreadAppLink,
   buildLiveTopicBoardCard,
   describeLarkApiError,
+  findUpdatedChatTab,
   isGroupEnabled,
   redactSecretsAndPii,
   resolveEffectiveCardBot,
@@ -679,16 +680,17 @@ export class TopicBoardService {
 
   private interruptedTabWrite(
     writer: TabWriter,
-    phase: 'queued' | 'in-flight' = 'in-flight',
+    phase: 'queued' | 'in-flight',
+    registration = writer.existing,
   ): TopicChatTabSyncResult | undefined {
     const blocked = this.tabConnectionError(writer)
     const { chatId, botId, existing } = writer
-    if (blocked || !existing) return blocked
-    if (!this.tabEnabled(botId, chatId) || this.conflictsWithPendingRemoval(chatId, botId, botId)) {
+    if (blocked || (phase === 'queued' && !existing)) return blocked
+    if (existing && (!this.tabEnabled(botId, chatId) || this.conflictsWithPendingRemoval(chatId, botId, botId))) {
       return { ok: false, error: '群标签页维护配置已变更，已停止更新' }
     }
     const current = this.host.store.topicBoardRepo.getBoard(chatId)
-    if (current?.chatTabId !== existing.chatTabId || current?.chatTabUrl !== existing.chatTabUrl) {
+    if (current?.chatTabId !== registration?.chatTabId || current?.chatTabUrl !== registration?.chatTabUrl) {
       // A Pin refresh ahead of this scan can replace the registration before the first request.
       if (phase === 'queued') return { ok: true, action: 'unchanged' }
       return { ok: false, error: '群标签页已变更，已停止更新' }
@@ -1000,13 +1002,15 @@ export class TopicBoardService {
     if (existing && this.isBoardTabUrlFresh(existing.chatTabUrl, url, chatId, nowMs)) {
       return { ok: true, action: 'unchanged' }
     }
+    // Explicit sync may mount a tab before opt-in, but must still protect the registration it read.
     const registration = existing ?? repo.getBoard(chatId)
+    const interrupted = () => this.interruptedTabWrite(writer, 'in-flight', registration)
     const save = (
       action: 'created' | 'updated' | 'unchanged',
       tabId: string | undefined,
       target: string,
     ): TopicChatTabSyncResult => {
-      const stopped = this.interruptedTabWrite(writer)
+      const stopped = interrupted()
       if (stopped) return stopped
       const board = repo.saveTabResult({
         chatId, botId, ...(tabId ? { chatTabId: tabId } : {}), chatTabUrl: target,
@@ -1017,7 +1021,7 @@ export class TopicBoardService {
 
     try {
       const tabs = await transport.listChatTabs(chatId)
-      const stopped = this.interruptedTabWrite(writer)
+      const stopped = interrupted()
       if (stopped) return stopped
       const matches = (tab: LarkChatTab) => tabMatchesChatBoard(tab, chatId, origin, registration?.chatTabUrl)
       // A missing registered tab is not permission to adopt another tab or recreate it.
@@ -1034,12 +1038,17 @@ export class TopicBoardService {
       const updated = await transport.updateChatTab(chatId, {
         tabId: matched.tabId, tabName: matched.tabName || DEFAULT_CHAT_TAB_NAME, url,
       })
-      if (updated?.tabId && updated.tabId !== matched.tabId) {
-        return this.interruptedTabWrite(writer) ?? fail('lark_api_error', '飞书返回的标签页与原标签页不一致，请重试')
+      if (!updated) {
+        const stopped = interrupted()
+        if (stopped) return stopped
+      }
+      const receipts = updated ? [updated] : await transport.listChatTabs(chatId)
+      if (!findUpdatedChatTab(receipts, matched.tabId, url)) {
+        return interrupted() ?? fail('lark_api_error', '飞书返回的标签页或链接与更新目标不一致，请重试')
       }
       return save('updated', matched.tabId, url)
     } catch (err) {
-      return this.interruptedTabWrite(writer) ?? fail('lark_api_error',
+      return interrupted() ?? fail('lark_api_error',
         `同步飞书群顶栏标签页失败（请确认应用已开通 im:chat.tabs:read 与 im:chat.tabs:write_only 权限）：${formatLarkBoardError(err)}`)
     }
   }

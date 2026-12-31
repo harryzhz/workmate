@@ -154,6 +154,7 @@ export {
   type LarkSdkLoggerAdapter,
 } from './lark-logger.js'
 export type { LarkContactRequest } from './lark-contact-request.js'
+export { findUpdatedChatTab } from './lark-chat-surface.js'
 export {
   LarkBotTransport,
   MAX_SDK_ERRORS,
