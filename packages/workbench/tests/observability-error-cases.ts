@@ -64,4 +64,33 @@ export const errorAttributionCases: [summary: string, code: string][] = [
   ['Authentication\nFailed to fetch data: HTTP 503', 'upstream_5xx'],
   ['Authentication has failed: HTTP 429', 'rate_limited'],
   ['Authentication was denied: request timed out', 'timeout'],
+
+  // Installation words must leave the actual failure signal intact.
+  ['Plugin not installed: HTTP 403', 'auth_error'],
+  ['Plugin missing: HTTP 403', 'auth_error'],
+  ['Installation failed: HTTP 503', 'upstream_5xx'],
+  ['Setup failed: HTTP 503', 'upstream_5xx'],
+  ['HTTP 429 during install', 'rate_limited'],
+  ['HTTP 429 during setup', 'rate_limited'],
+  ['Reinstall failed: socket hang up', 'network_error'],
+  ['Setup failed: socket hang up', 'network_error'],
+  ['Uninstallation failed', 'turn_error'],
+  ['Removal failed', 'turn_error'],
+  ['Installer exited: HTTP 401', 'auth_error'],
+  ['Runner exited: HTTP 401', 'auth_error'],
+  ['plugin_not_installed: HTTP 429', 'rate_limited'],
+  ['Stallion service: HTTP 503', 'upstream_5xx'],
+
+  // Real timeouts still take precedence, including inside machine-readable codes.
+  ['stall', 'timeout'],
+  ['Turn stalled', 'timeout'],
+  ['TURN_STALLED_ERROR: HTTP 403', 'timeout'],
+  ['stream-stall: socket hang up', 'timeout'],
+  ['检测到stalled状态，HTTP 503', 'timeout'],
+  ['Installation stalled: HTTP 429', 'timeout'],
+  ['Install timed out: HTTP 401', 'timeout'],
+  ['turn stalled/timed out after 30s without stream activity', 'timeout'],
+  ['connect ETIMEDOUT', 'timeout'],
+  ['GatewayTimeout: HTTP 503', 'timeout'],
+  ['安装超时，HTTP 403', 'timeout'],
 ]

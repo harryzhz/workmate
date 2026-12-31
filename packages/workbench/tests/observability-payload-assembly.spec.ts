@@ -183,7 +183,7 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
     const { dataDir, store } = makeStoreFixture()
     const nowMs = store.getObservabilityInstalledAtMs()
     const event = { botId: 'bot-a', kind: 'error' } as const
-    const expectedCounts: Record<string, number> = { delivery_error: 1 }
+    const expectedCounts: Record<string, number> = { delivery_error: 1, timeout: 1 }
     for (const [id, [summary, code]] of errorAttributionCases.entries()) {
       expectedCounts[code] = (expectedCounts[code] ?? 0) + 2
       store.recordMetric({
@@ -209,6 +209,15 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
       errorSummary: 'HTTP 401',
     })
 
+    // A previously assigned code must survive both the initial audit backfill and a reopen.
+    store.recordMetric({
+      ...event,
+      sessionId: 'explicit-timeout',
+      now: nowMs,
+      errorCode: 'timeout',
+      errorSummary: 'Plugin not installed: HTTP 403',
+    })
+
     async function checkRecords(currentStore: LarkBridgeStore) {
       const svc = makeService(dataDir, currentStore, nowMs)
       const payload = await svc.getPayload({ window: '24h', nowMs: nowMs + 1 })
@@ -216,13 +225,14 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
       const rows = currentStore.db.prepare(
         "SELECT session_id, error_code FROM telemetry_usage_events WHERE outcome = 'error'",
       ).all()
-      expect(rows).toHaveLength(2 * errorAttributionCases.length + 1)
+      expect(rows).toHaveLength(2 * errorAttributionCases.length + 2)
       const codes = Object.fromEntries(rows.map((row) => [row.session_id, row.error_code]))
       for (const [id, [summary, code]] of errorAttributionCases.entries()) {
         expect(codes[`live-${id}`], summary).toBe(code)
         expect(codes[`past-${id}`], summary).toBe(code)
       }
       expect(codes.explicit).toBe('delivery_error')
+      expect(codes['explicit-timeout']).toBe('timeout')
       const counts = Object.fromEntries(payload.technical.errors.breakdown.map((e) => [e.code, e.count]))
       expect(counts).toEqual(expectedCounts)
     }
