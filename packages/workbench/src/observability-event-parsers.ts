@@ -67,22 +67,41 @@ const AUTH_FAILURE_SIGNALS = [
   /\b(?:forbidden|(?:un|not )(?:authori[sz]ed|authenticated))\b/,
   /\b(?:(?:access|permission) denied|no permission to|insufficient permissions?)\b/,
   /\b(?:failed to authenticate|requires authentication)\b/,
-  /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()]*\))? ?(?:failed|failure|error|required|denied)\b/,
-  /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:(?:access|refresh|bearer|auth) token|token|credentials?|api ?key)\b/,
-  /\b(?:token|credentials?|api ?key) (?:(?:is|are|has|have) )?(?:invalid|expired|(?:been )?revoked|missing|required)\b/,
+  /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
+  /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:credentials?|api ?key|token(?! (?:counts?|usage|budget|limits?|length)\b))\b/,
+  /\b(?:token|credentials?|api ?key) (?:(?:is|are|was|were|has|have|had)(?: been)? )?(?:invalid|not valid|expired|revoked|missing)\b/,
   /(?:鉴权|认证|授权|权限校验)(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
-  /无权(?:访问|操作)|(?:无|没有|缺少)(?:访问|操作)?权限|权限(?:范围)?不足|权限被拒绝/,
+  /无权(?:访问|操作|查看|发送|编辑)|权限(?:范围)?不足|权限被拒绝/,
+  /(?:没有|缺少|无(?!需|须|关|法|论|异常))\p{Script=Han}{0,12}权限(?!问题|异常|限制|要求|检查|正常|已通过)/u,
   /(?:令牌|凭证|凭据|密钥|\btoken) ?已?(?:过期|失效|无效|被撤销)/,
   /(?:无效|过期|缺少)的? ?(?:访问令牌|令牌|凭证|凭据|密钥|token\b)/,
 ]
+
+const AUTH_SUBJECT = /(?:(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))?|token|credentials?|api ?key)/
+const AUTH_REQUIREMENT = new RegExp(
+  String.raw`\b(no (?:additional |separate )?)?${AUTH_SUBJECT.source}` +
+    String.raw`(?: (?:or|and) ${AUTH_SUBJECT.source})?(?: (?:is|are|was|were))? required\b`,
+  'g',
+)
+
+function hasAuthFailure(summary: string): boolean {
+  // Normalize machine codes and compound token names without joining separate lines.
+  const words = summary
+    .replace(/[ \t:_-]+/g, ' ')
+    .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
+  if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true
+  // "No ... required" negates only that requirement, not a later failure or requirement.
+  for (const [, negated] of words.matchAll(AUTH_REQUIREMENT)) {
+    if (!negated) return true
+  }
+  return false
+}
 
 export function inferErrorCodeFromSummary(summary: string): string {
   const s = summary.toLowerCase()
   if (/timeout|timed?\s*out|超时|stall(?:ed)?/.test(s)) return 'timeout'
   if (/429|rate[\s_-]?limit|9999140[03]|11232|限流|频控|quota/.test(s)) return 'rate_limited'
-  // Match explicit failures in prose and error codes such as invalid_api_key.
-  const words = s.replace(/[\s:_-]+/g, ' ')
-  if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return 'auth_error'
+  if (hasAuthFailure(s)) return 'auth_error'
   if (/5\d\d|unavailable|overloaded|网关/.test(s)) return 'upstream_5xx'
   if (/econn|enotfound|network|socket|fetch failed|连接|网络/.test(s)) return 'network_error'
   if (/230006|撤回|recall/.test(s)) return 'message_recalled'

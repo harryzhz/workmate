@@ -43,6 +43,7 @@ import type { AcquiredAgent, AgentDecision } from '../src/session-coordinator.js
 import { TRIAGE_AGENT_KEY } from '../src/storage/observability-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { LarkPendingTurn } from '../src/types.js'
+import { errorAttributionCases } from './observability-error-cases.js'
 
 const tempDirs: string[] = []
 const openStores: LarkBridgeStore[] = []
@@ -131,6 +132,7 @@ afterEach(() => {
 
 describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & telemetry edge fixes', () => {
   it.each([
+    ...errorAttributionCases,
     ['The author field is missing', 'turn_error'],
     ['Review restricted to authorized projects', 'turn_error'],
     ['Authorization successful, unexpected token in input', 'turn_error'],
@@ -505,21 +507,16 @@ describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & teleme
       auditSummary: '本轮执行因用户取消中断',
       replyText: '已中断',
     })
-    const failMsg = makeMsg({ messageId: 'om_fail_1' })
     const failDecision = makeDecision()
     const failActiveTurn = {
-      id: 'at_fail_1',
-      traceId: 'tr_fail_1',
       botId: bot.id,
       chatId: 'oc_team',
-      messageId: 'om_fail_1',
-      routeKey: 'cli_demo:oc_team:om_fail_1',
+      routeKey: failDecision.routeKey,
       replyMode: 'reply' as const,
       trigger: 'mention',
       allowSilentEmptyReply: false,
       startedAtMs: Date.now() - 500,
       transport: dTransport,
-      inboundMsg: failMsg,
       intermediateSentCount: 0,
       recoveryAttempts: 0,
       gracefulRecoveryAttempts: 0,
@@ -533,32 +530,36 @@ describe('PR-1 Item 1: Observability tool_errors, errorCode attribution & teleme
       settled: false,
       reactionRemoved: true,
     }
-    await dDel.handleBatchFailure({
-      bot,
-      transport: dTransport,
-      msg: failMsg,
-      decision: failDecision,
-      activeTurn: failActiveTurn,
-      batchItems: [
-        {
-          msg: failMsg,
-          decision: failDecision,
-          activeTurn: failActiveTurn,
+    for (const [i, [summary]] of errorAttributionCases.entries()) {
+      const msg = makeMsg({ messageId: `om_fail_${i}` })
+      const activeTurn = {
+        ...failActiveTurn,
+        id: `at_fail_${i}`,
+        traceId: `tr_fail_${i}`,
+        messageId: msg.messageId,
+        inboundMsg: msg,
+      }
+      const item = { msg, decision: failDecision, activeTurn }
+      await dDel.handleBatchFailure({
+        ...item,
+        bot,
+        transport: dTransport,
+        batchItems: [{
+          ...item,
           cancelController: new AbortController(),
           mediaCache: new InboundMediaCache(),
-          traceId: 'tr_fail_1',
-        },
-      ],
-      acquiredRef: undefined,
-      trackedSessionId: 'sess_fail_err',
-      err: new Error('Author lookup failed: upstream 503 service unavailable'),
-    })
-    expect(queryUsage().find((r) => r.session_id === 'sess_int_err')?.error_code).toBe(
-      'turn_aborted',
-    )
-    expect(queryUsage().find((r) => r.session_id === 'sess_fail_err')?.error_code).toBe(
-      'upstream_5xx',
-    )
+          traceId: activeTurn.traceId,
+        }],
+        acquiredRef: undefined,
+        trackedSessionId: `sess_fail_${i}`,
+        err: new Error(summary),
+      })
+    }
+    const codes = new Map(queryUsage().map((row) => [row.session_id, row.error_code]))
+    expect(codes.get('sess_int_err')).toBe('turn_aborted')
+    for (const [i, [summary, code]] of errorAttributionCases.entries()) {
+      expect(codes.get(`sess_fail_${i}`), summary).toBe(code)
+    }
 
     expect(inferErrorCodeFromSummary('已补发回复投递失败：card rejected')).toBe('delivery_error')
 

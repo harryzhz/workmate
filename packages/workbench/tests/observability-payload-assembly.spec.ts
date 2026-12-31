@@ -8,6 +8,7 @@ import { ObservabilityService, type ObservabilityServiceHost } from '../src/obse
 import { P2P_CHAT_FILTER_VALUE } from '../src/storage/observability-repo.js'
 import { LarkBridgeStore } from '../src/store.js'
 import type { LarkAuditEvent, LarkDreamSession, LarkSessionBinding } from '../src/types.js'
+import { errorAttributionCases } from './observability-error-cases.js'
 
 const tempDirs: string[] = []
 const openStores: LarkBridgeStore[] = []
@@ -181,19 +182,20 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
   it('uses the same error codes for live metrics and backfilled audits, preserving explicit codes', async () => {
     const { dataDir, store } = makeStoreFixture()
     const nowMs = store.getObservabilityInstalledAtMs()
-    const svc = makeService(dataDir, store, nowMs)
     const event = { botId: 'bot-a', kind: 'error' } as const
-    const cases = [
-      ['author', 'Author not found', 'turn_error'],
-      ['notice', 'Only authorized changes can be published', 'turn_error'],
-      ['expired', 'Access token expired', 'auth_error'],
-      ['limited', 'HTTP 429 during authentication', 'rate_limited'],
-    ] as const
-    for (const [id, summary] of cases) {
-      store.recordMetric({ ...event, sessionId: `live-${id}`, now: nowMs, errorSummary: summary })
+    const expectedCounts: Record<string, number> = { delivery_error: 1 }
+    for (const [id, [summary, code]] of errorAttributionCases.entries()) {
+      expectedCounts[code] = (expectedCounts[code] ?? 0) + 2
+      store.recordMetric({
+        ...event,
+        sessionId: `live-${id}`,
+        now: nowMs,
+        errorCode: '  ',
+        errorSummary: summary,
+      })
       insertAuditEventRow(store, {
         ...event,
-        id,
+        id: `audit-${id}`,
         sessionId: `past-${id}`,
         timestampMs: nowMs - 1000,
         summary,
@@ -207,23 +209,29 @@ describe('ObservabilityService.getPayload assembly contracts', () => {
       errorSummary: 'HTTP 401',
     })
 
-    const payload = await svc.getPayload({ window: '24h', nowMs: nowMs + 1 })
-    const rows = store.db.prepare(
-      "SELECT session_id, error_code FROM telemetry_usage_events WHERE outcome = 'error'",
-    ).all()
-    expect(rows).toHaveLength(2 * cases.length + 1)
-    const codes = Object.fromEntries(rows.map((row) => [row.session_id, row.error_code]))
-    for (const [id, , code] of cases) {
-      expect(codes[`live-${id}`]).toBe(code)
-      expect(codes[`past-${id}`]).toBe(code)
+    async function checkRecords(currentStore: LarkBridgeStore) {
+      const svc = makeService(dataDir, currentStore, nowMs)
+      const payload = await svc.getPayload({ window: '24h', nowMs: nowMs + 1 })
+      svc.dispose()
+      const rows = currentStore.db.prepare(
+        "SELECT session_id, error_code FROM telemetry_usage_events WHERE outcome = 'error'",
+      ).all()
+      expect(rows).toHaveLength(2 * errorAttributionCases.length + 1)
+      const codes = Object.fromEntries(rows.map((row) => [row.session_id, row.error_code]))
+      for (const [id, [summary, code]] of errorAttributionCases.entries()) {
+        expect(codes[`live-${id}`], summary).toBe(code)
+        expect(codes[`past-${id}`], summary).toBe(code)
+      }
+      expect(codes.explicit).toBe('delivery_error')
+      const counts = Object.fromEntries(payload.technical.errors.breakdown.map((e) => [e.code, e.count]))
+      expect(counts).toEqual(expectedCounts)
     }
-    expect(codes.explicit).toBe('delivery_error')
-    expect(Object.fromEntries(payload.technical.errors.breakdown.map((e) => [e.code, e.count]))).toEqual({
-      turn_error: 4,
-      auth_error: 2,
-      rate_limited: 2,
-      delivery_error: 1,
-    })
+
+    await checkRecords(store)
+    store.close()
+    const reopened = new LarkBridgeStore(dataDir)
+    openStores.push(reopened)
+    await checkRecords(reopened)
   })
 
   it('pre-aggregates activeBindings accurately per bot and per (botId, chatId) and filters liveBindings', async () => {
