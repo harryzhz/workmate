@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-session', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@deepseek-ai/dsh-session')>()
@@ -26,6 +26,7 @@ import { RuntimeConcurrencyLimiter } from '../src/runtime-concurrency.js'
 import { LarkBridgeStore } from '../src/store.js'
 import { TurnAbortedError } from '../src/turn-runner.js'
 import type { WorkspaceGrouping } from '../src/workspace-grouping.js'
+import { git } from './git-fixture.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -38,6 +39,26 @@ function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'lark-dreaming-test-'))
   tempDirs.push(dir)
   return dir
+}
+
+function prepareLaggingRepo() {
+  const origin = makeTempDir()
+  const workspaceRoot = makeTempDir()
+  const localRepo = join(workspaceRoot, 'demo-service')
+  const limiter = join(origin, 'src', 'cache', 'limiter.ts')
+  git(origin, ['init', '-b', 'main'])
+  mkdirSync(join(origin, 'src', 'cache'), { recursive: true })
+  writeFileSync(limiter, 'export const MAX_BURST = 10\n')
+  git(origin, ['add', 'src/cache/limiter.ts'])
+  git(origin, ['commit', '-m', 'init limiter'])
+  git(workspaceRoot, ['clone', origin, localRepo])
+
+  // Advance only the source repo. The clone cannot see this commit until it fetches.
+  writeFileSync(limiter, 'export const MAX_BURST = 25\n')
+  git(origin, ['commit', '-am', 'feat(cache): raise burst limit to 25'])
+  const [head, tracking] = git(localRepo, ['rev-parse', 'HEAD', 'origin/main']).split('\n')
+  expect(tracking).toBe(head)
+  return { workspaceRoot, localRepo, head }
 }
 
 function invokeHandler(
@@ -1280,41 +1301,11 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
     expect(computeNextWorkdayMorning(oct10MakeupNight, '08:00', true)).toBe('2026-10-10 09:30')
   })
 
-  it('runs Stage 1/2/3 in separate clean sessions, detects lagging local repo via read-only git fetch, and accounts verified memories & updated reminders', async () => {
-    const { execFileSync } = await import('node:child_process')
-    const { mkdirSync } = await import('node:fs')
-    const dataDir = makeTempDir()
-    const workspaceRoot = makeTempDir()
-    const originBare = join(makeTempDir(), 'demo-service.git')
-    const localRepo = join(workspaceRoot, 'demo-service')
-    const peerClone = join(makeTempDir(), 'peer-clone')
-
-    const gitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Alex Chen',
-      GIT_AUTHOR_EMAIL: 'alex@example.com',
-      GIT_COMMITTER_NAME: 'Alex Chen',
-      GIT_COMMITTER_EMAIL: 'alex@example.com',
-    }
-    execFileSync('git', ['init', '--bare', '-b', 'main', originBare], { env: gitEnv })
-    execFileSync('git', ['init', '-b', 'main', localRepo], { env: gitEnv })
-    mkdirSync(join(localRepo, 'src', 'cache'), { recursive: true })
-    writeFileSync(join(localRepo, 'src', 'cache', 'limiter.ts'), 'export const MAX_BURST = 10\n')
-    execFileSync('git', ['-C', localRepo, 'add', '.'], { env: gitEnv })
-    execFileSync('git', ['-C', localRepo, 'commit', '-m', 'init limiter'], { env: gitEnv })
-    execFileSync('git', ['-C', localRepo, 'remote', 'add', 'origin', originBare], { env: gitEnv })
-    execFileSync('git', ['-C', localRepo, 'push', '-u', 'origin', 'main'], { env: gitEnv })
-
-    // Push a newer remote commit from a separate clone so localRepo HEAD lags origin/main by 1 commit
-    execFileSync('git', ['clone', '-b', 'main', originBare, peerClone], { env: gitEnv })
-    writeFileSync(join(peerClone, 'src', 'cache', 'limiter.ts'), 'export const MAX_BURST = 25\n')
-    execFileSync('git', ['-C', peerClone, 'add', '.'], { env: gitEnv })
-    execFileSync('git', ['-C', peerClone, 'commit', '-m', 'feat(cache): raise burst limit to 25'], {
-      env: gitEnv,
-    })
-    execFileSync('git', ['-C', peerClone, 'push', 'origin', 'main'], { env: gitEnv })
-
-    const store = new LarkBridgeStore(dataDir)
+  function seedDreamingWorkspace(
+    store: LarkBridgeStore,
+    dataDir: string,
+    { workspaceRoot, localRepo }: ReturnType<typeof prepareLaggingRepo>,
+  ) {
     const memory = new MemoryService(dataDir, store)
     store.upsertBot({
       id: 'sota-bot',
@@ -1406,109 +1397,144 @@ describe('DreamingService dual-gate scheduling, product dataDir isolation & nati
       }),
     } as unknown as WorkspaceGrouping
 
-    const reminders = new ProactiveReminderService({
-      ctx: fakeCtx,
-      store,
-      runtimes,
-      workspaces,
-      sendCard: vi.fn().mockResolvedValue(undefined),
-      sendText: vi.fn().mockResolvedValue(undefined),
-      patchOriginCard: vi.fn().mockResolvedValue(undefined),
-      runTurn: vi.fn().mockResolvedValue('ok'),
-    })
-    const existingReminder = await reminders.create({
-      botId: 'sota-bot',
-      chatId: 'oc_team',
-      mentions: [{ openId: 'ou_alex', name: 'Alex Chen' }],
-      title: '跟进缓存限流器合入',
-      at: new Date(Date.now() + 6 * 60 * 60_000).toISOString(),
-      prompt: '检查 limiter.ts 改动是否合入主干。',
-    })
+    return { memory, seededMem, fakeCtx, runtimes, workspaces, createdSessionIds, archivedSessionIds }
+  }
 
-    const turnSessions: Array<{ stage: string; sessionId: string }> = []
-    const dreaming = new DreamingService({
-      ctx: fakeCtx,
-      dataDir,
-      store,
-      memory,
-      getReminders: () => reminders,
-      runtimes,
-      workspaces,
-      runTurn: vi.fn(async (agent, content) => {
-        const sid = (agent as unknown as { session: { id: string } }).session.id
-        const prompt = content.map((b) => ('text' in b ? b.text : '')).join('\n')
-        const stageMatch = /stage="([^"]+)"/.exec(prompt)
-        const stage = stageMatch?.[1] ?? 'unknown'
-        turnSessions.push({ stage, sessionId: sid })
+  describe('read-only Git fetch', () => {
+    let repo: ReturnType<typeof prepareLaggingRepo>
+    let store: LarkBridgeStore
+    let reminders: ProactiveReminderService
+    let dreaming: DreamingService
 
-        if (stage === 'deep_consolidate') {
-          // Verify audit report surfaced the remote lag and changed file intersection
-          const auditMd = readFileSync(join(dataDir, 'dreaming', 'sota-bot', 'memory-audit.md'), 'utf8')
-          expect(auditMd).toContain('落后远端 **1** 个提交')
-          expect(auditMd).toContain('git show origin/main:<路径>')
-          expect(auditMd).toContain('feat(cache): raise burst limit to 25')
-          expect(auditMd).toContain(`命中存量记忆：\`${seededMem.entry.id}\``)
-          memory.verify([seededMem.entry.id], { botId: 'sota-bot' })
-          return '已对照 origin/main 核验并刷新 1 条记忆时间戳。'
-        }
-        if (stage === 'proactive_audit') {
-          reminders.update(existingReminder.id, {
-            sessionId: sid,
-            reason: '远端 origin/main 已合入 MAX_BURST=25 改动',
-            prompt: '核对线上灰度是否生效。',
-          })
-          return '已更新既有提醒证据，无新增提醒。'
-        }
-        return '阶段一增量提炼完成，无新增记忆。'
-      }),
+    beforeEach(() => {
+      repo = prepareLaggingRepo()
+    }, 10_000)
+
+    afterEach(async () => {
+      try {
+        await Promise.all([dreaming?.stop(), reminders?.stop()])
+      } finally {
+        store?.close()
+      }
     })
 
-    const state = await dreaming.runForBot('sota-bot', {
-      force: true,
-      now: new Date(2026, 10, 30, 3, 5, 0),
+    // The fetch alone has an 8s deadline, followed by Git inspection and the remaining stages.
+    it('runs Stage 1/2/3 separately and audits remote changes, memories and reminders', { timeout: 15_000 }, async () => {
+      const { localRepo, head } = repo
+      const dataDir = makeTempDir()
+      store = new LarkBridgeStore(dataDir)
+      const { memory, seededMem, fakeCtx, runtimes, workspaces, createdSessionIds, archivedSessionIds } =
+        seedDreamingWorkspace(store, dataDir, repo)
+
+      reminders = new ProactiveReminderService({
+        ctx: fakeCtx,
+        store,
+        runtimes,
+        workspaces,
+        sendOriginCard: vi.fn().mockResolvedValue({}),
+        deliverReminderOutput: vi.fn().mockResolvedValue({}),
+        patchOriginCard: vi.fn().mockResolvedValue(undefined),
+        runTurn: vi.fn().mockResolvedValue('ok'),
+      })
+      const existingReminder = await reminders.create({
+        botId: 'sota-bot',
+        chatId: 'oc_team',
+        mentions: [{ openId: 'ou_alex', name: 'Alex Chen' }],
+        title: '跟进缓存限流器合入',
+        at: new Date(Date.now() + 6 * 60 * 60_000).toISOString(),
+        prompt: '检查 limiter.ts 改动是否合入主干。',
+      })
+
+      const turnSessions: Array<{ stage: string; sessionId: string }> = []
+      dreaming = new DreamingService({
+        ctx: fakeCtx,
+        dataDir,
+        store,
+        memory,
+        getReminders: () => reminders,
+        runtimes,
+        workspaces,
+        async runTurn(agent, content) {
+          const sid = agent.session.id
+          const prompt = content.map((b) => ('text' in b ? b.text : '')).join('\n')
+          const stageMatch = /stage="([^"]+)"/.exec(prompt)
+          const stage = stageMatch?.[1] ?? 'unknown'
+          turnSessions.push({ stage, sessionId: sid })
+
+          if (stage === 'deep_consolidate') {
+            // Verify audit report surfaced the remote lag and changed file intersection
+            const auditMd = readFileSync(join(dataDir, 'dreaming', 'sota-bot', 'memory-audit.md'), 'utf8')
+            expect(auditMd).toContain('落后远端 **1** 个提交')
+            expect(auditMd).toContain('git show origin/main:<路径>')
+            expect(auditMd).toContain('feat(cache): raise burst limit to 25')
+            expect(auditMd).toContain(`命中存量记忆：\`${seededMem.entry.id}\``)
+            expect(auditMd).toContain('变动文件：`src/cache/limiter.ts`')
+            expect(auditMd).not.toContain('远端 fetch 失败')
+            const verified = memory.verify([seededMem.entry.id], { botId: 'sota-bot' })
+            expect(verified.verifiedIds).toEqual([seededMem.entry.id])
+            return '已对照 origin/main 核验并刷新 1 条记忆时间戳。'
+          }
+          if (stage === 'proactive_audit') {
+            reminders.update(existingReminder.id, {
+              sessionId: sid,
+              reason: '远端 origin/main 已合入 MAX_BURST=25 改动',
+              prompt: '核对线上灰度是否生效。',
+            })
+            return '已更新既有提醒证据，无新增提醒。'
+          }
+          return '阶段一增量提炼完成，无新增记忆。'
+        },
+      })
+
+      const state = await dreaming.runForBot('sota-bot', {
+        force: true,
+        now: new Date(2026, 10, 30, 3, 5, 0),
+      })
+
+      expect(state.status, state.lastSummary).toBe('succeeded')
+      expect(turnSessions.map((t) => t.stage)).toEqual([
+        'ingest',
+        'deep_consolidate',
+        'proactive_audit',
+      ])
+      // All 3 stages ran in 3 completely isolated sessions (zero context reuse!)
+      const stageIds = turnSessions.map((t) => t.sessionId)
+      expect(new Set(stageIds).size).toBe(3)
+      expect(createdSessionIds).toEqual(stageIds)
+      expect(archivedSessionIds).toHaveLength(3)
+      expect(new Set(archivedSessionIds)).toEqual(new Set(stageIds))
+      // Primary session registered in dream_sessions points to Stage 2 (deep_consolidate)
+      const stage2Sid = turnSessions[1]!.sessionId
+      expect(state.lastSessionId).toBe(stage2Sid)
+      expect(state.proactiveStats?.remindersCreated).toBe(0)
+      expect(state.proactiveStats?.remindersUpdated).toBe(1)
+      expect(store.getReminder(existingReminder.id)?.prompt).toBe('核对线上灰度是否生效。')
+      expect(state.proactiveStats?.stageSessions).toHaveLength(3)
+
+      const dreamSession = store.listDreamSessions('sota-bot').find((d) => d.sessionId === stage2Sid)
+      expect(dreamSession?.memoryStats).toMatchObject({
+        created: 0,
+        updated: 0,
+        superseded: 0,
+        archived: 0,
+        verified: 1,
+      })
+      expect(dreamSession?.proactiveStats?.remindersUpdated).toBe(1)
+      expect(dreamSession?.outcome).toBe('memory_updated')
+
+      const journal = readFileSync(join(dataDir, 'dreaming', 'sota-bot', 'DREAMS.md'), 'utf8')
+      expect(journal).toContain('核验 1')
+      expect(journal).toContain('更新提醒 1 条')
+      expect(journal).toContain('独立阶段会话：')
+      expect(journal).toContain(existingReminder.id)
+
+      // Only origin/main advanced. HEAD, index and the working tree must stay intact.
+      expect(git(localRepo, ['rev-parse', 'HEAD', 'origin/main^']).split('\n')).toEqual([head, head])
+      expect(git(localRepo, ['status', '--porcelain'])).toBe('')
+      expect(readFileSync(join(localRepo, 'src', 'cache', 'limiter.ts'), 'utf8')).toBe(
+        'export const MAX_BURST = 10\n',
+      )
     })
-
-    expect(state.status).toBe('succeeded')
-    expect(turnSessions.map((t) => t.stage)).toEqual([
-      'ingest',
-      'deep_consolidate',
-      'proactive_audit',
-    ])
-    // All 3 stages ran in 3 completely isolated sessions (zero context reuse!)
-    expect(new Set(turnSessions.map((t) => t.sessionId)).size).toBe(3)
-    expect(createdSessionIds).toHaveLength(3)
-    expect(archivedSessionIds).toHaveLength(3)
-    // Primary session registered in dream_sessions points to Stage 2 (deep_consolidate)
-    const stage2Sid = turnSessions[1]!.sessionId
-    expect(state.lastSessionId).toBe(stage2Sid)
-    expect(state.proactiveStats?.remindersCreated).toBe(0)
-    expect(state.proactiveStats?.remindersUpdated).toBe(1)
-    expect(state.proactiveStats?.stageSessions).toHaveLength(3)
-
-    const dreamSession = store.listDreamSessions('sota-bot').find((d) => d.sessionId === stage2Sid)
-    expect(dreamSession?.memoryStats).toMatchObject({
-      created: 0,
-      updated: 0,
-      superseded: 0,
-      archived: 0,
-      verified: 1,
-    })
-    expect(dreamSession?.proactiveStats?.remindersUpdated).toBe(1)
-    expect(dreamSession?.outcome).toBe('memory_updated')
-
-    const journal = readFileSync(join(dataDir, 'dreaming', 'sota-bot', 'DREAMS.md'), 'utf8')
-    expect(journal).toContain('核验 1')
-    expect(journal).toContain('更新提醒 1 条')
-    expect(journal).toContain('独立阶段会话：')
-    expect(journal).toContain(existingReminder.id)
-
-    // Local working tree remained untouched (strictly read-only remote fetch)
-    expect(readFileSync(join(localRepo, 'src', 'cache', 'limiter.ts'), 'utf8')).toContain(
-      'MAX_BURST = 10',
-    )
-
-    reminders.stop()
-    store.close()
   })
 
   it('records explicit skippedStages and DREAMS.md notes on duration cutoff, and reserves an entry window for Stage 3', async () => {

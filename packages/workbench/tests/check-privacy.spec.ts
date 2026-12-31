@@ -1,9 +1,10 @@
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { git } from './git-fixture.js'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const CHECK_PRIVACY_SCRIPT = resolve(REPO_ROOT, 'scripts/check-privacy.mjs')
@@ -16,18 +17,9 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
-function git(cwd: string, args: readonly string[]): string {
-  return execFileSync('git', ['-C', cwd, ...args], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
-}
-
 function initTempGitRepo(): string {
   const repoDir = makeTempDir('wm-privacy-repo-')
   git(repoDir, ['init', '-b', 'main'])
-  git(repoDir, ['config', 'user.name', 'Demo Tester'])
-  git(repoDir, ['config', 'user.email', 'demo@example.com'])
   writeFileSync(join(repoDir, '.gitignore'), '.local/\n.worktrees/\n', 'utf8')
   writeFileSync(join(repoDir, 'README.md'), '# Demo\n', 'utf8')
   git(repoDir, ['add', '.gitignore', 'README.md'])
@@ -42,10 +34,13 @@ function runPrivacy(args: readonly string[], envOverrides?: NodeJS.ProcessEnv) {
   if (envOverrides) {
     Object.assign(env, envOverrides)
   }
-  return spawnSync(process.execPath, [CHECK_PRIVACY_SCRIPT, ...args], {
+  const result = spawnSync(process.execPath, [CHECK_PRIVACY_SCRIPT, ...args], {
     encoding: 'utf8',
     env,
+    timeout: 5_000,
   })
+  if (result.error) throw result.error
+  return result
 }
 
 afterEach(() => {
@@ -103,40 +98,40 @@ describe('scripts/check-privacy.mjs', () => {
     expect(stagedFail.stderr).toContain('[staged] app.ts:1')
   })
 
-  it('detects historical blob leaks and commit-message leaks with --history', () => {
-    const repoDir = initTempGitRepo()
-    mkdirSync(join(repoDir, '.local'), { recursive: true })
-    writeFileSync(join(repoDir, '.local', 'privacy-denylist.txt'), 'internal_svc_alpha\n', 'utf8')
+  describe('Git history', () => {
+    let repoDir: string
 
-    const filePath = join(repoDir, 'cfg.txt')
-    writeFileSync(filePath, 'endpoint=internal_svc_alpha\n', 'utf8')
-    git(repoDir, ['add', 'cfg.txt'])
-    git(repoDir, ['commit', '-m', 'feat: add config'])
+    beforeEach(() => {
+      repoDir = initTempGitRepo()
+      mkdirSync(join(repoDir, '.local'))
+      writeFileSync(join(repoDir, '.local', 'privacy-denylist.txt'), 'internal_svc_alpha\n')
 
-    // Later remove it from HEAD; worktree check passes, but --history must still catch it
-    writeFileSync(filePath, 'endpoint=public_example\n', 'utf8')
-    git(repoDir, ['add', 'cfg.txt'])
-    git(repoDir, ['commit', '-m', 'chore: remove endpoint'])
+      const filePath = join(repoDir, 'cfg.txt')
+      writeFileSync(filePath, 'endpoint=internal_svc_alpha\n')
+      git(repoDir, ['add', 'cfg.txt'])
+      git(repoDir, ['commit', '-m', 'feat: add config'])
+      writeFileSync(filePath, 'endpoint=public_example\n')
+      git(repoDir, ['commit', '-am', 'chore: remove endpoint'])
+    }, 10_000)
 
-    expect(runPrivacy(['--repo', repoDir, '--require-denylist']).status).toBe(0)
-    const histBlobFail = runPrivacy(['--repo', repoDir, '--history', '--require-denylist'])
-    expect(histBlobFail.status).toBe(1)
-    expect(histBlobFail.stderr).toContain('cfg.txt:1')
+    // Three real CLI scans each spawn Git. Budget them separately from repository setup.
+    it('detects historical blob leaks and commit-message leaks with --history', { timeout: 10_000 }, () => {
+      const args = ['--repo', repoDir, '--require-denylist']
+      const clean = runPrivacy(args)
+      expect(clean.status, clean.stderr).toBe(0)
+      const history = runPrivacy([...args, '--history'])
+      expect(history.status, history.stderr).toBe(1)
+      expect(history.stderr).toMatch(/\[blob [0-9a-f]+\] cfg\.txt:1/)
+      expect(history.stderr).not.toContain('commit-message:')
 
-    // Also catch commit messages in an explicit range
-    const baseSha = git(repoDir, ['rev-parse', 'HEAD'])
-    writeFileSync(filePath, 'endpoint=clean_v2\n', 'utf8')
-    git(repoDir, ['add', 'cfg.txt'])
-    git(repoDir, ['commit', '-m', 'fix: support internal_svc_alpha retry'])
-    const histMsgFail = runPrivacy([
-      '--repo',
-      repoDir,
-      '--history',
-      `${baseSha}..HEAD`,
-      '--require-denylist',
-    ])
-    expect(histMsgFail.status).toBe(1)
-    expect(histMsgFail.stderr).toContain('commit-message:1')
+      // Only the message leaks in this range. Ignoring the range would also find the old blob.
+      writeFileSync(join(repoDir, 'cfg.txt'), 'endpoint=clean_v2\n')
+      git(repoDir, ['commit', '-am', 'fix: support internal_svc_alpha retry'])
+      const range = runPrivacy([...args, '--history', 'HEAD^..HEAD'])
+      expect(range.status, range.stderr).toBe(1)
+      expect(range.stderr).toMatch(/\[commit [0-9a-f]+\] commit-message:1/)
+      expect(range.stderr).not.toContain('cfg.txt:1')
+    })
   })
 
   it('flags incoming Feishu webhook URLs and common registry/GitLab tokens', () => {
