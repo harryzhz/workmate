@@ -62,6 +62,17 @@ export function normalizeTokenUsage(usage?: TokenUsage): NormalizedTokenUsage {
   }
 }
 
+// A permission can have a qualifier, resource and action, e.g. 对应的文档编辑权限.
+// Do not consume unrelated objects or conjunctions as in 缺少字段但权限校验通过.
+const PERMISSION_TERM =
+  /(?:该|此|对应|相应|相关|必要|所需|足够|(?:飞书)?应用自管理(?:\/字段)?|字段|消息|文件|附件|文档|目录|数据|访问|操作|查看|读取|写入|读写|编辑|管理|创建|删除|发送|接收|上传|下载)/
+// Distinguish a standalone 权限检查 from the action in 没有权限检查目录.
+const PERMISSION_DESCRIPTION =
+  /(?:问题|异常|限制|要求|已通过|(?:检查|校验|验证|正常)(?:已?通过|成功|$|[\r\n，。！？；,.!?;]))/
+const MISSING_PERMISSION = new RegExp(
+  `(?:没有|缺少|无)(?:${PERMISSION_TERM.source}的?){0,3}权限(?!${PERMISSION_DESCRIPTION.source})`,
+)
+
 const AUTH_FAILURE_SIGNALS = [
   /\b(?:http)?(?:401|403)\b/,
   /\b(?:forbidden|(?:un|not )(?:authori[sz]ed|authenticated))\b/,
@@ -70,9 +81,9 @@ const AUTH_FAILURE_SIGNALS = [
   /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
   /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:credentials?|api ?key|token(?! (?:counts?|usage|budget|limits?|length)\b))\b/,
   /\b(?:token|credentials?|api ?key) (?:(?:is|are|was|were|has|have|had)(?: been)? )?(?:invalid|not valid|expired|revoked|missing)\b/,
-  /(?:鉴权|认证|授权|权限校验)(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
+  /(?:鉴权|认证|授权|权限(?:检查|校验|验证))(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
   /无权(?:访问|操作|查看|发送|编辑)|权限(?:范围)?不足|权限被拒绝/,
-  /(?:没有|缺少|无(?!需|须|关|法|论|异常))\p{Script=Han}{0,12}权限(?!问题|异常|限制|要求|检查|正常|已通过)/u,
+  MISSING_PERMISSION,
   /(?:令牌|凭证|凭据|密钥|\btoken) ?已?(?:过期|失效|无效|被撤销)/,
   /(?:无效|过期|缺少)的? ?(?:访问令牌|令牌|凭证|凭据|密钥|token\b)/,
 ]
@@ -80,7 +91,7 @@ const AUTH_FAILURE_SIGNALS = [
 const AUTH_SUBJECT = /(?:(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))?|token|credentials?|api ?key)/
 const AUTH_REQUIREMENT = new RegExp(
   String.raw`\b(no (?:additional |separate )?)?${AUTH_SUBJECT.source}` +
-    String.raw`(?: (?:or|and) ${AUTH_SUBJECT.source})?(?: (?:is|are|was|were))? required\b`,
+    String.raw`(?: (?:or|and) ${AUTH_SUBJECT.source})?(?: (?:is|are|was|were))? ?required\b`,
   'g',
 )
 
