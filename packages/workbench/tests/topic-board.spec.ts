@@ -1298,7 +1298,7 @@ describe('Chat Tab maintenance with multiple partners', () => {
     cleanup = () => { service.dispose(); topics.dispose(); store.close() }
     const advance = (days: number) => { now += days * day }
     const valid = () => viewer.verifyTicket(chatId, new URL(peer.tabs[0]!.url!).searchParams.get('ticket')!, now)
-    return { store, repo, topics, a, b, setTab, primary, peer, transports, service, tab, advance, valid }
+    return { ctx, store, repo, topics, a, b, setTab, primary, peer, transports, service, tab, advance, valid }
   }
 
   it('migrates and renews with the Tab partner across automatic and manual cycles without taking the Pin', async () => {
@@ -1348,6 +1348,32 @@ describe('Chat Tab maintenance with multiple partners', () => {
     expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
     expect(peer.calls.updatedTabs).toHaveLength(1)
     expect(repo.getBoard(chatId)).toMatchObject({ botId: a.id, boardMessageId: 'om_original', pinnedMode: 'pin' })
+  })
+
+  it.each(['Pin', 'scan'])('updates the Tab once without a warning when the %s queues first', async first => {
+    const { ctx, service, a, peer, repo, tab, valid } = setup({ team: true })
+    const refresh = () => service.syncBoardNow(chatId, a.id)
+    const scan = () => service.maintainChatTabs()
+    const queued = first === 'Pin' ? [refresh(), scan()] : [scan(), refresh()]
+    await Promise.all([...queued, service.maintainChatTabs('ready')])
+
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+    expect(peer.calls.updatedTabs).toHaveLength(1)
+    expect(valid()).toBe(true)
+    const board = repo.getBoard(chatId)!
+    expect(board).toMatchObject({ botId: a.id, chatTabId: tab.tabId, chatTabUrl: peer.tabs[0]!.url })
+    expect(board.lastError).toBeUndefined()
+    expect(ctx.logger.warn).not.toHaveBeenCalled()
+  })
+
+  it('warns and records an update failure without failing the Pin refresh', async () => {
+    const { ctx, service, a, peer, repo, tab } = setup()
+    vi.mocked(peer.transport.updateChatTab).mockRejectedValueOnce(new Error('update denied'))
+    expect(await service.syncBoardNow(chatId, a.id)).toMatchObject({ ok: true, action: 'patched' })
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(1)
+    expect(repo.getBoard(chatId)).toMatchObject({
+      chatTabId: tab.tabId, chatTabUrl: tab.url, lastError: expect.stringContaining('update denied'),
+    })
   })
 
   it('does not redirect a Tab-only group to its coordinator with Tabs disabled', async () => {
@@ -1402,7 +1428,7 @@ describe('Chat Tab maintenance with multiple partners', () => {
   })
 
   it('rechecks a queued Tab refresh when the peer opts out during a Pin patch', async () => {
-    const { service, a, b, peer, primary, setTab } = setup()
+    const { ctx, service, a, b, peer, primary, setTab } = setup()
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
     vi.mocked(primary.transport.patchMessageCard).mockImplementationOnce(() => {
@@ -1419,6 +1445,7 @@ describe('Chat Tab maintenance with multiple partners', () => {
     await Promise.all([patch, scan])
     expect(primary.transport.listChatTabs).not.toHaveBeenCalled()
     expect(peer.transport.listChatTabs).not.toHaveBeenCalled()
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(1)
     setTab(b, true)
     await service.maintainChatTabs('ready')
     expect(peer.calls.updatedTabs).toHaveLength(1)
@@ -1474,14 +1501,96 @@ describe('Chat Tab maintenance with multiple partners', () => {
     expect(repo.getBoard(chatId)).toEqual(expected)
   })
 
-  it('keeps the original registration if Feishu returns another tab after an update', async () => {
-    const { service, repo, peer, tab } = setup()
-    vi.mocked(peer.transport.updateChatTab).mockResolvedValueOnce({ ...tab, tabId: 'other' })
+  it.each(['other', 'old-tab'])('keeps the original registration and retries a stale URL from %s', async tabId => {
+    const { ctx, service, repo, peer, tab, valid } = setup()
+    vi.mocked(peer.transport.updateChatTab).mockResolvedValueOnce({ ...tab, tabId })
     await service.maintainChatTabs()
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(1)
     expect(repo.getBoard(chatId)).toMatchObject({
       chatTabId: tab.tabId, chatTabUrl: tab.url, lastError: expect.stringContaining('不一致'),
     })
+    expect(repo.getBoard(chatId)?.lastError).not.toContain('ticket=')
+    await service.maintainChatTabs('ready')
+    expect(peer.transport.updateChatTab).toHaveBeenCalledTimes(2)
     expect(peer.calls.createdTabs).toHaveLength(0)
+    expect(valid()).toBe(true)
+    expect(repo.getBoard(chatId)?.lastError).toBeUndefined()
+  })
+
+  it.each([true, false])('checks an empty receipt against the remote Tab (applied: %s)', async applied => {
+    const { ctx, service, repo, peer, tab } = setup()
+    vi.mocked(peer.transport.updateChatTab).mockImplementationOnce(async (_, input) => {
+      if (applied) peer.tabs[0] = { ...tab, url: input.url }
+      return undefined
+    })
+    await service.maintainChatTabs()
+    expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(2)
+    expect(peer.transport.updateChatTab).toHaveBeenCalledTimes(1)
+    expect(repo.getBoard(chatId)?.chatTabUrl).toBe(peer.tabs[0]!.url)
+    expect(Boolean(repo.getBoard(chatId)?.lastError)).toBe(!applied)
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(applied ? 0 : 1)
+  })
+
+  it('preserves a new link on the same Tab during a manual update read-back', async () => {
+    const { service, repo, peer, tab, b } = setup()
+    const newer = { chatTabId: tab.tabId, chatTabUrl: tab.url + '&new=1', lastError: 'independent error' }
+    vi.mocked(peer.transport.updateChatTab).mockImplementationOnce(async (_, input) => {
+      vi.mocked(peer.transport.listChatTabs).mockImplementationOnce(async () => {
+        repo.updateBoardTab(chatId, { botId: b.id, ...newer })
+        return [{ ...tab, url: input.url }]
+      })
+      return undefined
+    })
+    expect(await service.syncChatTab(chatId, b.id)).toMatchObject({ ok: false })
+    expect(repo.getBoard(chatId)).toMatchObject(newer)
+  })
+
+  it.each(['list', 'create', 'update', 'reject', 'empty', 'mismatch'])(
+    'protects a newer registration and its independent error during manual %s', async stage => {
+      const { service, repo, peer, b, tab, setTab } = setup({ pin: false })
+      setTab(b, false)
+      const replace = () => repo.updateBoardTab(chatId, {
+        botId: b.id, chatTabId: 'replacement', chatTabUrl: tab.url, lastError: 'independent error',
+      })
+      if (stage === 'list') {
+        vi.mocked(peer.transport.listChatTabs).mockImplementationOnce(async () => {
+          replace()
+          return [tab]
+        })
+      } else if (stage === 'create') {
+        repo.clearBoardTab(chatId)
+        peer.tabs.length = 0
+        vi.mocked(peer.transport.createChatTab).mockImplementationOnce(async (_, input) => {
+          replace()
+          return { ...tab, url: input.url }
+        })
+      } else {
+        vi.mocked(peer.transport.updateChatTab).mockImplementationOnce(async (_, input) => {
+          replace()
+          if (stage === 'reject') throw new Error('late failure')
+          if (stage === 'empty') return undefined
+          return stage === 'mismatch' ? tab : { ...tab, url: input.url }
+        })
+      }
+      expect(await service.syncChatTab(chatId, b.id)).toMatchObject({ ok: false, error: expect.stringContaining('已变更') })
+      expect(repo.getBoard(chatId)).toMatchObject({
+        chatTabId: 'replacement', chatTabUrl: tab.url, lastError: 'independent error',
+      })
+      expect(peer.transport.listChatTabs).toHaveBeenCalledTimes(1)
+      if (stage === 'list') expect(peer.transport.updateChatTab).not.toHaveBeenCalled()
+    },
+  )
+
+  it('warns on a failed in-flight update without overwriting a newer Tab registration', async () => {
+    const { ctx, service, repo, peer, b, tab } = setup()
+    vi.mocked(peer.transport.updateChatTab).mockImplementationOnce(async () => {
+      repo.updateBoardTab(chatId, { botId: b.id, chatTabId: 'replacement', chatTabUrl: tab.url })
+      throw new Error('late failure')
+    })
+    await service.maintainChatTabs()
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(1)
+    expect(repo.getBoard(chatId)?.chatTabId).toBe('replacement')
+    expect(repo.getBoard(chatId)?.lastError).toBeUndefined()
   })
 
   it.each(['success', 'error'])('does not restore a deleted group on a late Tab update %s', async outcome => {

@@ -10,7 +10,8 @@ import {
   resolveEffectiveTopicChatTabEnabled,
   type LiveTopicBoardCardItem,
 } from '../src/index.js'
-import { pinLarkMessage, unpinLarkMessage } from '../src/lark-chat-surface.js'
+import { pinLarkMessage, unpinLarkMessage, updateLarkChatTab } from '../src/lark-chat-surface.js'
+import { assertLarkApiResponseOk } from '../src/lark-logger.js'
 import { normalizeCardAction } from '../src/lark-transport-events.js'
 
 function makeItem(
@@ -31,6 +32,42 @@ function makeItem(
     ...overrides,
   }
 }
+
+describe('Chat Tab update receipts', () => {
+  const input = { tabId: 'original', tabName: 'Tasks', url: 'https://example.com/tasks?ticket=new' }
+  const target = { tab_id: input.tabId, tab_type: 'url', tab_content: { url: input.url } }
+  const stale = { ...target, tab_content: { url: 'https://example.com/tasks?ticket=old' } }
+  const other = { ...target, tab_id: 'other' }
+
+  function update(rows?: unknown[], code = 0) {
+    const client = {
+      im: { chatTab: { updateTabs: async () => ({ code, data: { chat_tabs: rows } }) } },
+    } as unknown as Parameters<typeof updateLarkChatTab>[0]
+    return updateLarkChatTab(client, assertLarkApiResponseOk, 'oc_team', input)
+  }
+
+  it.each([
+    ['original ID with the old URL', [stale]],
+    ['another ID with the old URL', [{ ...stale, tab_id: 'other' }]],
+    ['another ID with the target URL', [other]],
+    ['ID and URL on separate rows', [stale, other]],
+    ['missing ID', [{ ...target, tab_id: '' }]],
+    ['missing URL', [{ ...target, tab_content: {} }]],
+    ['a different tab type', [{ ...target, tab_type: 'doc' }]],
+  ] as const)('rejects %s without exposing either link', async (_, rows) => {
+    await expect(update([...rows])).rejects.toThrow(/^飞书返回的标签页或链接与更新目标不一致$/)
+  })
+
+  it('selects a matching row even after partial matches and checks the API status first', async () => {
+    await expect(update([stale, other, target])).resolves.toMatchObject({ tabId: input.tabId, url: input.url })
+    await expect(update([target], 99991672)).rejects.toMatchObject({ code: 99991672 })
+  })
+
+  it('distinguishes an empty response from a contradictory receipt', async () => {
+    await expect(update([])).resolves.toBeUndefined()
+    await expect(update()).resolves.toBeUndefined()
+  })
+})
 
 describe('Phase 2 topic board cards, config resolution & slash commands', () => {
   it('defaults topicBoardEnabled and topicChatTabEnabled to false and resolves group overrides', () => {

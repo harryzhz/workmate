@@ -141,6 +141,10 @@ export async function createLarkChatTab(
   )
 }
 
+export function findUpdatedChatTab(tabs: readonly LarkChatTab[], tabId: string, url: string): LarkChatTab | undefined {
+  return tabs.find(t => t.tabType === 'url' && t.tabId === tabId && t.url === url)
+}
+
 export async function updateLarkChatTab(
   client: lark.Client,
   assertOk: LarkApiErrorAssert,
@@ -168,8 +172,12 @@ export async function updateLarkChatTab(
     },
   })
   assertOk(res, 'updateChatTab')
-  const tabs = mapChatTabs(res?.data?.chat_tabs)
-  return tabs.find((t) => t.tabId === cleanTabId) ?? tabs.find((t) => t.url === cleanUrl)
+  const rows = res?.data?.chat_tabs
+  // Only an absent receipt permits a read-back. Mapping can drop rows without an ID.
+  if (!rows?.length) return undefined
+  const updated = findUpdatedChatTab(mapChatTabs(rows), cleanTabId, cleanUrl)
+  if (!updated) throw new Error('飞书返回的标签页或链接与更新目标不一致')
+  return updated
 }
 
 export async function deleteLarkChatTabs(
