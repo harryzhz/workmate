@@ -4,6 +4,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InboundLarkMessage, LarkBotConfig, LarkBotTransport } from '@workmate/channel-lark'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { QuestionResume } from '../src/ask-user-resume.js'
 import type { InboundPayloadHydrator } from '../src/inbound/payload-hydrator.js'
 import { TurnReplyDelivery } from '../src/inbound/reply-delivery.js'
 import type { TurnRoutingCoordinator } from '../src/inbound/routing-coordinator.js'
@@ -451,8 +452,14 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
       effectiveSwarmActive: false,
     })
     expect(unsupportedPolicy.leadingSlashCommand).toBeUndefined()
+  })
 
-    // 1f. inbound audit summary keeps exact tag ordering and separator
+  it('keeps ordinary inbound untagged and preserves recovery counts, tag order and separators', () => {
+    const plain = { effectiveDecision: makeDecision(), batchSize: 1 }
+    expect(formatBatchInboundAuditSummary(plain)).toBe('mention → standard · Demo')
+    expect(formatBatchInboundAuditSummary({
+      ...plain, recovery: { totalRecoveryAttempts: 0 },
+    })).toBe('mention → standard · Demo（重启自动恢复 #0）')
     expect(
       formatBatchInboundAuditSummary({
         effectiveDecision: {
@@ -469,6 +476,28 @@ describe('InboundTurnExecutor batch decomposition & behavioral contracts', () =>
       }),
     ).toBe(
       '监听「巡检哨兵」 → codex · WorkMate（重启自动恢复 #2；防抖合并 4 条消息；直通深度档；合并 3 条排队消息；并发排队 3s）',
+    )
+  })
+
+  it('distinguishes a question reply from a recovery with the same attempt count', () => {
+    const questionReply: QuestionResume = {
+      view: {
+        id: 'question', sessionId: 'session', botId: 'bot', botName: 'Demo',
+        chatId: 'oc_team', chatType: 'group', mode: 'continued', questions: [],
+        createdAtMs: 1, expiresAtMs: 2,
+      },
+      origin: { botId: 'bot', botName: 'Demo', larkAppId: 'cli_demo', chatType: 'group', deliveryMode: 'thread' },
+      target: { bound: true }, operatorLabel: '答题人', status: 'answered',
+      answers: [{ id: 'q', selected: ['私密选项'] }],
+      canSubmit: () => true, onDispatched: vi.fn(), onAccepted: vi.fn(), onRejected: vi.fn(),
+    }
+    const input = { effectiveDecision: makeDecision({ trigger: 'active-thread' }), batchSize: 1, triageNote: '直通' }
+    const recovery = { totalRecoveryAttempts: 2 }
+    expect(formatBatchInboundAuditSummary({ ...input, recovery })).toBe(
+      'active-thread → standard · Demo（重启自动恢复 #2；直通）',
+    )
+    expect(formatBatchInboundAuditSummary({ ...input, recovery: { ...recovery, questionReply } })).toBe(
+      'active-thread → standard · Demo（提问续办；直通）',
     )
   })
 

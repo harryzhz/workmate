@@ -1647,7 +1647,10 @@ describe('SessionActor invariants, structured silence control & SessionTitleGuar
   })
 })
 
-it.each(['busy', 'idle'])('admits a late answer once on the original %s actor, keeping the topic and no admin identity', async (state) => {
+it.each([
+  ['busy', 'answered'], ['idle', 'answered'],
+  ['busy', 'skipped'], ['idle', 'skipped'],
+] as const)('resumes the original %s actor once after a late question is %s', async (state, status) => {
   const dir = makeTempDir()
   const store = new LarkBridgeStore(dir)
   const runtime = createMockRuntimeCtx()
@@ -1657,8 +1660,8 @@ it.each(['busy', 'idle'])('admits a late answer once on the original %s actor, k
   }, store)
   const bot = store.upsertBot({
     id: 'actor', name: 'Actor', larkAppId: 'cli_actor', larkAppSecret: 'mock-secret',
-    defaultWorkingDir: dir, agentPreset: 'standard', groupAccessMode: 'all_joined',
-    idleCloseMinutes: 1, receivedReactionEmoji: 'NONE', adminUsers: ['ou_owner'],
+    defaultWorkingDir: dir, workspaceName: 'Demo', agentPreset: 'standard', groupAccessMode: 'all_joined',
+    idleCloseMinutes: 1, receivedReactionEmoji: 'NONE', adminUsers: ['ou_owner'], adminCliControlEnabled: true,
   })
   const sendReply = vi.fn(async () => ({ messageId: 'om_sent', rootId: 'om_root' }))
   const transport = {
@@ -1704,9 +1707,10 @@ it.each(['busy', 'idle'])('admits a late answer once on the original %s actor, k
       await finish()
       expect(await manager.sweepIdleBindings(Date.now() + 3600_000)).toBe(0)
     }
-    const answer = () => manager.questions.answerFromOwnerWeb(result.questionId!, {
-      answers: [{ id: 'q', selected: ['绿'], custom: '松果' }],
-    })
+    const submission = status === 'skipped'
+      ? { skip: true }
+      : { answers: [{ id: 'q', selected: ['绿'], custom: '松果' }] }
+    const answer = () => manager.questions.answerFromOwnerWeb(result.questionId!, submission)
     expect(answer().ok).toBe(true)
     expect(answer().ok).toBe(false)
     if (state === 'busy') {
@@ -1717,17 +1721,27 @@ it.each(['busy', 'idle'])('admits a late answer once on the original %s actor, k
     await vi.waitFor(() => expect(sessions).toHaveLength(2), { timeout: 4000 })
     expect(sessions[1]).toBe(sessionId)
     expect(prompts).toHaveLength(1)
-    for (const text of ['请选颜色', '蓝', '绿', '松果']) expect(prompts[0]).toContain(text)
+    for (const text of ['请选颜色', '蓝', '绿', status]) expect(prompts[0]).toContain(text)
+    if (status === 'answered') expect(prompts[0]).toContain('松果')
     expect(manager.inbound.getExecutingTurnContext(sessionId)).toMatchObject({
       senderType: 'bot', batchAllHuman: false, replyToMessageId: 'om_root',
     })
-    runtime.finishCurrentTurn('绿 松果')
+    const admin = await dispatchLarkApiRequest(runtime.ctx, manager, {
+      method: 'GET', path: '/api/workmate/auth/status', sessionId,
+      isCliAuthenticated: true, principalKind: 'cli',
+    })
+    expect(admin).toMatchObject({ status: 403, payload: { code: 'admin_cli_not_admin' } })
+    runtime.finishCurrentTurn(status === 'answered' ? '绿 松果' : '已跳过')
     await vi.waitFor(() => expect(sendReply).toHaveBeenCalledTimes(2))
     expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
       chatId: 'oc_chat', replyToMessageId: 'om_root', replyMode: 'new-topic',
     }))
     expect(manager.questions.listPending()).toHaveLength(0)
-    expect(manager.questions.listRecent()[0]?.status).toBe('answered')
+    expect(manager.questions.listRecent()[0]?.status).toBe(status)
+    expect(store.listEvents().filter((event) => event.kind === 'inbound')).toMatchObject([
+      { sessionId, summary: 'active-thread → standard · Demo（提问续办）' },
+      { sessionId, summary: 'mention → standard · Demo' },
+    ])
   } finally {
     vi.useRealTimers()
     await manager.stop()

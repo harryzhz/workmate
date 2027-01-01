@@ -109,14 +109,16 @@ export function formatBatchInboundAuditSummary(input: {
   >
   readonly batchSize: number
   readonly runtimeLease?: Pick<ConcurrencyLease, 'waitMs'>
-  readonly recovery?: Pick<RecoveryRunContext, 'totalRecoveryAttempts'>
+  readonly recovery?: Pick<RecoveryRunContext, 'totalRecoveryAttempts' | 'questionReply'>
   readonly debounced?: Pick<DebouncedTurnRunOptions, 'debouncedCount'>
   readonly triageNote?: string
 }): string {
   const { effectiveDecision, batchSize, runtimeLease, recovery, debounced, triageNote } = input
   const baseSummary = `${effectiveDecision.listenerName ? `监听「${effectiveDecision.listenerName}」` : effectiveDecision.trigger} → ${effectiveDecision.agentPreset} · ${effectiveDecision.workspaceName}`
   const tags = [
-    ...(recovery ? [`重启自动恢复 #${recovery.totalRecoveryAttempts}`] : []),
+    ...(recovery
+      ? [recovery.questionReply ? '提问续办' : `重启自动恢复 #${recovery.totalRecoveryAttempts}`]
+      : []),
     ...(debounced?.debouncedCount && debounced.debouncedCount > 1
       ? [`防抖合并 ${debounced.debouncedCount} 条消息`]
       : []),
