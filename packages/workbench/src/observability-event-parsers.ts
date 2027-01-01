@@ -73,13 +73,21 @@ const MISSING_PERMISSION = new RegExp(
   `(?:没有|缺少|无)(?:${PERMISSION_TERM.source}的?){0,3}权限(?!${PERMISSION_DESCRIPTION.source})`,
 )
 
+const TOKEN_METRIC = /token (?:counts?|usage|budget|limits?|length)/
+// In "400 tokens 403", "tokens" is the preceding value's unit, not the next value's label.
+const AUTH_STATUS = new RegExp(
+  String.raw`\b(?:(http ?|status(?: code)?(?: ?= ?| ))|(${TOKEN_METRIC.source}|(?<!\d )tokens)(?: ?= ?| ))?` +
+    String.raw`(?:401|403)\b( tokens\b)?`,
+  'g',
+)
 const AUTH_FAILURE_SIGNALS = [
-  /\b(?:http)?(?:401|403)\b/,
   /\b(?:forbidden|(?:un|not )(?:authori[sz]ed|authenticated))\b/,
   /\b(?:(?:access|permission) denied|no permission to|insufficient permissions?)\b/,
   /\b(?:failed to authenticate|requires authentication)\b/,
-  /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
-  /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:credentials?|api ?key|token(?! (?:counts?|usage|budget|limits?|length)\b))\b/,
+  /(?<!\bno )\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
+  new RegExp(
+    String.raw`\b(?:invalid|incorrect|expired|revoked|missing|bad) (?!${TOKEN_METRIC.source}\b)(?:credentials?|api ?key|token)\b`,
+  ),
   /\b(?:token|credentials?|api ?key) (?:(?:is|are|was|were|has|have|had)(?: been)? )?(?:invalid|not valid|expired|revoked|missing)\b/,
   /(?:鉴权|认证|授权|权限(?:检查|校验|验证))(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
   /无权(?:访问|操作|查看|发送|编辑)|权限(?:范围)?不足|权限被拒绝/,
@@ -101,6 +109,10 @@ function hasAuthFailure(summary: string): boolean {
     .replace(/[ \t:_-]+/g, ' ')
     .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
   if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true
+  // Ignore only the measured value. An explicit HTTP status wins even before "tokens".
+  for (const [, status, metric, unit] of words.matchAll(AUTH_STATUS)) {
+    if (status || (!metric && !unit)) return true
+  }
   // "No ... required" negates only that requirement, not a later failure or requirement.
   for (const [, negated] of words.matchAll(AUTH_REQUIREMENT)) {
     if (!negated) return true

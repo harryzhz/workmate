@@ -43,6 +43,10 @@ flowchart LR
   - Auto、其他运行时、命令执行、终止任务、发送输入、周期任务和无法确认范围的请求均不享受此单次授权。取消、冲突的选项 ID 或缺失审批服务时不放行。该规则不改变提问和管理员审批。
 - **记忆路径解耦（跨运行时 Memory）**：桥接层不得感知或硬编码各 Agent 运行时私有的本地记忆文件路径，而是通过统一、运行时无关的 Memory 层（SQLite `memory_entries` + FTS5 trigram 索引 + `$WORKMATE_HOME/workmate/memory/<botId>/MEMORY.md` 只读镜像）提供首轮有界渐进披露注入与 `workmate memory` 按需检索/沉淀/双时态纠偏能力，供所有原生与外部运行时及 Auto-Dream 离线整理共享。
 
+### 观测枢错误归类
+
+批量失败、实时指标和首次审计回填共用摘要归类规则。已有错误码优先。推断时，超时和限流优先于鉴权失败。Token 计量值中的 401、403 和 `No authentication error` 不作为鉴权失败依据，同一摘要中的独立状态码或其他真实鉴权失败仍生效。已归类的历史记录保持原样。
+
 ### 订阅额度刷新
 
 概览进入与手动刷新沿用 `GET /observability/runtime-quotas` 的 `ops_read` 鉴权。传 `refresh=1&progress=start` 发起查询，有快照先返回并标记 `refreshing`，保留各项 `fetchedAtMs`。每次用 `progress=<nextCursor>` 等下一份完整视图，最多等待 10 秒再续读。没有游标才结束，`invalidated` 表示本轮失效，需清空重试。省略 `progress` 的调用仍等待完整结果或命中 5 分钟缓存。
