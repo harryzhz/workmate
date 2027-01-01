@@ -110,7 +110,8 @@ function hasAuthFailure(summary: string): boolean {
 
 export function inferErrorCodeFromSummary(summary: string): string {
   const s = summary.toLowerCase()
-  if (/timeout|timed?\s*out|超时|stall(?:ed)?/.test(s)) return 'timeout'
+  // Match "stall" in "turn_stalled" and beside Chinese text, but not inside "installed".
+  if (/timeout|timed?\s*out|超时|(?<![a-z0-9])stall(?:ed)?(?![a-z0-9])/.test(s)) return 'timeout'
   if (/429|rate[\s_-]?limit|9999140[03]|11232|限流|频控|quota/.test(s)) return 'rate_limited'
   if (hasAuthFailure(s)) return 'auth_error'
   if (/5\d\d|unavailable|overloaded|网关/.test(s)) return 'upstream_5xx'
