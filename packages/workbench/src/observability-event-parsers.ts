@@ -106,6 +106,8 @@ const AUTH_REQUIREMENT = new RegExp(
 function hasAuthFailure(summary: string): boolean {
   // Normalize machine codes and compound token names without joining separate lines.
   const words = summary
+    // Bind explicit fields before losing the colon. In "401 tokens: 12", only 12 is a count.
+    .replace(/(?<![a-z0-9])tokens[ \t]*[:=][ \t]*(?=\d)/g, 'token count ')
     .replace(/[ \t:_-]+/g, ' ')
     .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
   if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true

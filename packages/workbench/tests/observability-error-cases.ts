@@ -41,6 +41,27 @@ export const errorAttributionCases: [summary: string, code: string][] = [
   ['No authentication error, token count: 401 tokens', 'turn_error'],
   ['No authorization failure. HTTP 503', 'upstream_5xx'],
 
+  // A tokens field owns its value even when the preceding field ends in a number.
+  ['HTTP/1.1 401 tokens=12', 'auth_error'],
+  ['http_code=403 tokens=12', 'auth_error'],
+  ['HTTP/1.1 401 tokens: 12', 'auth_error'],
+  ['http_code=403 tokens = 12', 'auth_error'],
+  ['No authentication error. 401\ttokens\t:\t12', 'auth_error'],
+  ['401 tokens: 403', 'auth_error'],
+  ['tokens=401 tokens: 403, socket hang up', 'network_error'],
+  ['tokens: 403 HTTP/2 401', 'auth_error'],
+  ['status=503 tokens=403', 'upstream_5xx'],
+  ['status=503 tokens: 403', 'upstream_5xx'],
+  ['tokens: 403 status=503', 'upstream_5xx'],
+  ['status=503, tokens: 403', 'upstream_5xx'],
+  ['status=503\ntokens: 403', 'upstream_5xx'],
+  ['socket hang up. attempts=2 tokens=401', 'network_error'],
+  ['socket hang up. attempts=2\ttokens\t=\t401', 'network_error'],
+  ['No authentication error. status=503 tokens : 401', 'upstream_5xx'],
+  ['status=503 tokens: 403\nAuthentication failed', 'auth_error'],
+  ['HTTP/1.1 401 tokens: 12, HTTP 429', 'rate_limited'],
+  ['status=503 tokens=401, request timed out', 'timeout'],
+
   // Exclude only the local count or negated failure, even with another match of the same kind.
   ['401', 'auth_error'],
   ['403', 'auth_error'],
