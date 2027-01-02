@@ -73,13 +73,29 @@ const MISSING_PERMISSION = new RegExp(
   `(?:没有|缺少|无)(?:${PERMISSION_TERM.source}的?){0,3}权限(?!${PERMISSION_DESCRIPTION.source})`,
 )
 
+const TOKEN_METRIC = /token (?:counts?|usage|budget|limits?|length)/
+const WORD_SEPARATORS = /[ \t:_-]+/g
+const AUTH_CODE = /(?:401|403)/
+// Bind HTTP status lines and status/code fields before normalizing field names or interpreting units.
+const HTTP_PROTOCOL = /http(?:\/\d+(?:\.\d+)*)?/
+const STATUS_FIELD = /(?:http|response)?(?:status(?:code)?|code)/
+const EXPLICIT_AUTH_STATUS = new RegExp(
+  String.raw`(?<![a-z0-9])(?:http|(?:${HTTP_PROTOCOL.source}|${STATUS_FIELD.source})(?:[ \t_-]+|[ \t]*[:=][ \t]*))` +
+    String.raw`${AUTH_CODE.source}(?![a-z0-9])`,
+)
+// In "400 tokens 403", "tokens" is the preceding value's unit, not the next value's label.
+const BARE_AUTH_STATUS = new RegExp(
+  String.raw`\b(?:(${TOKEN_METRIC.source}|(?<!\d )tokens)(?: ?= ?| ))?${AUTH_CODE.source}\b( tokens\b)?`,
+  'g',
+)
 const AUTH_FAILURE_SIGNALS = [
-  /\b(?:http)?(?:401|403)\b/,
   /\b(?:forbidden|(?:un|not )(?:authori[sz]ed|authenticated))\b/,
   /\b(?:(?:access|permission) denied|no permission to|insufficient permissions?)\b/,
   /\b(?:failed to authenticate|requires authentication)\b/,
-  /\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
-  /\b(?:invalid|incorrect|expired|revoked|missing|bad) (?:credentials?|api ?key|token(?! (?:counts?|usage|budget|limits?|length)\b))\b/,
+  /(?<!\bno )\b(?:oauth|auth(?:entication|ori[sz]ation)?)(?: \([^()\r\n]*\))? ?(?:(?:is|was|has|had)(?: been)? )?(?:failed|failure|error|denied)\b/,
+  new RegExp(
+    String.raw`\b(?:invalid|incorrect|expired|revoked|missing|bad) (?!${TOKEN_METRIC.source}\b)(?:credentials?|api ?key|token)\b`,
+  ),
   /\b(?:token|credentials?|api ?key) (?:(?:is|are|was|were|has|have|had)(?: been)? )?(?:invalid|not valid|expired|revoked|missing)\b/,
   /(?:鉴权|认证|授权|权限(?:检查|校验|验证))(?:失败|错误|未通过|被拒绝)|未(?:授权|认证)/,
   /无权(?:访问|操作|查看|发送|编辑)|权限(?:范围)?不足|权限被拒绝/,
@@ -95,10 +111,24 @@ const AUTH_REQUIREMENT = new RegExp(
   'g',
 )
 
+function hasAuthStatus(summary: string): boolean {
+  if (!AUTH_CODE.test(summary)) return false
+  if (EXPLICIT_AUTH_STATUS.test(summary)) return true
+  // Bind numeric token fields only for the number check. Keep machine error names intact below.
+  const fields = summary
+    .replace(/(?<![a-z0-9])tokens(?:[_-][a-z0-9]+)*[ \t]*[:=][ \t]*(?=\d)/g, 'token count ')
+    .replace(WORD_SEPARATORS, ' ')
+  for (const [, metric, unit] of fields.matchAll(BARE_AUTH_STATUS)) {
+    if (!metric && !unit) return true
+  }
+  return false
+}
+
 function hasAuthFailure(summary: string): boolean {
+  if (hasAuthStatus(summary)) return true
   // Normalize machine codes and compound token names without joining separate lines.
   const words = summary
-    .replace(/[ \t:_-]+/g, ' ')
+    .replace(WORD_SEPARATORS, ' ')
     .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
   if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true
   // "No ... required" negates only that requirement, not a later failure or requirement.
