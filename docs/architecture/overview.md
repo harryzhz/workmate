@@ -47,7 +47,7 @@ flowchart LR
 
 批量失败、实时指标和首次审计回填共用摘要归类规则。已有错误码优先，已归类的历史记录保持原样。推断时，超时和限流优先于鉴权失败。
 
-Token 计量值中的 401、403 和 `No authentication error` 不作为鉴权失败依据。`tokens=` 和 `tokens:` 只标记后面的计量值，其他鉴权信号仍生效。例如，`HTTP/1.1 401 tokens=12` 归为鉴权失败，`status=503 tokens: 403` 归为上游错误。
+HTTP 状态行和状态字段中的 401、403 表示鉴权失败，后面的描述和计量字段不改变该判断。Token 计量值和 `No authentication error` 本身不表示鉴权失败。例如，`HTTP/1.1 401 Tokens rejected` 归为鉴权失败，`status=503 tokens: 403` 归为上游错误。
 
 ### 订阅额度刷新
 

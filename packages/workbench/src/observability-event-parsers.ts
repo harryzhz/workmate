@@ -74,10 +74,18 @@ const MISSING_PERMISSION = new RegExp(
 )
 
 const TOKEN_METRIC = /token (?:counts?|usage|budget|limits?|length)/
+const WORD_SEPARATORS = /[ \t:_-]+/g
+const AUTH_CODE = /(?:401|403)/
+// Bind HTTP status lines and status/code fields before normalizing field names or interpreting units.
+const HTTP_PROTOCOL = /http(?:\/\d+(?:\.\d+)*)?/
+const STATUS_FIELD = /(?:http|response)?(?:status(?:code)?|code)/
+const EXPLICIT_AUTH_STATUS = new RegExp(
+  String.raw`(?<![a-z0-9])(?:http|(?:${HTTP_PROTOCOL.source}|${STATUS_FIELD.source})(?:[ \t_-]+|[ \t]*[:=][ \t]*))` +
+    String.raw`${AUTH_CODE.source}(?![a-z0-9])`,
+)
 // In "400 tokens 403", "tokens" is the preceding value's unit, not the next value's label.
-const AUTH_STATUS = new RegExp(
-  String.raw`\b(?:(http ?|status(?: code)?(?: ?= ?| ))|(${TOKEN_METRIC.source}|(?<!\d )tokens)(?: ?= ?| ))?` +
-    String.raw`(?:401|403)\b( tokens\b)?`,
+const BARE_AUTH_STATUS = new RegExp(
+  String.raw`\b(?:(${TOKEN_METRIC.source}|(?<!\d )tokens)(?: ?= ?| ))?${AUTH_CODE.source}\b( tokens\b)?`,
   'g',
 )
 const AUTH_FAILURE_SIGNALS = [
@@ -103,18 +111,26 @@ const AUTH_REQUIREMENT = new RegExp(
   'g',
 )
 
+function hasAuthStatus(summary: string): boolean {
+  if (!AUTH_CODE.test(summary)) return false
+  if (EXPLICIT_AUTH_STATUS.test(summary)) return true
+  // Bind numeric token fields only for the number check. Keep machine error names intact below.
+  const fields = summary
+    .replace(/(?<![a-z0-9])tokens(?:[_-][a-z0-9]+)*[ \t]*[:=][ \t]*(?=\d)/g, 'token count ')
+    .replace(WORD_SEPARATORS, ' ')
+  for (const [, metric, unit] of fields.matchAll(BARE_AUTH_STATUS)) {
+    if (!metric && !unit) return true
+  }
+  return false
+}
+
 function hasAuthFailure(summary: string): boolean {
+  if (hasAuthStatus(summary)) return true
   // Normalize machine codes and compound token names without joining separate lines.
   const words = summary
-    // Bind explicit fields before losing the colon. In "401 tokens: 12", only 12 is a count.
-    .replace(/(?<![a-z0-9])tokens[ \t]*[:=][ \t]*(?=\d)/g, 'token count ')
-    .replace(/[ \t:_-]+/g, ' ')
+    .replace(WORD_SEPARATORS, ' ')
     .replace(/\b(?:(?:tenant|app|user) )?(?:access|refresh|oauth|auth|bearer|api) token\b/g, 'token')
   if (AUTH_FAILURE_SIGNALS.some((pattern) => pattern.test(words))) return true
-  // Ignore only the measured value. An explicit HTTP status wins even before "tokens".
-  for (const [, status, metric, unit] of words.matchAll(AUTH_STATUS)) {
-    if (status || (!metric && !unit)) return true
-  }
   // "No ... required" negates only that requirement, not a later failure or requirement.
   for (const [, negated] of words.matchAll(AUTH_REQUIREMENT)) {
     if (!negated) return true
